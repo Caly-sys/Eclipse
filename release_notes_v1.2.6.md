@@ -6,6 +6,7 @@
 - **Smart Language Detection**: Automatically hides the `Romaji` toggle button on English, Korean, and other non-Japanese songs.
 - **Seamless Per-Line Edge Alpha Dissolve**: Replaced overlay fade meshes with true per-line alpha opacity modulation for zero-seam edge dissolution on any theme with zero sliced characters.
 - **Frameless Cover Art & Window Border Polish**: Refined cover art dimensions with soft ambient drop shadow and subtle 1px border.
+- **Embedded Application & Taskbar Icon**: Embedded native Windows PE application icon resource into `eclipse.exe` with multi-resolution mipmaps (16x16 through 256x256), plus high-DPI window and system tray icon integration.
 
 ### 🍱 Feishin-Style Matte-Slate Bento 3-Column Architecture
 - **Layered Matte Charcoal Surfaces**: Completely overhauled visual architecture replacing wireframe borders with a refined matte surface hierarchy (`#12151A` bar surfaces, `#161A20` sidebars & inspector, `#1D2129` center viewport, and `#252A34` elevated cards).
@@ -31,5 +32,5 @@
 
 ---
 **Binary Verification:**
-- `SHA256(eclipse.exe) = CC65B7D1C84B0680C8441300E80AA3F6600677E73B6659F08A237658613062EB`
-- `SHA256(eclipse-v1.2.6-windows-x64.zip) = 5C23F2E412266D0A9ED8FA29E3374277D5D1F5D6BC1317D296553B5C0C97D7DF`
+- `SHA256(eclipse.exe) = B9B53564743A2A1204FC2EBD017446C9DB301B454BF8C23D46E4E586D8059C40`
+- `SHA256(eclipse-v1.2.6-windows-x64.zip) = E110B4B1AEEA6999D5D9EB2589C73A019FBC579ACDD11CE89A0601F34097E56B`
