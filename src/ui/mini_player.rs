@@ -6,6 +6,7 @@
 use crate::audio::PlayerController;
 use crate::streams::controller::StreamController;
 use crate::ui::art::AlbumArtManager;
+use crate::ui::fullscreen_lyrics::FullscreenLyrics;
 use crate::ui::icons::{paint_icon, Icon};
 use crate::ui::playerbar::{current_playback_time, seek_to, SeekbarDragState};
 use crate::ui::theme::Theme;
@@ -155,6 +156,22 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
     }
 }
 
+/// Represents the resolved active lyric line along with any cached romaji sub-line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveMiniPlayerLyric {
+    pub text: String,
+    pub romaji: Option<String>,
+}
+
+/// Checks whether romaji sub-lines are globally enabled in the shared UI state.
+pub fn is_romaji_enabled(ctx: &egui::Context) -> bool {
+    let now_playing_id = egui::Id::new("now_playing_lyrics_show_romaji");
+    let inspector_id = egui::Id::new("right_inspector_show_romaji");
+    ctx.data(|d| d.get_temp(now_playing_id))
+        .or_else(|| ctx.data(|d| d.get_temp(inspector_id)))
+        .unwrap_or(true)
+}
+
 /// Resolve the currently active single-line lyric text for the mini-player header strip.
 pub fn active_lyric_text(player: &PlayerController) -> Option<String> {
     player.current_track()?;
@@ -186,6 +203,96 @@ pub fn active_lyric_text(player: &PlayerController) -> Option<String> {
             .iter()
             .find(|l| !l.text.trim().is_empty())
             .map(|l| l.text.trim().to_string())
+    }
+}
+
+/// Resolve the currently active lyric line with pre-cached Romaji transliteration.
+/// Zero per-frame conversion overhead: reuses `FullscreenLyrics` cached in `ctx.data`.
+pub fn active_lyric_info(ctx: &egui::Context, player: &PlayerController) -> Option<ActiveMiniPlayerLyric> {
+    player.current_track()?;
+    let lyrics = player.lyrics.as_ref()?;
+    if lyrics.is_empty() {
+        return None;
+    }
+    if lyrics.source.contains("Instrumental")
+        || (lyrics.lines.len() == 1 && lyrics.lines[0].text.eq_ignore_ascii_case("instrumental"))
+    {
+        return Some(ActiveMiniPlayerLyric {
+            text: "Instrumental".to_string(),
+            romaji: None,
+        });
+    }
+
+    if !lyrics.is_synced {
+        return lyrics
+            .lines
+            .iter()
+            .find(|l| !l.text.trim().is_empty())
+            .map(|l| ActiveMiniPlayerLyric {
+                text: l.text.trim().to_string(),
+                romaji: None,
+            });
+    }
+
+    let cache_id = egui::Id::new("mini_player_cached_fs_lyrics");
+    let cache_hash_id = egui::Id::new("mini_player_cached_fs_lyrics_hash");
+    let hash = {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        lyrics.lines.len().hash(&mut hasher);
+        if let Some(first) = lyrics.lines.first() {
+            first.timestamp_ms.hash(&mut hasher);
+            first.text.hash(&mut hasher);
+        }
+        hasher.finish()
+    };
+
+    let last_hash: Option<u64> = ctx.data(|d| d.get_temp(cache_hash_id));
+    let cached_lyrics = if last_hash == Some(hash) {
+        if let Some(cached) = ctx.data(|d| d.get_temp::<std::sync::Arc<FullscreenLyrics>>(cache_id)) {
+            cached
+        } else {
+            let parsed = std::sync::Arc::new(FullscreenLyrics::from_lyrics(lyrics));
+            ctx.data_mut(|d| {
+                d.insert_temp(cache_id, parsed.clone());
+                d.insert_temp(cache_hash_id, hash);
+            });
+            parsed
+        }
+    } else {
+        let parsed = std::sync::Arc::new(FullscreenLyrics::from_lyrics(lyrics));
+        ctx.data_mut(|d| {
+            d.insert_temp(cache_id, parsed.clone());
+            d.insert_temp(cache_hash_id, hash);
+        });
+        parsed
+    };
+
+    let pos_secs = player.engine.position().as_secs_f64();
+    if let Some(idx) = cached_lyrics.active_line_index(pos_secs) {
+        if let Some(line) = cached_lyrics.get(idx) {
+            if line.is_instrumental || line.text.trim().is_empty() {
+                Some(ActiveMiniPlayerLyric {
+                    text: "...".to_string(),
+                    romaji: None,
+                })
+            } else {
+                Some(ActiveMiniPlayerLyric {
+                    text: line.text.clone(),
+                    romaji: line.romaji.clone(),
+                })
+            }
+        } else {
+            Some(ActiveMiniPlayerLyric {
+                text: "...".to_string(),
+                romaji: None,
+            })
+        }
+    } else {
+        Some(ActiveMiniPlayerLyric {
+            text: "...".to_string(),
+            romaji: None,
+        })
     }
 }
 
@@ -238,7 +345,7 @@ pub fn render_desktop_lyrics(
 /// - Background: solid card color `Color32::from_rgb(16, 16, 22)`
 /// - Border: `Stroke::new(1.0, Color32::from_white_alpha(32))` hugging native rounded edge
 /// - Rounding: `Rounding::same(8.0)` matching native Win32 window rounding
-/// - Top lyrics strip: centered `13.5px` white text separated by `Color32::from_white_alpha(18)` hairline divider
+/// - Top lyrics strip: centered `13.5px` white text (or two-line stack when Romaji is enabled) separated by `Color32::from_white_alpha(18)` hairline divider
 /// - Left: 54px x 54px album cover art clipped with `Rounding::same(8.0)`, fallback to vector `Icon::Disc`
 /// - Top-Right Pinned: Close button `[×]` (`Icon::Close`, size 10.0) with subtle circular hover effect
 /// - Track Metadata: Row 1 = Title (bold white, 14.0px), Row 2 = Artist (muted, 12.0px)
@@ -257,13 +364,28 @@ pub fn render_unified_pip_card(
     show_lyrics_setting: bool,
 ) -> egui::Response {
     let active_lyric = if show_lyrics_setting {
-        active_lyric_text(player)
+        active_lyric_info(ui.ctx(), player)
     } else {
         None
     };
     let has_lyrics = active_lyric.is_some();
-    let card_height = if has_lyrics { 122.0 } else { 86.0 };
-    let card_width = 386.0;
+    let show_romaji = is_romaji_enabled(ui.ctx());
+    let has_romaji_subline = show_romaji
+        && active_lyric
+            .as_ref()
+            .and_then(|l| l.romaji.as_deref())
+            .is_some_and(|r| !r.trim().is_empty());
+
+    let (lyrics_h, card_height) = if has_lyrics {
+        if has_romaji_subline {
+            (49.0_f32, 139.0_f32)
+        } else {
+            (32.0_f32, 122.0_f32)
+        }
+    } else {
+        (0.0_f32, 86.0_f32)
+    };
+    let card_width = 386.0_f32;
 
     let (card_rect, resp) = ui.allocate_exact_size(vec2(card_width, card_height), egui::Sense::click_and_drag());
 
@@ -283,25 +405,50 @@ pub fn render_unified_pip_card(
     );
 
     // 3. Lyrics strip if present
-    let body_top = if let Some(ref lyric_str) = active_lyric {
-        let lyrics_h = 32.0;
+    let body_top = if let Some(ref lyric) = active_lyric {
         let lyrics_rect = Rect::from_min_max(
             pos2(card_rect.min.x, card_rect.min.y),
             pos2(card_rect.max.x, card_rect.min.y + lyrics_h),
         );
         let divider_y = lyrics_rect.max.y;
 
-        // Truncate lyric text cleanly
-        let trunc_lyric = truncate_str(lyric_str, 42);
-        let font = egui::FontId::proportional(13.5);
-        let color = Color32::from_white_alpha(235);
-        painter.text(
-            lyrics_rect.center(),
-            egui::Align2::CENTER_CENTER,
-            &trunc_lyric,
-            font,
-            color,
-        );
+        if has_romaji_subline {
+            // Two-line compact centered stack:
+            // Top line (original Japanese): crisp White, ~13.0px, single-line truncated
+            let trunc_main = truncate_str(&lyric.text, 44);
+            let romaji_str = lyric.romaji.as_deref().unwrap_or_default();
+            let trunc_romaji = truncate_str(romaji_str, 50);
+
+            let main_font = egui::FontId::proportional(13.0);
+            let romaji_font = egui::FontId::proportional(11.0);
+
+            painter.text(
+                pos2(lyrics_rect.center().x, lyrics_rect.min.y + 16.0),
+                egui::Align2::CENTER_CENTER,
+                &trunc_main,
+                main_font,
+                Color32::WHITE,
+            );
+            painter.text(
+                pos2(lyrics_rect.center().x, lyrics_rect.min.y + 33.0),
+                egui::Align2::CENTER_CENTER,
+                &trunc_romaji,
+                romaji_font,
+                Color32::from_white_alpha(175),
+            );
+        } else {
+            // Single-line (English / non-Japanese / romaji OFF):
+            let trunc_lyric = truncate_str(&lyric.text, 42);
+            let font = egui::FontId::proportional(13.5);
+            let color = Color32::from_white_alpha(235);
+            painter.text(
+                lyrics_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                &trunc_lyric,
+                font,
+                color,
+            );
+        }
 
         // Hairline divider
         painter.line_segment(
@@ -729,8 +876,24 @@ pub fn show_pip_viewport(
         _ => None,
     };
 
-    let has_lyrics = pip_settings.show_desktop_lyrics && active_lyric_text(player).is_some();
-    let target_height = if has_lyrics { 122.0 } else { 86.0 };
+    let active_lyric = if pip_settings.show_desktop_lyrics {
+        active_lyric_info(ctx, player)
+    } else {
+        None
+    };
+    let has_lyrics = active_lyric.is_some();
+    let show_romaji = is_romaji_enabled(ctx);
+    let has_romaji_subline = show_romaji
+        && active_lyric
+            .as_ref()
+            .and_then(|l| l.romaji.as_deref())
+            .is_some_and(|r| !r.trim().is_empty());
+
+    let target_height = if has_lyrics {
+        if has_romaji_subline { 139.0 } else { 122.0 }
+    } else {
+        86.0
+    };
     let target_width = 386.0;
 
     let mut builder = egui::ViewportBuilder::default()
@@ -1153,5 +1316,164 @@ mod tests {
         let committed = drag_state.last_committed_secs.unwrap();
         assert!((committed - 100.0).abs() < 2.0, "Expected seek ~100.0s on 200s track, got {}", committed);
         assert!(!drag_state.is_dragging);
+    }
+
+    #[test]
+    fn test_mini_player_romaji_subline_layout_and_height() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let theme = Theme::from_name("Eclipse", None);
+                let cfg = AppConfig::default();
+                let mut player = PlayerController::new(&cfg);
+                let mut art_manager = AlbumArtManager::new();
+                let mut show_pip = true;
+                let mut on_toggle_fav = None;
+
+                let track = Track {
+                    id: 101,
+                    path: "jp_sample.flac".into(),
+                    title: "君が好きだと叫びたい".into(),
+                    artist: "BAAD".into(),
+                    album: "Slam Dunk".into(),
+                    genre: "J-Rock".into(),
+                    year: 1993,
+                    track_number: 1,
+                    duration_secs: 230.0,
+                    format: "FLAC".into(),
+                    bitrate_kbps: 1000,
+                    sample_rate: 44100,
+                    channels: 2,
+                    favorite: false,
+                    has_art: false,
+                    folder: "".into(),
+                    album_artist: "".into(),
+                    play_count: 0,
+                    file_size: 2048,
+                };
+                player.load_queue(vec![track], 0);
+
+                // Add Japanese lyrics
+                player.lyrics = Some(Lyrics {
+                    lines: vec![LyricLine {
+                        timestamp_ms: 0,
+                        text: "君が好きだと叫びたい".into(),
+                    }],
+                    is_synced: true,
+                    source: "LRCLIB".into(),
+                });
+
+                // Ensure show_romaji is true
+                let now_playing_id = egui::Id::new("now_playing_lyrics_show_romaji");
+                ui.data_mut(|d| d.insert_temp(now_playing_id, true));
+
+                let active = active_lyric_info(ui.ctx(), &player);
+                assert!(active.is_some());
+                if let Some(act) = active.as_ref() {
+                    assert_eq!(act.text, "君が好きだと叫びたい");
+                    assert!(act.romaji.is_some());
+                }
+
+                // With Romaji ON -> height must be 139.0
+                let resp_romaji_on = render_unified_pip_card(
+                    ui,
+                    &mut player,
+                    None,
+                    &theme,
+                    &mut art_manager,
+                    &mut show_pip,
+                    &mut on_toggle_fav,
+                    true,
+                );
+                assert_eq!(resp_romaji_on.rect.width(), 386.0);
+                assert_eq!(resp_romaji_on.rect.height(), 139.0);
+
+                // With Romaji toggled OFF -> height must revert to 122.0
+                ui.data_mut(|d| d.insert_temp(now_playing_id, false));
+                let resp_romaji_off = render_unified_pip_card(
+                    ui,
+                    &mut player,
+                    None,
+                    &theme,
+                    &mut art_manager,
+                    &mut show_pip,
+                    &mut on_toggle_fav,
+                    true,
+                );
+                assert_eq!(resp_romaji_off.rect.width(), 386.0);
+                assert_eq!(resp_romaji_off.rect.height(), 122.0);
+            });
+        });
+    }
+
+    #[test]
+    fn test_mini_player_english_lyric_single_line_compact() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let theme = Theme::from_name("Eclipse", None);
+                let cfg = AppConfig::default();
+                let mut player = PlayerController::new(&cfg);
+                let mut art_manager = AlbumArtManager::new();
+                let mut show_pip = true;
+                let mut on_toggle_fav = None;
+
+                let track = Track {
+                    id: 102,
+                    path: "en_sample.flac".into(),
+                    title: "Blinding Lights".into(),
+                    artist: "The Weeknd".into(),
+                    album: "After Hours".into(),
+                    genre: "Synthpop".into(),
+                    year: 2020,
+                    track_number: 1,
+                    duration_secs: 200.0,
+                    format: "FLAC".into(),
+                    bitrate_kbps: 1000,
+                    sample_rate: 44100,
+                    channels: 2,
+                    favorite: false,
+                    has_art: false,
+                    folder: "".into(),
+                    album_artist: "".into(),
+                    play_count: 0,
+                    file_size: 2048,
+                };
+                player.load_queue(vec![track], 0);
+
+                player.lyrics = Some(Lyrics {
+                    lines: vec![LyricLine {
+                        timestamp_ms: 0,
+                        text: "I said, ooh, I'm blinded by the lights".into(),
+                    }],
+                    is_synced: true,
+                    source: "LRCLIB".into(),
+                });
+
+                let now_playing_id = egui::Id::new("now_playing_lyrics_show_romaji");
+                ui.data_mut(|d| d.insert_temp(now_playing_id, true));
+
+                let active = active_lyric_info(ui.ctx(), &player);
+                assert!(active.is_some());
+                if let Some(act) = active.as_ref() {
+                    assert_eq!(act.text, "I said, ooh, I'm blinded by the lights");
+                    assert_eq!(act.romaji, None);
+                }
+
+                // Even with romaji toggle ON, English track must stay compact 122.0px
+                let resp = render_unified_pip_card(
+                    ui,
+                    &mut player,
+                    None,
+                    &theme,
+                    &mut art_manager,
+                    &mut show_pip,
+                    &mut on_toggle_fav,
+                    true,
+                );
+                assert_eq!(resp.rect.width(), 386.0);
+                assert_eq!(resp.rect.height(), 122.0);
+            });
+        });
     }
 }

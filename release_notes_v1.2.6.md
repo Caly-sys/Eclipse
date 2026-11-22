@@ -3,6 +3,7 @@
 ### 🌸 Context-Aware Japanese Romaji Lyrics
 - **Offline Morphological Romaji Engine**: Integrated `lindera` tokenizer with embedded IPADIC dictionary for context-aware transliteration of Kanji, Hiragana, and Katakana into natural Hepburn Romaji.
 - **Synced Lyrics & Fullscreen Sub-Lines**: Smooth Romaji sub-lines across Now Playing, Fullscreen mode, and Right Inspector, cached once per track with zero per-frame CPU overhead.
+- **Mini Player Synced Romaji Strip**: Extended cached Hepburn Romaji sub-lines into the floating desktop Mini Player, dynamically expanding lyric strip height to 49px (139px card) when Romaji is active while preserving the compact 122px single-line height for non-Japanese tracks with zero per-frame conversion overhead.
 - **Smart Language Detection**: Automatically hides the `Romaji` toggle button on English, Korean, and other non-Japanese songs.
 - **Seamless Per-Line Edge Alpha Dissolve**: Replaced overlay fade meshes with true per-line alpha opacity modulation for zero-seam edge dissolution on any theme with zero sliced characters.
 - **Frameless Cover Art & Window Border Polish**: Refined cover art dimensions with soft ambient drop shadow and subtle 1px border.
@@ -32,5 +33,5 @@
 
 ---
 **Binary Verification:**
-- `SHA256(eclipse.exe) = B9B53564743A2A1204FC2EBD017446C9DB301B454BF8C23D46E4E586D8059C40`
-- `SHA256(eclipse-v1.2.6-windows-x64.zip) = E110B4B1AEEA6999D5D9EB2589C73A019FBC579ACDD11CE89A0601F34097E56B`
+- `SHA256(eclipse.exe) = 9C7F404756CCEF43111DEF532EFBCB3947705115E00890E94B3BEB43114613B1`
+- `SHA256(eclipse-v1.2.6-windows-x64.zip) = D7FC06BABE2E512292102FE380E54AA6039A36221AFC783D29C1D40F75421F1F`
