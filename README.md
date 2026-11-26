@@ -21,7 +21,7 @@ A high-performance music player for Windows written in Rust with a calm, dark pu
 <br/>
 
 ### Cinematic Fullscreen Mode
-*Immersive ambient blurred background, live 12-hour local clock, crisp rounded artwork clipping, high-contrast HI-RES audio badges, and smoothly auto-centered synchronized lyrics (`F11` / `Esc`).*
+*Immersive ambient blurred background and smoothly auto-centered synchronized lyrics (`F11` / `Esc`).*
 
 ![Eclipse Fullscreen Mode](IMG/ss6.png)
 
