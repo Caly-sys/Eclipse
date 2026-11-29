@@ -83,7 +83,7 @@ A high-performance music player for Windows written in Rust with a calm, dark pu
 
 ---
 
-## ✦ What's New in v1.2.5
+## ✦ What's New in v1.2.6
 
 ### 🎧 Multi-Format Audio Downloader
 - **Format Flexibility**: Switch freely between **FLAC** (default, 24-bit / 48 kHz Hi-Res probing), **MP3** (320 kbps), **OPUS** (transparent speech/music codec), **M4A** (AAC), and uncompressed **WAV**.
