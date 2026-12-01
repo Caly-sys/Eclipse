@@ -112,7 +112,7 @@ Imported Spotify tracks can be played and downloaded without a key. Searching Yo
 - `.opus` and `.wv` files appear in the library but can't be played. This includes Opus downloads.
 - Removing a track that is in the queue can leave the queue out of order.
 - New files aren't added automatically. Run a scan.
-- Downloads don't follow the music folders you choose. If `C:\music\Muse` exists, they go to its `Downloads` folder.
+- Downloads don't follow the music folders you choose. If `C:Your_Folder/Downloads` exists, they go to its `Downloads` folder.
 - Spotify imports are limited to the first 100 tracks of a playlist.
 
 ## Your data
