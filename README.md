@@ -56,16 +56,6 @@
 
 The binary isn't code-signed, so Windows SmartScreen may warn you on first launch. Choose **More info**, then **Run anyway**.
 
-<details>
-<summary>SHA-256 checksums for v1.2.6</summary>
-
-| File | SHA-256 |
-|---|---|
-| `eclipse.exe` | `33F1A3DA522BC529917FB0D22A846A1D1F21FF5D1CE97C2EAC5877D1618F5DB3` |
-| `eclipse-v1.2.6-windows-x64.zip` | `D3AA9578E2462957EE742DFAE624BE48D00385989CD53583CA95382B93BE2A1E` |
-
-</details>
-
 ### Optional: streaming and downloads
 
 Both need [yt-dlp](https://github.com/yt-dlp/yt-dlp) and [FFmpeg](https://ffmpeg.org) on your `PATH`. Local playback works without them.
