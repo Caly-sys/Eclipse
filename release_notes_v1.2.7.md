@@ -25,7 +25,7 @@
 - The YouTube API key is sent in a header instead of the URL.
 - Writing genres into audio file tags is now opt-in (**Settings > Library**).
 - The Streaming settings tab no longer reads the disk and database every frame.
-- Tests no longer touch your real app data, and a Windows CI workflow was added.
+- Tests no longer touch your real app data.
 
 ---
 **Binary verification:**
