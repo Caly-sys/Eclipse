@@ -32,6 +32,7 @@ pub struct YouTubeProvider {
     base_timestamp: Arc<RwLock<Instant>>,
     base_position_secs: Arc<RwLock<f64>>,
     volume: Arc<RwLock<f32>>,
+    use_keyring: bool,
 }
 
 impl Default for YouTubeProvider {
@@ -53,6 +54,20 @@ impl YouTubeProvider {
             base_timestamp: Arc::new(RwLock::new(Instant::now())),
             base_position_secs: Arc::new(RwLock::new(0.0)),
             volume: Arc::new(RwLock::new(1.0)),
+            use_keyring: true,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn new_isolated() -> Self {
+        Self {
+            api_key: Arc::new(RwLock::new(None)),
+            connected: Arc::new(RwLock::new(false)),
+            playback_state: Arc::new(RwLock::new(StreamPlaybackState::default())),
+            base_timestamp: Arc::new(RwLock::new(Instant::now())),
+            base_position_secs: Arc::new(RwLock::new(0.0)),
+            volume: Arc::new(RwLock::new(1.0)),
+            use_keyring: false,
         }
     }
 
@@ -71,7 +86,9 @@ impl YouTubeProvider {
         if trimmed.is_empty() {
             self.clear_api_key()
         } else {
-            CredentialStore::save_youtube_api_key(trimmed)?;
+            if self.use_keyring {
+                CredentialStore::save_youtube_api_key(trimmed)?;
+            }
             *self.api_key.write().unwrap() = Some(trimmed.to_string());
             *self.connected.write().unwrap() = true;
             Ok(())
@@ -85,11 +102,13 @@ impl YouTubeProvider {
                 return Some(key.clone());
             }
         }
-        if let Ok(Some(stored)) = CredentialStore::get_youtube_api_key() {
-            if !stored.trim().is_empty() {
-                *self.api_key.write().unwrap() = Some(stored.clone());
-                *self.connected.write().unwrap() = true;
-                return Some(stored);
+        if self.use_keyring {
+            if let Ok(Some(stored)) = CredentialStore::get_youtube_api_key() {
+                if !stored.trim().is_empty() {
+                    *self.api_key.write().unwrap() = Some(stored.clone());
+                    *self.connected.write().unwrap() = true;
+                    return Some(stored);
+                }
             }
         }
         None
@@ -97,10 +116,36 @@ impl YouTubeProvider {
 
     /// Clear the stored YouTube API Key from memory and OS CredentialStore.
     pub fn clear_api_key(&self) -> Result<(), String> {
-        CredentialStore::clear_youtube_credentials()?;
+        if self.use_keyring {
+            CredentialStore::clear_youtube_credentials()?;
+        }
         *self.api_key.write().unwrap() = None;
         *self.connected.write().unwrap() = false;
         Ok(())
+    }
+
+    pub(crate) fn video_categories_url() -> String {
+        format!("{YOUTUBE_API_BASE}/videoCategories?part=snippet&regionCode=US")
+    }
+
+    pub(crate) fn videos_details_url(ids_param: &str) -> String {
+        format!("{YOUTUBE_API_BASE}/videos?part=snippet,contentDetails&id={ids_param}")
+    }
+
+    pub(crate) fn playlist_search_url(encoded_query: &str) -> String {
+        format!("{YOUTUBE_API_BASE}/search?part=snippet&type=playlist&maxResults=25&q={encoded_query}")
+    }
+
+    pub(crate) fn video_search_url(encoded_query: &str) -> String {
+        format!(
+            "{YOUTUBE_API_BASE}/search?part=snippet&type=video&videoCategoryId=10&maxResults=25&q={encoded_query}"
+        )
+    }
+
+    pub(crate) fn playlist_items_url(playlist_id: &str) -> String {
+        format!(
+            "{YOUTUBE_API_BASE}/playlistItems?part=snippet,contentDetails&playlistId={playlist_id}&maxResults=50"
+        )
     }
 
     /// Validate an API key against the YouTube Data API v3 categories endpoint.
@@ -110,11 +155,10 @@ impl YouTubeProvider {
             return Err(MISSING_KEY_ERROR.to_string());
         }
 
-        let url = format!(
-            "{YOUTUBE_API_BASE}/videoCategories?part=snippet&regionCode=US&key={trimmed}"
-        );
+        let url = Self::video_categories_url();
 
         match ureq::get(&url)
+            .set("X-goog-api-key", trimmed)
             .timeout(Duration::from_secs(10))
             .call()
         {
@@ -143,11 +187,10 @@ impl YouTubeProvider {
         // YouTube videos endpoint supports up to 50 comma-separated IDs per request
         for chunk in video_ids.chunks(50) {
             let ids_param = chunk.join(",");
-            let url = format!(
-                "{YOUTUBE_API_BASE}/videos?part=snippet,contentDetails&id={ids_param}&key={api_key}"
-            );
+            let url = Self::videos_details_url(&ids_param);
 
             let res = ureq::get(&url)
+                .set("X-goog-api-key", api_key)
                 .timeout(Duration::from_secs(10))
                 .call();
 
@@ -180,11 +223,10 @@ impl YouTubeProvider {
         };
 
         let encoded_query = url::form_urlencoded::byte_serialize(query.as_bytes()).collect::<String>();
-        let url = format!(
-            "{YOUTUBE_API_BASE}/search?part=snippet&type=playlist&maxResults=25&q={encoded_query}&key={api_key}"
-        );
+        let url = Self::playlist_search_url(&encoded_query);
 
         let resp = match ureq::get(&url)
+            .set("X-goog-api-key", &api_key)
             .timeout(Duration::from_secs(10))
             .call()
         {
@@ -261,11 +303,10 @@ impl StreamProvider for YouTubeProvider {
         }
 
         let encoded_query = url::form_urlencoded::byte_serialize(trimmed_query.as_bytes()).collect::<String>();
-        let url = format!(
-            "{YOUTUBE_API_BASE}/search?part=snippet&type=video&videoCategoryId=10&maxResults=25&q={encoded_query}&key={api_key}"
-        );
+        let url = Self::video_search_url(&encoded_query);
 
         let resp = match ureq::get(&url)
+            .set("X-goog-api-key", &api_key)
             .timeout(Duration::from_secs(10))
             .call()
         {
@@ -323,11 +364,10 @@ impl StreamProvider for YouTubeProvider {
             _ => return Err(MISSING_KEY_ERROR.to_string()),
         };
 
-        let url = format!(
-            "{YOUTUBE_API_BASE}/playlistItems?part=snippet,contentDetails&playlistId={playlist_id}&maxResults=50&key={api_key}"
-        );
+        let url = Self::playlist_items_url(playlist_id);
 
         let resp = match ureq::get(&url)
+            .set("X-goog-api-key", &api_key)
             .timeout(Duration::from_secs(10))
             .call()
         {
@@ -1201,7 +1241,7 @@ mod tests {
 
     #[test]
     fn test_youtube_provider_traits_and_lifecycle() {
-        let mut provider = YouTubeProvider::new().with_api_key("test_api_key_123");
+        let mut provider = YouTubeProvider::new_isolated().with_api_key("test_api_key_123");
 
         assert_eq!(provider.id(), "youtube");
         assert_eq!(provider.name(), "YouTube Music");
@@ -1255,12 +1295,28 @@ mod tests {
 
     #[test]
     fn test_missing_api_key_returns_error() {
-        let provider = YouTubeProvider::new();
+        let provider = YouTubeProvider::new_isolated();
         // Clear in-memory key explicitly
         *provider.api_key.write().unwrap() = None;
 
         let res = provider.search("Synthwave");
         assert!(res.is_err());
         assert_eq!(res.err().unwrap(), MISSING_KEY_ERROR);
+    }
+
+    #[test]
+    fn test_youtube_api_urls_omit_key_query_param() {
+        for url in [
+            YouTubeProvider::video_categories_url(),
+            YouTubeProvider::videos_details_url("abc,def"),
+            YouTubeProvider::playlist_search_url("lofi"),
+            YouTubeProvider::video_search_url("synthwave"),
+            YouTubeProvider::playlist_items_url("PL123"),
+        ] {
+            assert!(
+                !url.contains("key="),
+                "YouTube API URL must not leak key in query string: {url}"
+            );
+        }
     }
 }

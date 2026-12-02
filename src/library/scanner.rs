@@ -121,11 +121,32 @@ pub fn extract_artwork_from_file(path: &Path) -> Option<Vec<u8>> {
     None
 }
 
-const AUDIO_EXTENSIONS: &[&str] = &[
-    "flac", "mp3", "wav", "ogg", "m4a", "aac", "opus", "aiff", "wv",
+pub const AUDIO_EXTENSIONS: &[&str] = &[
+    "flac", "mp3", "wav", "ogg", "m4a", "aac", "aiff",
 ];
 
+pub const SHORT_CLIP_MAX_SECS: f64 = 15.0;
+
+#[derive(Debug, Clone, Default)]
+pub struct ScanOptions {
+    pub ignore_short_clips: bool,
+    pub known_paths: Option<std::collections::HashMap<String, u64>>,
+    pub write_genre_tags: bool,
+}
+
+pub fn should_ignore_short_clip(duration_secs: f64, ignore_short_clips: bool) -> bool {
+    ignore_short_clips && duration_secs > 0.0 && duration_secs < SHORT_CLIP_MAX_SECS
+}
+
 pub fn scan_directories(folders: &[String], db: &Database) -> (usize, usize) {
+    scan_directories_with_options(folders, db, ScanOptions::default())
+}
+
+pub fn scan_directories_with_options(
+    folders: &[String],
+    db: &Database,
+    opts: ScanOptions,
+) -> (usize, usize) {
     let mut total_scanned = 0;
     let mut added_or_updated = 0;
     let mut batch = Vec::with_capacity(150);
@@ -144,7 +165,22 @@ pub fn scan_directories(folders: &[String], db: &Database) -> (usize, usize) {
                     let ext_lower = ext.to_lowercase();
                     if AUDIO_EXTENSIONS.contains(&ext_lower.as_str()) {
                         total_scanned += 1;
+
+                        // Incremental diff: skip files already indexed with identical byte size.
+                        if let Some(ref known) = opts.known_paths {
+                            let path_str = path.to_string_lossy();
+                            if let Some(&known_size) = known.get(path_str.as_ref()) {
+                                let cur_size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+                                if known_size > 0 && cur_size == known_size {
+                                    continue;
+                                }
+                            }
+                        }
+
                         if let Some(track) = inspect_audio_file(path) {
+                            if should_ignore_short_clip(track.duration_secs, opts.ignore_short_clips) {
+                                continue;
+                            }
                             if crate::library::genre_fetcher::is_missing_or_unknown_genre(&track.genre) {
                                 missing_genres_found = true;
                             }
@@ -171,7 +207,10 @@ pub fn scan_directories(folders: &[String], db: &Database) -> (usize, usize) {
 
     // Trigger self-healing genre resolution for any discovered tracks with missing genres
     if missing_genres_found {
-        crate::library::genre_fetcher::start_genre_backfill(std::sync::Arc::new(db.clone()));
+        crate::library::genre_fetcher::start_genre_backfill(
+            std::sync::Arc::new(db.clone()),
+            opts.write_genre_tags,
+        );
     }
 
     // Automatically prune missing local tracks for the scanned library roots
@@ -307,6 +346,7 @@ pub fn inspect_audio_file(path: &Path) -> Option<Track> {
         favorite: false,
         has_art,
         folder,
+        added_at: 0.0,
     })
 }
 
@@ -435,5 +475,106 @@ mod tests {
         // Clean up cache file
         let cache_file = art_cache_path(dummy_path);
         let _ = fs::remove_file(cache_file);
+    }
+
+    fn write_test_wav(path: &Path, duration_secs: u32) {
+        let sample_rate: u32 = 8000;
+        let channels: u16 = 1;
+        let bits_per_sample: u16 = 8;
+        let data_size: u32 = sample_rate * duration_secs;
+        let riff_size: u32 = 36 + data_size;
+        let mut buf = Vec::with_capacity(44 + data_size as usize);
+        buf.extend_from_slice(b"RIFF");
+        buf.extend_from_slice(&riff_size.to_le_bytes());
+        buf.extend_from_slice(b"WAVE");
+        buf.extend_from_slice(b"fmt ");
+        buf.extend_from_slice(&16u32.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&channels.to_le_bytes());
+        buf.extend_from_slice(&sample_rate.to_le_bytes());
+        buf.extend_from_slice(&sample_rate.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&bits_per_sample.to_le_bytes());
+        buf.extend_from_slice(b"data");
+        buf.extend_from_slice(&data_size.to_le_bytes());
+        buf.resize(44 + data_size as usize, 0x80);
+        fs::write(path, buf).expect("write test wav");
+    }
+
+    #[test]
+    fn test_incremental_scan_skips_unchanged_and_indexes_new_or_modified() {
+        let dir = crate::config::TestTempDir::new("scanner_incremental");
+        let db = Database::open_in_memory().expect("open in-memory db");
+        let song1 = dir.path().join("song1.wav");
+        write_test_wav(&song1, 16);
+
+        let folders = vec![dir.path().to_string_lossy().to_string()];
+        let (total1, updated1) = scan_directories_with_options(
+            &folders,
+            &db,
+            ScanOptions {
+                ignore_short_clips: false,
+                known_paths: Some(db.get_local_track_paths_and_sizes().unwrap()),
+                write_genre_tags: false,
+            },
+        );
+        assert_eq!(total1, 1);
+        assert_eq!(updated1, 1);
+
+        // Rescan with no changes -> skips re-upserting unchanged file
+        let (total2, updated2) = scan_directories_with_options(
+            &folders,
+            &db,
+            ScanOptions {
+                ignore_short_clips: false,
+                known_paths: Some(db.get_local_track_paths_and_sizes().unwrap()),
+                write_genre_tags: false,
+            },
+        );
+        assert_eq!(total2, 1);
+        assert_eq!(updated2, 0);
+
+        // Add a new file + resize song1 -> both get indexed
+        let song2 = dir.path().join("song2.wav");
+        write_test_wav(&song2, 16);
+        write_test_wav(&song1, 18);
+        let (total3, updated3) = scan_directories_with_options(
+            &folders,
+            &db,
+            ScanOptions {
+                ignore_short_clips: false,
+                known_paths: Some(db.get_local_track_paths_and_sizes().unwrap()),
+                write_genre_tags: false,
+            },
+        );
+        assert_eq!(total3, 2);
+        assert_eq!(updated3, 2);
+        assert_eq!(db.get_all_tracks().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn test_ignore_short_clips_filters_under_15_seconds() {
+        let dir = crate::config::TestTempDir::new("scanner_short_clips");
+        let db = Database::open_in_memory().expect("open in-memory db");
+        let short_clip = dir.path().join("sfx_short.wav");
+        let full_track = dir.path().join("full_song.wav");
+        write_test_wav(&short_clip, 2);
+        write_test_wav(&full_track, 16);
+
+        let folders = vec![dir.path().to_string_lossy().to_string()];
+        let (scanned, added) = scan_directories_with_options(
+            &folders,
+            &db,
+            ScanOptions {
+                ignore_short_clips: true,
+                known_paths: None,
+                write_genre_tags: false,
+            },
+        );
+        assert_eq!(scanned, 2);
+        assert_eq!(added, 1);
+        let tracks = db.get_all_tracks().unwrap();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].title, "full_song");
     }
 }

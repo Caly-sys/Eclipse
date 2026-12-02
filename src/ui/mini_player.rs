@@ -997,6 +997,7 @@ mod tests {
                     album_artist: "".into(),
                     play_count: 0,
                     file_size: 1024,
+                    added_at: 0.0,
                 };
                 player.load_queue(vec![track], 0);
 
@@ -1066,6 +1067,7 @@ mod tests {
                     album_artist: "".into(),
                     play_count: 5,
                     file_size: 2048,
+                    added_at: 0.0,
                 };
                 player.load_queue(vec![track], 0);
 
@@ -1158,6 +1160,7 @@ mod tests {
                     album_artist: "".into(),
                     play_count: 0,
                     file_size: 2048,
+                    added_at: 0.0,
                 };
                 player.load_queue(vec![track], 0);
 
@@ -1350,6 +1353,7 @@ mod tests {
                     album_artist: "".into(),
                     play_count: 0,
                     file_size: 2048,
+                    added_at: 0.0,
                 };
                 player.load_queue(vec![track], 0);
 
@@ -1438,6 +1442,7 @@ mod tests {
                     album_artist: "".into(),
                     play_count: 0,
                     file_size: 2048,
+                    added_at: 0.0,
                 };
                 player.load_queue(vec![track], 0);
 

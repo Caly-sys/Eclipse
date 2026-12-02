@@ -176,60 +176,42 @@ impl StreamTrack {
     }
 }
 
-/// Supported audio download formats.
+/// Supported audio download formats (honest lossy formats matching YouTube source audio).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum DownloadFormat {
     #[default]
-    Flac,
-    Mp3,
-    Opus,
     M4a,
-    Wav,
+    Mp3,
 }
 
 impl DownloadFormat {
-    pub const ALL: [DownloadFormat; 5] = [
-        Self::Flac,
-        Self::Mp3,
-        Self::Opus,
-        Self::M4a,
-        Self::Wav,
-    ];
+    pub const ALL: [DownloadFormat; 2] = [Self::M4a, Self::Mp3];
 
     pub fn label(&self) -> &'static str {
         match self {
-            Self::Flac => "FLAC",
-            Self::Mp3 => "MP3",
-            Self::Opus => "OPUS",
             Self::M4a => "M4A",
-            Self::Wav => "WAV",
+            Self::Mp3 => "MP3",
         }
     }
 
     pub fn ext(&self) -> &'static str {
         match self {
-            Self::Flac => "flac",
-            Self::Mp3 => "mp3",
-            Self::Opus => "opus",
             Self::M4a => "m4a",
-            Self::Wav => "wav",
+            Self::Mp3 => "mp3",
         }
     }
 
     pub fn from_ext(ext: &str) -> Option<Self> {
         match ext.trim().to_lowercase().as_str() {
-            "flac" => Some(Self::Flac),
-            "mp3" => Some(Self::Mp3),
-            "opus" => Some(Self::Opus),
             "m4a" => Some(Self::M4a),
-            "wav" => Some(Self::Wav),
+            "mp3" => Some(Self::Mp3),
             _ => None,
         }
     }
 
     #[inline]
     pub fn is_lossless(&self) -> bool {
-        matches!(self, Self::Flac | Self::Wav)
+        false
     }
 }
 
@@ -597,13 +579,15 @@ mod tests {
 
     #[test]
     fn test_download_format_properties_and_serde() {
-        assert_eq!(DownloadFormat::default(), DownloadFormat::Flac);
-        assert_eq!(DownloadFormat::ALL.len(), 5);
+        assert_eq!(DownloadFormat::default(), DownloadFormat::M4a);
+        assert_eq!(DownloadFormat::ALL.len(), 2);
 
         for fmt in DownloadFormat::ALL {
             assert_eq!(DownloadFormat::from_ext(fmt.ext()), Some(fmt));
             assert_eq!(format!("{}", fmt), fmt.label());
+            assert!(!fmt.is_lossless());
         }
+        assert_eq!(DownloadFormat::from_ext("opus"), None);
 
         let track = StreamTrack::new(
             "dl_fmt_test",
@@ -617,15 +601,15 @@ mod tests {
         );
 
         let job_default = DownloadJob::new("dl_1", track.clone());
-        assert_eq!(job_default.format, DownloadFormat::Flac);
+        assert_eq!(job_default.format, DownloadFormat::M4a);
 
-        let job_opus = DownloadJob::with_format("dl_2", track, DownloadFormat::Opus);
-        assert_eq!(job_opus.format, DownloadFormat::Opus);
+        let job_mp3 = DownloadJob::with_format("dl_2", track, DownloadFormat::Mp3);
+        assert_eq!(job_mp3.format, DownloadFormat::Mp3);
 
         // Verify JSON serde backwards-compatibility when format field is absent
-        let mut job_val = serde_json::to_value(&job_opus).expect("serialize job");
+        let mut job_val = serde_json::to_value(&job_mp3).expect("serialize job");
         job_val.as_object_mut().unwrap().remove("format");
         let deserialized: DownloadJob = serde_json::from_value(job_val).expect("deserialize legacy job");
-        assert_eq!(deserialized.format, DownloadFormat::Flac);
+        assert_eq!(deserialized.format, DownloadFormat::M4a);
     }
 }

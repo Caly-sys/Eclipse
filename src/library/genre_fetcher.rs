@@ -252,7 +252,8 @@ pub fn get_genre_fetch_progress() -> Option<(usize, usize)> {
 }
 
 /// Start an asynchronous background backfill for all tracks in SQLite that lack a valid genre.
-pub fn start_genre_backfill(db: Arc<LibraryDatabase>) {
+/// Only writes ID3/FLAC/Vorbis tags into audio files on disk when `write_tags_to_files` is `true`.
+pub fn start_genre_backfill(db: Arc<LibraryDatabase>, write_tags_to_files: bool) {
     if GENRE_FETCH_RUNNING
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
@@ -303,9 +304,11 @@ pub fn start_genre_backfill(db: Arc<LibraryDatabase>) {
                                 track.id
                             );
                         }
-                        let path = Path::new(&track.path);
-                        if path.is_file() {
-                            let _ = embed_genre_in_file(path, trimmed);
+                        if write_tags_to_files {
+                            let path = Path::new(&track.path);
+                            if path.is_file() {
+                                let _ = embed_genre_in_file(path, trimmed);
+                            }
                         }
                     }
                 }
@@ -322,20 +325,22 @@ pub fn start_genre_backfill(db: Arc<LibraryDatabase>) {
     });
 }
 
-/// Queue an individual track for asynchronous background genre resolution and file self-healing.
+/// Queue an individual track for asynchronous background genre resolution.
+/// Only writes tags into the audio file on disk when `write_tags_to_files` is `true`.
 pub fn queue_genre_backfill(
     db: Arc<LibraryDatabase>,
     track_id: i64,
     path: PathBuf,
     artist: String,
     title: String,
+    write_tags_to_files: bool,
 ) {
     thread::spawn(move || {
         if let Some(genre) = fetch_track_genre(&artist, &title) {
             let trimmed = genre.trim();
             if !trimmed.is_empty() {
                 let _ = db.update_track_genre(track_id, trimmed);
-                if path.is_file() {
+                if write_tags_to_files && path.is_file() {
                     let _ = embed_genre_in_file(&path, trimmed);
                 }
             }

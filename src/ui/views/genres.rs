@@ -23,6 +23,7 @@ pub fn render_genres(
     theme: &Theme,
     db: &Database,
     on_refresh_library: &mut bool,
+    write_genre_tags: bool,
 ) {
     let progress = crate::library::genre_fetcher::get_genre_fetch_progress();
     let is_running = crate::library::genre_fetcher::is_genre_fetch_running() || progress.is_some();
@@ -52,7 +53,7 @@ pub fn render_genres(
     }
 
     // Main Genres View Header & Action Bar
-    render_header_and_action_bar(ui, theme, db, state, is_running, progress);
+    render_header_and_action_bar(ui, theme, db, state, is_running, progress, write_genre_tags);
 
     ui.add_space(14.0);
 
@@ -235,6 +236,7 @@ fn render_header_and_action_bar(
     state: &mut GenresViewState,
     is_running: bool,
     progress: Option<(usize, usize)>,
+    write_genre_tags: bool,
 ) {
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
@@ -351,7 +353,10 @@ fn render_header_and_action_bar(
                 ui.painter().galley(text_pos, galley, text_color);
 
                 if resp.clicked() {
-                    crate::library::genre_fetcher::start_genre_backfill(Arc::new(db.clone()));
+                    crate::library::genre_fetcher::start_genre_backfill(
+                        Arc::new(db.clone()),
+                        write_genre_tags,
+                    );
                     state.was_fetching = true;
                     ui.ctx().request_repaint();
                 }
@@ -697,6 +702,7 @@ mod tests {
             favorite: false,
             has_art: false,
             folder: "C:/music".to_string(),
+            added_at: 0.0,
         }
     }
 
@@ -747,6 +753,7 @@ mod tests {
                     &theme,
                     &db,
                     &mut on_refresh,
+                    false,
                 );
 
                 assert_eq!(state.selected_genre, None);
@@ -788,6 +795,7 @@ mod tests {
                     &theme,
                     &db,
                     &mut on_refresh,
+                    false,
                 );
 
                 assert_eq!(state.selected_genre, None);
@@ -820,6 +828,7 @@ mod tests {
                     &theme,
                     &db,
                     &mut on_refresh,
+                    false,
                 );
 
                 assert_eq!(state.selected_genre, None);
@@ -855,6 +864,7 @@ mod tests {
                     &theme,
                     &db,
                     &mut on_refresh,
+                    false,
                 );
 
                 assert_eq!(state.selected_genre, Some("Rock".to_string()));

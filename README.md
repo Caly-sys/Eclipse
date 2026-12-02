@@ -2,7 +2,7 @@
 
 **Music, in the dark.** A local-first music player for Windows, written in Rust, with a dark purple interface built on [egui](https://github.com/emilk/egui).
 
-[![Release](https://img.shields.io/badge/release-v1.2.6-7c3aed?style=flat-square)](https://github.com/Caly-sys/Eclipse/releases/tag/v1.2.6)
+[![Release](https://img.shields.io/badge/release-v1.2.7-7c3aed?style=flat-square)](https://github.com/Caly-sys/Eclipse/releases/tag/v1.2.7)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-3b82f6?style=flat-square)](https://github.com/Caly-sys/Eclipse/releases)
 [![Rust](https://img.shields.io/badge/rust-1.88%2B-ea580c?style=flat-square)](https://www.rust-lang.org)
 [![License](https://img.shields.io/badge/license-MIT-10b981?style=flat-square)](LICENSE)
@@ -13,16 +13,17 @@
 
 ### Playback
 - Plays FLAC, MP3, WAV, Ogg Vorbis, AAC and ALAC (M4A), and AIFF
-- Gapless playback, pause and resume fades, and crossfade on manual track changes
+- Gapless playback, pause and resume fades, and crossfade on track transitions
 - ReplayGain from file tags (track or album)
 - Shuffle that spreads out tracks by the same artist, repeat modes, "Play next" and "Add to queue"
 - Output device selection, and your last session restored on launch
 
 ### Library
 - Browse by songs, albums, artists, genres or folders
+- Live folder watching and incremental startup scans for new, modified, or moved tracks
 - Playlists, favorites and smart lists: Recently Played, Most Played, Recently Added, Never Played and Random Discovery
 - Search with `Ctrl + K`
-- Missing genres are looked up online after a scan
+- Missing genres can be looked up online after a scan (stored in SQLite by default; optional tag writing in Settings)
 
 ### Lyrics and visuals
 - Synced lyrics from `.lrc` files, embedded tags or [LRCLIB](https://lrclib.net); click a line to jump to it
@@ -34,7 +35,7 @@
 ### Online
 - Import a public Spotify track, album or playlist link, with no Spotify account
 - Match imported tracks against your local files, or save them as a playlist
-- Stream unmatched tracks from YouTube, or download them as FLAC, MP3, Opus, M4A or WAV
+- Stream unmatched tracks via local audio cache, or download them as M4A or MP3
 - Search YouTube Music with your own API key
 
 ## Screenshots
@@ -55,6 +56,16 @@
 2. Put it in any folder and run it. There is no installer.
 
 The binary isn't code-signed, so Windows SmartScreen may warn you on first launch. Choose **More info**, then **Run anyway**.
+
+<details>
+<summary>SHA-256 checksums for v1.2.7</summary>
+
+| File | SHA-256 |
+|---|---|
+| `eclipse.exe` | `297F681AF8F80A2EA87EE22F5E30412943F8E4C20988B1455D259D4D7DA91CF2` |
+| `eclipse-v1.2.7-windows-x64.zip` | `C4DA0CD7DCC22FDABFF93C77F79E07018FF0E6A6D1B803F8D9A1FE132BB1B1B5` |
+
+</details>
 
 ### Optional: streaming and downloads
 
@@ -96,9 +107,9 @@ Paste a public Spotify link into the **Spotify** page and press **Import**. From
 
 Eclipse reads only track details from Spotify. Audio comes from YouTube: it is fetched with yt-dlp, cached (up to 500 MB) and played by Eclipse. Matches are automatic, so check that you got the version you expected.
 
-> **About quality:** YouTube audio is lossy. Saving it as FLAC or WAV makes a larger file but doesn't restore any detail, even if the app labels it Hi-Res.
+> **About quality:** YouTube audio sources are lossy, so Eclipse downloads as M4A or MP3 without upscaling.
 
-Downloads are saved to the `Downloads` folder inside your Windows `Music` folder.
+Downloads are saved to the `Downloads` subfolder of your first configured music folder in **Settings > Library** (falling back to your Windows `Music\Downloads` folder).
 
 ### YouTube API key (optional)
 
@@ -106,14 +117,8 @@ Imported Spotify tracks can be played and downloaded without a key. Searching Yo
 
 ## Known issues
 
-- The equalizer, exclusive mode, buffer size and Smart LUFS measurement are not functional yet.
-- **Scan on startup**, **Ignore short clips**, the Lyrics settings, **Compact sidebar**, **Show spectrum** and **Experimental streaming** currently have no effect.
-- Repeat One advances to the next track when gapless playback is on (the default).
-- `.opus` and `.wv` files appear in the library but can't be played. This includes Opus downloads.
-- Removing a track that is in the queue can leave the queue out of order.
-- New files aren't added automatically. Run a scan.
-- Downloads don't follow the music folders you choose. If `C:Your_Folder/Downloads` exists, they go to its `Downloads` folder.
-- Spotify imports are limited to the first 100 tracks of a playlist.
+- Equalizer DSP, WASAPI exclusive mode, buffer size, and Smart LUFS measurement are hidden from Settings until their audio-thread hooks are implemented.
+- Spotify playlist imports are limited to the first 100 tracks returned by public embed metadata.
 
 ## Your data
 
@@ -128,7 +133,7 @@ Imported Spotify tracks can be played and downloaded without a key. Searching Yo
 
 To reset the app, close it and delete `%APPDATA%\Eclipse`. This removes your playlists and history. Your YouTube API key is stored separately; use **Clear** in **Settings > Streaming** to remove it.
 
-> **Note:** when a track has no genre, Eclipse looks one up and **writes it into the audio file**.
+> **Note:** When a track has no genre, Eclipse stores the fetched genre in SQLite by default; writing genre tags back into audio files on disk is opt-in under **Settings > Library**.
 
 ### Network use
 
@@ -151,9 +156,6 @@ cd Eclipse
 cargo build --release
 .\target\release\eclipse.exe
 ```
-
-> [!WARNING]
-> Some tests use your real `%APPDATA%\Eclipse` folder: they write to the library and clear the stream cache. Back it up before running `cargo test`.
 
 ## Project layout
 

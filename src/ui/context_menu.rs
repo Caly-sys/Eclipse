@@ -532,11 +532,7 @@ pub fn render_track_context_menu(
                             .show(ui, |ui| {
                                 ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
                                 for pl in matching_playlists {
-                                    let label = if pl.name.len() > 18 {
-                                        format!("{}...", &pl.name[..15])
-                                    } else {
-                                        pl.name.clone()
-                                    };
+                                    let label = truncate_playlist_name(&pl.name);
                                     let pl_resp = context_menu_button(
                                         ui,
                                         Icon::Playlist,
@@ -573,6 +569,14 @@ pub fn render_track_context_menu(
     action_to_emit
 }
 
+pub(crate) fn truncate_playlist_name(name: &str) -> String {
+    if name.chars().count() > 18 {
+        format!("{}...", name.chars().take(15).collect::<String>())
+    } else {
+        name.to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -598,6 +602,7 @@ mod tests {
             favorite: false,
             has_art: false,
             folder: "C:/music".into(),
+            added_at: 0.0,
         }
     }
 
@@ -829,5 +834,22 @@ mod tests {
             Some(TrackContextMenuAction::RequestDelete(track.clone()))
         );
         assert!(state.is_none(), "Context menu must close after action emission");
+    }
+
+    #[test]
+    fn test_truncate_playlist_name_utf8_and_emoji() {
+        assert_eq!(truncate_playlist_name("Short List"), "Short List");
+        assert_eq!(
+            truncate_playlist_name("JPop プレイリスト"),
+            "JPop プレイリスト"
+        );
+        assert_eq!(
+            truncate_playlist_name("JPop プレイリスト — お気に入りベスト"),
+            "JPop プレイリスト — お..."
+        );
+        assert_eq!(
+            truncate_playlist_name("🎵🎶🔥 Midnight Vibes プレイリスト"),
+            "🎵🎶🔥 Midnight Vi..."
+        );
     }
 }

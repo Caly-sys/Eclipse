@@ -7,12 +7,30 @@ use egui::{
     vec2, Color32, Frame, Layout, Margin, Rect, RichText, Rounding, ScrollArea, Stroke, TextEdit, Ui,
 };
 
+#[derive(Clone, Debug)]
+struct StreamingTabCache {
+    has_youtube: bool,
+    stream_tracks_count: usize,
+    cache_size_bytes: u64,
+    needs_refresh: bool,
+}
+
+impl Default for StreamingTabCache {
+    fn default() -> Self {
+        Self {
+            has_youtube: false,
+            stream_tracks_count: 0,
+            cache_size_bytes: 0,
+            needs_refresh: true,
+        }
+    }
+}
+
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SettingsTab {
     #[default]
     Appearance,
     Audio,
-    Equalizer,
     Library,
     Lyrics,
     Streaming,
@@ -20,10 +38,9 @@ pub enum SettingsTab {
 }
 
 impl SettingsTab {
-    pub const ALL: [SettingsTab; 7] = [
+    pub const ALL: [SettingsTab; 6] = [
         SettingsTab::Appearance,
         SettingsTab::Audio,
-        SettingsTab::Equalizer,
         SettingsTab::Library,
         SettingsTab::Lyrics,
         SettingsTab::Streaming,
@@ -34,7 +51,6 @@ impl SettingsTab {
         match self {
             SettingsTab::Appearance => "Appearance",
             SettingsTab::Audio => "Audio",
-            SettingsTab::Equalizer => "Equalizer",
             SettingsTab::Library => "Library",
             SettingsTab::Lyrics => "Lyrics",
             SettingsTab::Streaming => "Streaming",
@@ -312,11 +328,14 @@ pub fn render_settings(
             );
             ui.add_space(12.0);
 
-            // 2. Horizontal pill tab bar (7 tabs)
+            // 2. Horizontal pill tab bar
             let tab_id = egui::Id::new("eclipse_settings_active_tab");
+            let prev_tab_id = egui::Id::new("eclipse_settings_prev_tab");
+            let streaming_cache_id = egui::Id::new("settings_streaming_tab_cache");
             let mut current_tab = ui
                 .ctx()
                 .data_mut(|d| *d.get_temp_mut_or_insert_with(tab_id, SettingsTab::default));
+            let prev_tab: Option<SettingsTab> = ui.ctx().data(|d| d.get_temp(prev_tab_id));
 
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
@@ -361,6 +380,14 @@ pub fn render_settings(
 
             ui.add_space(8.0);
 
+            if current_tab == SettingsTab::Streaming && prev_tab != Some(SettingsTab::Streaming) {
+                ui.ctx().data_mut(|d| {
+                    let entry = d.get_temp_mut_or_insert_with(streaming_cache_id, StreamingTabCache::default);
+                    entry.needs_refresh = true;
+                });
+            }
+            ui.ctx().data_mut(|d| d.insert_temp(prev_tab_id, current_tab));
+
             // 3. Tab Contents
             match current_tab {
                 SettingsTab::Appearance => {
@@ -369,11 +396,8 @@ pub fn render_settings(
                 SettingsTab::Audio => {
                     render_audio_tab(ui, cfg, theme);
                 }
-                SettingsTab::Equalizer => {
-                    render_equalizer_tab(ui, cfg, theme);
-                }
                 SettingsTab::Library => {
-                    render_library_tab(ui, cfg, theme, on_rescan, on_add_folder);
+                    render_library_tab(ui, cfg, theme, on_rescan, on_add_folder, db, on_refresh_library);
                 }
                 SettingsTab::Lyrics => {
                     render_lyrics_tab(ui, cfg, theme);
@@ -596,41 +620,6 @@ fn render_audio_tab(ui: &mut Ui, cfg: &mut AppConfig, theme: &Theme) {
         },
     );
 
-    // 2. Exclusive mode
-    setting_row_card(
-        ui,
-        theme,
-        "Exclusive mode",
-        "WASAPI exclusive — bypasses the Windows mixer for bit-perfect output.",
-        |ui| {
-            pill_toggle_switch(ui, &mut cfg.audio.exclusive_mode, theme);
-        },
-    );
-
-    // 3. Buffer
-    setting_row_card(
-        ui,
-        theme,
-        "Buffer",
-        "Lower = snappier, higher = safer on busy systems.",
-        |ui| {
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::Slider::new(&mut cfg.audio.buffer_ms, 20..=500)
-                        .step_by(10.0)
-                        .show_value(false),
-                );
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new(format!("{:>3} ms", cfg.audio.buffer_ms))
-                        .monospace()
-                        .size(12.5)
-                        .color(theme.text_primary),
-                );
-            });
-        },
-    );
-
     // SECTION 2: TRANSITIONS
     section_header(ui, "TRANSITIONS", theme);
 
@@ -701,184 +690,16 @@ fn render_audio_tab(ui: &mut Ui, cfg: &mut AppConfig, theme: &Theme) {
         ui,
         theme,
         "Volume leveling",
-        "ReplayGain from tags, or Smart: Eclipse measures each track (EBU R128) as you listen.",
+        "ReplayGain loudness normalization read from file tags.",
         |ui| {
             let options = [
                 ("off", "Off"),
                 ("rg_track", "RG Track"),
                 ("rg_album", "RG Album"),
-                ("smart_lufs", "Smart LUFS"),
             ];
             segmented_pill_group(ui, &options, &mut cfg.audio.volume_leveling, theme);
         },
     );
-
-    // 8. Smart target
-    setting_row_card(
-        ui,
-        theme,
-        "Smart target",
-        "Target loudness level for Smart LUFS normalization.",
-        |ui| {
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::Slider::new(&mut cfg.audio.smart_target_lufs, -24.0..=-9.0)
-                        .step_by(1.0)
-                        .show_value(false),
-                );
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new(format!("{:>3.0} LUFS", cfg.audio.smart_target_lufs))
-                        .monospace()
-                        .size(12.5)
-                        .color(theme.text_primary),
-                );
-            });
-        },
-    );
-}
-
-fn render_equalizer_tab(ui: &mut Ui, cfg: &mut AppConfig, theme: &Theme) {
-    section_header(ui, "EQUALIZER CONFIGURATION", theme);
-
-    // 1. Master EQ toggle
-    setting_row_card(
-        ui,
-        theme,
-        "Master Equalizer",
-        "Enable or disable real-time 10-band parametric audio shaping.",
-        |ui| {
-            pill_toggle_switch(ui, &mut cfg.equalizer.enabled, theme);
-        },
-    );
-
-    // 2. Preset dropdown
-    setting_row_card(
-        ui,
-        theme,
-        "Equalizer preset",
-        "Factory tuning presets or custom frequency curves.",
-        |ui| {
-            egui::ComboBox::from_id_salt("settings_eq_preset")
-                .width(180.0)
-                .selected_text(&cfg.equalizer.preset)
-                .show_ui(ui, |ui| {
-                    for preset_name in &["Flat", "Bass Boost", "Vocal", "Harman", "V-Shape", "Custom"] {
-                        let is_sel = cfg.equalizer.preset == *preset_name;
-                        if ui.selectable_label(is_sel, *preset_name).clicked() {
-                            cfg.equalizer.apply_preset(preset_name);
-                        }
-                    }
-                });
-        },
-    );
-
-    // 3. Preamp slider
-    setting_row_card(
-        ui,
-        theme,
-        "Preamp gain",
-        "Input gain before frequency processing.",
-        |ui| {
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::Slider::new(&mut cfg.equalizer.preamp_db, -12.0..=12.0)
-                        .step_by(0.5)
-                        .show_value(false),
-                );
-                ui.add_space(8.0);
-                let sign = if cfg.equalizer.preamp_db > 0.0 { "+" } else { "" };
-                ui.label(
-                    RichText::new(format!("{}{:.1} dB", sign, cfg.equalizer.preamp_db))
-                        .monospace()
-                        .size(12.5)
-                        .color(theme.text_primary),
-                );
-            });
-        },
-    );
-
-    section_header(ui, "FREQUENCY BANDS", theme);
-
-    // 4. 10-Band Graphic Rack Card
-    let palette = theme.bento_palette();
-    Frame::none()
-        .fill(palette.bg_card)
-        .stroke(Stroke::NONE)
-        .rounding(Rounding::same(8.0))
-        .inner_margin(Margin {
-            left: 18.0,
-            right: 18.0,
-            top: 16.0,
-            bottom: 16.0,
-        })
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("10-Band Graphic Equalizer")
-                        .size(13.5)
-                        .strong()
-                        .color(palette.text_primary),
-                );
-                ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Reset to Flat").clicked() {
-                        cfg.equalizer.apply_preset("Flat");
-                    }
-                });
-            });
-            ui.add_space(2.0);
-            ui.label(
-                RichText::new("Adjust discrete frequency bands from -12.0 dB to +12.0 dB.")
-                    .size(11.5)
-                    .color(palette.text_secondary),
-            );
-            ui.add_space(14.0);
-
-            let freqs = [
-                "31Hz", "62Hz", "125Hz", "250Hz", "500Hz", "1kHz", "2kHz", "4kHz", "8kHz", "16kHz",
-            ];
-
-            ui.horizontal(|ui| {
-                let avail_w = ui.available_width();
-                let col_w = (avail_w / 10.0).max(36.0);
-                for (i, freq) in freqs.iter().enumerate() {
-                    ui.allocate_ui_with_layout(
-                        vec2(col_w, 160.0),
-                        Layout::top_down(egui::Align::Center),
-                        |ui| {
-                            let val = cfg.equalizer.bands[i];
-                            let sign = if val > 0.0 { "+" } else { "" };
-                            ui.label(
-                                RichText::new(format!("{}{:.1}", sign, val))
-                                    .monospace()
-                                    .size(10.5)
-                                    .color(if val.abs() > 0.01 {
-                                        theme.accent
-                                    } else {
-                                        theme.text_muted
-                                    }),
-                            );
-                            ui.add_space(2.0);
-                            let slider_resp = ui.add(
-                                egui::Slider::new(&mut cfg.equalizer.bands[i], -12.0..=12.0)
-                                    .vertical()
-                                    .step_by(0.5)
-                                    .show_value(false),
-                            );
-                            if slider_resp.changed() {
-                                cfg.equalizer.preset = "Custom".to_string();
-                            }
-                            ui.add_space(4.0);
-                            ui.label(
-                                RichText::new(*freq)
-                                    .size(11.0)
-                                    .color(theme.text_secondary),
-                            );
-                        },
-                    );
-                }
-            });
-        });
 }
 
 fn render_library_tab(
@@ -887,6 +708,8 @@ fn render_library_tab(
     theme: &Theme,
     on_rescan: &mut bool,
     on_add_folder: &mut bool,
+    db: Option<&crate::library::db::Database>,
+    on_refresh_library: Option<&mut bool>,
 ) {
     section_header(ui, "MONITORED FOLDERS", theme);
 
@@ -963,10 +786,48 @@ fn render_library_tab(
                 );
             } else {
                 for (i, folder) in cfg.music_folders.iter().enumerate() {
+                    let folder_exists = std::path::Path::new(folder).exists();
                     ui.horizontal(|ui| {
-                        render_icon(ui, Icon::Folder, 14.0, palette.accent);
+                        render_icon(
+                            ui,
+                            Icon::Folder,
+                            14.0,
+                            if folder_exists {
+                                palette.accent
+                            } else {
+                                Color32::from_rgb(255, 170, 60)
+                            },
+                        );
                         ui.add_space(4.0);
-                        ui.label(RichText::new(folder).size(12.5).color(palette.text_primary));
+                        ui.label(
+                            RichText::new(folder)
+                                .size(12.5)
+                                .color(if folder_exists {
+                                    palette.text_primary
+                                } else {
+                                    palette.text_muted
+                                }),
+                        );
+
+                        if !folder_exists {
+                            ui.add_space(4.0);
+                            let tag_bg = Color32::from_rgba_premultiplied(255, 170, 60, 32);
+                            let tag_text = Color32::from_rgb(255, 180, 80);
+                            egui::Frame::none()
+                                .fill(tag_bg)
+                                .rounding(Rounding::same(4.0))
+                                .inner_margin(Margin::symmetric(5.0, 2.0))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new("Missing / Moved")
+                                            .size(10.0)
+                                            .color(tag_text)
+                                            .strong(),
+                                    );
+                                })
+                                .response
+                                .on_hover_text("This folder does not exist on disk. Click (X) to remove it from Eclipse.");
+                        }
 
                         ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
                             if icon_button(ui, Icon::Close, 11.0, palette.text_muted)
@@ -984,8 +845,20 @@ fn render_library_tab(
             }
 
             if let Some(idx) = to_remove {
-                cfg.music_folders.remove(idx);
+                let removed_folder = cfg.music_folders.remove(idx);
                 cfg.library.music_folders = cfg.music_folders.clone();
+                let _ = cfg.save();
+                if let Some(db_ref) = db {
+                    let remaining: Vec<std::path::PathBuf> = cfg
+                        .music_folders
+                        .iter()
+                        .map(std::path::PathBuf::from)
+                        .collect();
+                    let _ = db_ref.prune_tracks_in_folder(&removed_folder, &remaining);
+                    if let Some(on_refresh) = on_refresh_library {
+                        *on_refresh = true;
+                    }
+                }
             }
 
             ui.add_space(12.0);
@@ -1042,6 +915,17 @@ fn render_library_tab(
         "Filter out ringtones, sound effects, and samples under 15 seconds.",
         |ui| {
             pill_toggle_switch(ui, &mut cfg.library.ignore_short_clips, theme);
+        },
+    );
+
+    // 4. Write fetched genre tags back to audio files (opt-in)
+    setting_row_card(
+        ui,
+        theme,
+        "Write fetched genres into audio file tags",
+        "When disabled (default), fetched genres are stored only in Eclipse's SQLite database.",
+        |ui| {
+            pill_toggle_switch(ui, &mut cfg.library.write_genre_tags_to_files, theme);
         },
     );
 }
@@ -1128,9 +1012,7 @@ fn render_streaming_tab(
     mut on_refresh_library: Option<&mut bool>,
 ) {
     let youtube_input_id = egui::Id::new("settings_streaming_youtube_api_key");
-    let mut youtube_input: String = ui.data(|d| d.get_temp(youtube_input_id)).unwrap_or_else(|| {
-        CredentialStore::get_youtube_api_key().ok().flatten().unwrap_or_default()
-    });
+    let cache_state_id = egui::Id::new("settings_streaming_tab_cache");
 
     let youtube_msg_id = egui::Id::new("settings_streaming_youtube_status_msg");
     let mut youtube_msg: Option<String> = ui.data(|d| d.get_temp(youtube_msg_id));
@@ -1141,21 +1023,40 @@ fn render_streaming_tab(
     let delete_msg_id = egui::Id::new("settings_streaming_delete_status_msg");
     let mut delete_msg: Option<String> = ui.data(|d| d.get_temp(delete_msg_id));
 
-    let fallback_db = if db.is_none() {
-        crate::library::db::Database::open().ok()
-    } else {
-        None
-    };
-    let active_db = db.or(fallback_db.as_ref());
-    let stream_tracks_count = active_db
-        .and_then(|d| d.get_stream_tracks_count().ok())
-        .unwrap_or(0);
+    let mut tab_cache: StreamingTabCache = ui
+        .data(|d| d.get_temp(cache_state_id))
+        .unwrap_or_default();
 
-    let has_youtube = CredentialStore::get_youtube_api_key()
-        .ok()
-        .flatten()
-        .map(|s| !s.trim().is_empty())
-        .unwrap_or(false);
+    let mut youtube_input_opt: Option<String> = ui.data(|d| d.get_temp(youtube_input_id));
+    if youtube_input_opt.is_none() || tab_cache.needs_refresh {
+        let key_opt = CredentialStore::get_youtube_api_key().ok().flatten();
+        tab_cache.has_youtube = key_opt.as_ref().is_some_and(|s| !s.trim().is_empty());
+        if youtube_input_opt.is_none() {
+            youtube_input_opt = Some(key_opt.unwrap_or_default());
+        }
+        tab_cache.stream_tracks_count = db
+            .and_then(|d| d.get_stream_tracks_count().ok())
+            .unwrap_or(0);
+        tab_cache.cache_size_bytes = crate::streams::downloader::get_stream_cache_size();
+        tab_cache.needs_refresh = false;
+    }
+
+    let mut youtube_input = youtube_input_opt.unwrap_or_default();
+    let stream_tracks_count = tab_cache.stream_tracks_count;
+    let has_youtube = tab_cache.has_youtube;
+
+    section_header(ui, "STREAMING ACCESS", theme);
+
+    // Master streaming toggle (controls Stream section in sidebar)
+    setting_row_card(
+        ui,
+        theme,
+        "Experimental streaming",
+        "Enable Spotify & YouTube Music views in the sidebar and stream playback.",
+        |ui| {
+            pill_toggle_switch(ui, &mut cfg.streaming.enable_streaming, theme);
+        },
+    );
 
     section_header(ui, "SIDEBAR INTEGRATIONS", theme);
 
@@ -1219,6 +1120,7 @@ fn render_streaming_tab(
                     let trimmed = youtube_input.trim();
                     if !trimmed.is_empty() {
                         let _ = CredentialStore::save_youtube_api_key(trimmed);
+                        tab_cache.has_youtube = true;
                         youtube_msg = Some("YouTube API key saved to Windows vault.".to_string());
                     }
                 }
@@ -1226,6 +1128,7 @@ fn render_streaming_tab(
                 if dark_pill_button(ui, "Clear", None).clicked() {
                     let _ = CredentialStore::clear_youtube_credentials();
                     youtube_input.clear();
+                    tab_cache.has_youtube = false;
                     youtube_msg = Some("YouTube API key cleared.".to_string());
                 }
             });
@@ -1239,7 +1142,7 @@ fn render_streaming_tab(
 
     section_header(ui, "STORAGE & STREAM CACHE", theme);
 
-    let cache_size = crate::streams::downloader::get_stream_cache_size();
+    let cache_size = tab_cache.cache_size_bytes;
     let mut cleared_freed = None;
 
     setting_row_card(
@@ -1261,6 +1164,7 @@ fn render_streaming_tab(
 
                 if dark_pill_button(ui, "Clear Stream Cache", None).clicked() {
                     cleared_freed = Some(crate::streams::downloader::clear_stream_cache());
+                    tab_cache.needs_refresh = true;
                 }
             });
         },
@@ -1271,6 +1175,7 @@ fn render_streaming_tab(
             Ok(freed) => {
                 let freed_mb = freed as f64 / (1024.0 * 1024.0);
                 cache_msg = Some(format!("Stream cache cleared ({freed_mb:.1} MB freed)"));
+                tab_cache.cache_size_bytes = 0;
                 ui.ctx().request_repaint();
             }
             Err(e) => {
@@ -1299,9 +1204,10 @@ fn render_streaming_tab(
                 ui.add_space(8.0);
 
                 if dark_pill_button(ui, "Delete All Stream Songs", Some(Icon::Trash)).clicked() {
-                    if let Some(d) = active_db {
+                    if let Some(d) = db {
                         match d.delete_all_stream_tracks() {
                             Ok(deleted) => {
+                                tab_cache.stream_tracks_count = 0;
                                 delete_msg = Some(format!("Removed {deleted} stream tracks from library."));
                                 if let Some(ref mut refresh) = on_refresh_library {
                                     **refresh = true;
@@ -1323,20 +1229,8 @@ fn render_streaming_tab(
         ui.label(RichText::new(msg).size(11.0).color(theme.accent));
     }
 
-    section_header(ui, "EXPERIMENTAL", theme);
-
-    // 4. Enable experimental streaming
-    setting_row_card(
-        ui,
-        theme,
-        "Experimental streaming",
-        "Enable early preview streaming endpoints and remote playlist sync.",
-        |ui| {
-            pill_toggle_switch(ui, &mut cfg.streaming.enable_streaming, theme);
-        },
-    );
-
     ui.data_mut(|d| {
+        d.insert_temp(cache_state_id, tab_cache);
         d.insert_temp(youtube_input_id, youtube_input);
         d.insert_temp(youtube_msg_id, youtube_msg);
         d.insert_temp(cache_msg_id, cache_msg);
@@ -1374,14 +1268,13 @@ mod tests {
 
     #[test]
     fn test_settings_tab_all_count_and_labels() {
-        assert_eq!(SettingsTab::ALL.len(), 7);
+        assert_eq!(SettingsTab::ALL.len(), 6);
         assert_eq!(SettingsTab::ALL[0].label(), "Appearance");
         assert_eq!(SettingsTab::ALL[1].label(), "Audio");
-        assert_eq!(SettingsTab::ALL[2].label(), "Equalizer");
-        assert_eq!(SettingsTab::ALL[3].label(), "Library");
-        assert_eq!(SettingsTab::ALL[4].label(), "Lyrics");
-        assert_eq!(SettingsTab::ALL[5].label(), "Streaming");
-        assert_eq!(SettingsTab::ALL[6].label(), "Shortcuts");
+        assert_eq!(SettingsTab::ALL[2].label(), "Library");
+        assert_eq!(SettingsTab::ALL[3].label(), "Lyrics");
+        assert_eq!(SettingsTab::ALL[4].label(), "Streaming");
+        assert_eq!(SettingsTab::ALL[5].label(), "Shortcuts");
     }
 
     #[test]
@@ -1407,7 +1300,6 @@ mod tests {
                     ("off", "Off"),
                     ("rg_track", "RG Track"),
                     ("rg_album", "RG Album"),
-                    ("smart_lufs", "Smart LUFS"),
                 ];
                 let mut current = "off".to_string();
                 let _changed = segmented_pill_group(ui, &options, &mut current, &theme);
@@ -1531,6 +1423,7 @@ mod tests {
             favorite: false,
             has_art: false,
             folder: String::new(),
+            added_at: 0.0,
         };
         db.upsert_track(&stream_track).expect("insert stream track");
         assert_eq!(db.get_stream_tracks_count().unwrap(), 1);

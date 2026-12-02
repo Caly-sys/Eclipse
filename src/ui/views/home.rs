@@ -169,6 +169,7 @@ fn lerp_channel(bg: u8, target: u8, factor: f32) -> u8 {
 pub fn render_home(
     ui: &mut Ui,
     tracks: &[Track],
+    recently_added: &[Track],
     recent_history: &[Track],
     player: &mut PlayerController,
     theme: &Theme,
@@ -266,6 +267,7 @@ pub fn render_home(
                     render_row2_split_grid(
                         ui,
                         tracks,
+                        recently_added,
                         theme,
                         &palette,
                         art_manager,
@@ -960,9 +962,11 @@ fn render_action_subcard<P, C>(
 // =============================================================================
 // 3. ROW 2 — ON REPEAT & RECENTLY ADDED SPLIT GRID
 // =============================================================================
+#[allow(clippy::too_many_arguments)]
 fn render_row2_split_grid(
     ui: &mut Ui,
     tracks: &[Track],
+    recently_added: &[Track],
     theme: &Theme,
     palette: &BentoPalette,
     art_manager: &mut AlbumArtManager,
@@ -997,14 +1001,14 @@ fn render_row2_split_grid(
                 vec2(col_w, row2_h),
                 Layout::top_down(egui::Align::Min),
                 |ui| {
-                    render_recently_added_card(ui, col_w, row2_h, tracks, theme, palette, art_manager, on_play_track, on_navigate);
+                    render_recently_added_card(ui, col_w, row2_h, recently_added, theme, palette, art_manager, on_play_track, on_navigate);
                 },
             );
         });
     } else {
         render_on_repeat_card(ui, col_w, row2_h, tracks, theme, palette, art_manager, on_play_track);
         ui.add_space(gap);
-        render_recently_added_card(ui, col_w, row2_h, tracks, theme, palette, art_manager, on_play_track, on_navigate);
+        render_recently_added_card(ui, col_w, row2_h, recently_added, theme, palette, art_manager, on_play_track, on_navigate);
     }
 }
 
@@ -1137,7 +1141,7 @@ fn render_recently_added_card(
     ui: &mut Ui,
     col_w: f32,
     card_h: f32,
-    tracks: &[Track],
+    recently_added: &[Track],
     _theme: &Theme,
     palette: &BentoPalette,
     art_manager: &mut AlbumArtManager,
@@ -1181,9 +1185,7 @@ fn render_recently_added_card(
         });
         ui.add_space(12.0);
 
-        let mut sorted_recent = tracks.to_vec();
-        sorted_recent.sort_by_key(|t| std::cmp::Reverse(t.id));
-        let recent_5: Vec<&Track> = sorted_recent.iter().take(5).collect();
+        let recent_5: Vec<&Track> = recently_added.iter().take(5).collect();
 
         if recent_5.is_empty() {
             ui.add_space(10.0);
@@ -1521,10 +1523,12 @@ mod tests {
                     album_artist: "".into(),
                     play_count: 12,
                     file_size: 4096,
+                    added_at: 0.0,
                 }];
 
                 render_home(
                     ui,
+                    &tracks,
                     &tracks,
                     &tracks,
                     &mut player,
@@ -1573,11 +1577,13 @@ mod tests {
                         album_artist: "".into(),
                         play_count: i as u32 * 3,
                         file_size: 4096,
+                        added_at: 0.0,
                     })
                     .collect();
 
                 render_home(
                     ui,
+                    &tracks,
                     &tracks,
                     &tracks,
                     &mut player,

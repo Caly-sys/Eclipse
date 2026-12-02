@@ -38,7 +38,7 @@ pub enum StreamCommand {
     ImportSpotifyLink(String),
     MatchLibrary(Vec<StreamTrack>),
     SaveImportedPlaylist { name: String, tracks: Vec<StreamTrack> },
-    PlayStreamTrack(StreamTrack),
+    PlayStreamTrack { req_id: u64, track: StreamTrack },
     PauseStream,
     ResumeStream,
     SeekStream(f64),
@@ -66,6 +66,8 @@ pub enum StreamCommand {
     RetryDownload(String),
     RetryAllFailedDownloads,
     ClearCompletedDownloads,
+    SetMusicFolders(Vec<String>),
+    SetWriteGenreTags(bool),
     Shutdown,
 }
 
@@ -112,9 +114,15 @@ pub enum StreamEvent {
     },
     StreamTrackEnded,
     StreamPlaybackReady {
+        req_id: u64,
         spotify_id: String,
         cache_path: std::path::PathBuf,
         track: StreamTrack,
+    },
+    StreamPlaybackFailed {
+        req_id: u64,
+        spotify_id: String,
+        message: String,
     },
     DownloadUpdated(DownloadJob),
     DownloadCompleted {
@@ -166,8 +174,9 @@ pub struct StreamController {
     pub active_resolutions: Arc<Mutex<HashSet<String>>>,
     pub pending_prefetch: Arc<Mutex<VecDeque<StreamTrack>>>,
     pub current_prefetch: Arc<Mutex<Option<String>>>,
-    pub promoted_to_playback: Arc<Mutex<HashMap<String, StreamTrack>>>,
+    pub promoted_to_playback: Arc<Mutex<HashMap<String, (u64, StreamTrack)>>>,
     pub shutdown_flag: Arc<AtomicBool>,
+    data_dir: Option<std::path::PathBuf>,
 }
 
 impl StreamController {
@@ -181,6 +190,21 @@ impl StreamController {
 
     /// Initialize a new stream controller and spawn its background worker.
     pub fn new(providers: Vec<Box<dyn StreamProvider>>) -> Self {
+        Self::new_internal(providers, None)
+    }
+
+    /// Initialize a new stream controller with an isolated data directory (for tests).
+    pub fn new_with_data_dir(
+        providers: Vec<Box<dyn StreamProvider>>,
+        data_dir: std::path::PathBuf,
+    ) -> Self {
+        Self::new_internal(providers, Some(data_dir))
+    }
+
+    fn new_internal(
+        providers: Vec<Box<dyn StreamProvider>>,
+        data_dir: Option<std::path::PathBuf>,
+    ) -> Self {
         // Automatically migrate/purge any legacy Spotify keyring entries
         CredentialStore::migrate_legacy_credentials();
 
@@ -205,6 +229,7 @@ impl StreamController {
         let worker_promoted_to_playback = promoted_to_playback.clone();
         let worker_prefetch_running = prefetch_running.clone();
         let worker_shutdown_flag = shutdown_flag.clone();
+        let worker_data_dir = data_dir.clone();
 
         let worker_handle = thread::Builder::new()
             .name("eclipse-stream-worker".to_string())
@@ -219,6 +244,7 @@ impl StreamController {
                     worker_promoted_to_playback,
                     worker_prefetch_running,
                     worker_shutdown_flag,
+                    worker_data_dir,
                 );
             })
             .ok();
@@ -239,12 +265,13 @@ impl StreamController {
             stream_queue: Vec::new(),
             stream_queue_index: None,
             download_jobs: Vec::new(),
-            selected_download_format: DownloadFormat::Flac,
+            selected_download_format: DownloadFormat::default(),
             active_resolutions,
             pending_prefetch,
             current_prefetch,
             promoted_to_playback,
             shutdown_flag,
+            data_dir,
         }
     }
 
@@ -374,11 +401,16 @@ impl StreamController {
         });
     }
 
-    /// Play a stream track via lazy YouTube matching and official embedded webview playback.
-    pub fn play_stream_track(&mut self, track: StreamTrack) {
+    /// Play a stream track via cached YouTube audio playback with an explicit request ID.
+    pub fn play_stream_track_with_id(&mut self, req_id: u64, track: StreamTrack) {
         self.is_busy = true;
         self.last_error = None;
-        let _ = self.send(StreamCommand::PlayStreamTrack(track));
+        let _ = self.send(StreamCommand::PlayStreamTrack { req_id, track });
+    }
+
+    /// Play a stream track via cached YouTube audio playback.
+    pub fn play_stream_track(&mut self, track: StreamTrack) {
+        self.play_stream_track_with_id(0, track);
     }
 
     /// Pause stream playback.
@@ -530,6 +562,16 @@ impl StreamController {
         self.selected_download_format = format;
     }
 
+    /// Sync configured library music folders into the background download manager.
+    pub fn set_music_folders(&self, folders: Vec<String>) {
+        let _ = self.send(StreamCommand::SetMusicFolders(folders));
+    }
+
+    /// Sync opt-in genre file tagging setting into the background download manager.
+    pub fn set_write_genre_tags(&self, enabled: bool) {
+        let _ = self.send(StreamCommand::SetWriteGenreTags(enabled));
+    }
+
     /// Queue a stream track for background download with an explicit audio format without setting `is_busy`.
     pub fn download_track_with_format(&mut self, track: StreamTrack, format: DownloadFormat) {
         let job_id = if !track.id.is_empty() {
@@ -667,12 +709,18 @@ impl StreamController {
 
     /// Clear the temporary audio stream cache on disk, returning bytes freed.
     pub fn clear_stream_cache(&self) -> Result<u64, String> {
-        crate::streams::downloader::clear_stream_cache()
+        match self.data_dir {
+            Some(ref dir) => crate::streams::downloader::clear_stream_cache_dir(&dir.join("stream_cache")),
+            None => crate::streams::downloader::clear_stream_cache(),
+        }
     }
 
     /// Retrieve the total size of all cached audio stream files in bytes.
     pub fn get_stream_cache_size(&self) -> u64 {
-        crate::streams::downloader::get_stream_cache_size()
+        match self.data_dir {
+            Some(ref dir) => crate::streams::downloader::get_stream_cache_size_in_dir(&dir.join("stream_cache")),
+            None => crate::streams::downloader::get_stream_cache_size(),
+        }
     }
 
     /// Return true if the given track (by clean Spotify/track ID) is currently resolving or buffering.
@@ -780,6 +828,10 @@ impl StreamController {
                     state.is_playing = true;
                     self.active_state = Some(state);
                 }
+                StreamEvent::StreamPlaybackFailed { ref message, .. } => {
+                    self.last_error = Some(message.clone());
+                    self.is_busy = false;
+                }
                 StreamEvent::DownloadUpdated(job) => {
                     if let Some(existing) = self.download_jobs.iter_mut().find(|j| j.id == job.id) {
                         *existing = job.clone();
@@ -886,15 +938,31 @@ impl Drop for ActiveResolutionGuard {
 /// Maximum concurrent prefetch workers allowed (single-worker concurrency).
 pub const MAX_CONCURRENT_PREFETCH: usize = 1;
 
+fn open_db_in_data_dir(data_dir: Option<&std::path::Path>) -> rusqlite::Result<crate::library::Database> {
+    match data_dir {
+        Some(dir) => crate::library::Database::open_at(&dir.join("library.db")),
+        None => crate::library::Database::open(),
+    }
+}
+
+fn cache_dir_for_data_dir(data_dir: Option<&std::path::Path>) -> std::path::PathBuf {
+    match data_dir {
+        Some(dir) => dir.join("stream_cache"),
+        None => crate::streams::downloader::get_stream_cache_dir(),
+    }
+}
+
 /// Trigger or spawn the background prefetch worker if one is not already running.
+#[allow(clippy::too_many_arguments)]
 fn trigger_prefetch_worker(
     pending_prefetch: Arc<Mutex<VecDeque<StreamTrack>>>,
     active_resolutions: Arc<Mutex<HashSet<String>>>,
     current_prefetch: Arc<Mutex<Option<String>>>,
-    promoted_to_playback: Arc<Mutex<HashMap<String, StreamTrack>>>,
+    promoted_to_playback: Arc<Mutex<HashMap<String, (u64, StreamTrack)>>>,
     prefetch_running: Arc<AtomicBool>,
     shutdown_flag: Arc<AtomicBool>,
     event_tx: Sender<StreamEvent>,
+    data_dir: Option<std::path::PathBuf>,
 ) {
     if shutdown_flag.load(Ordering::Relaxed) {
         return;
@@ -940,6 +1008,7 @@ fn trigger_prefetch_worker(
                     promoted_to_playback,
                     shutdown_flag,
                     event_tx,
+                    data_dir,
                 );
             }));
         });
@@ -954,9 +1023,10 @@ fn run_prefetch_loop(
     pending_prefetch: Arc<Mutex<VecDeque<StreamTrack>>>,
     active_resolutions: Arc<Mutex<HashSet<String>>>,
     current_prefetch: Arc<Mutex<Option<String>>>,
-    promoted_to_playback: Arc<Mutex<HashMap<String, StreamTrack>>>,
+    promoted_to_playback: Arc<Mutex<HashMap<String, (u64, StreamTrack)>>>,
     shutdown_flag: Arc<AtomicBool>,
     event_tx: Sender<StreamEvent>,
+    data_dir: Option<std::path::PathBuf>,
 ) {
     loop {
         if shutdown_flag.load(Ordering::Relaxed) {
@@ -1001,7 +1071,8 @@ fn run_prefetch_loop(
         };
 
         // Filter out if already cached
-        if crate::streams::downloader::get_cached_stream_path(&track).is_some() {
+        let cache_dir = cache_dir_for_data_dir(data_dir.as_deref());
+        if crate::streams::downloader::get_cached_stream_path_in_dir(&cache_dir, &track).is_some() {
             continue;
         }
 
@@ -1038,8 +1109,13 @@ fn run_prefetch_loop(
 
         // Download & Cache: call cache_stream_track protected with std::panic::catch_unwind
         let track_clone = track.clone();
+        let db_path = data_dir.as_ref().map(|d| d.join("library.db"));
         let cache_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            crate::streams::downloader::cache_stream_track(&track_clone)
+            crate::streams::downloader::cache_stream_track_in_dir(
+                &cache_dir,
+                db_path.as_deref(),
+                &track_clone,
+            )
         }));
 
         // Check if this track was promoted to playback while prefetching
@@ -1057,7 +1133,7 @@ fn run_prefetch_loop(
             prom.remove(&spotify_id)
         };
 
-        if let Some(target_track) = promoted_track {
+        if let Some((req_id, target_track)) = promoted_track {
             // PROMOTED TO PLAYBACK:
             // Remove from active_resolutions
             {
@@ -1071,15 +1147,16 @@ fn run_prefetch_loop(
             match cache_res {
                 Ok(Ok((res_id, cache_path))) => {
                     let _ = event_tx.send(StreamEvent::StreamPlaybackReady {
+                        req_id,
                         spotify_id: res_id,
                         cache_path,
                         track: target_track,
                     });
                 }
                 Ok(Err(err)) => {
-                    let _ = event_tx.send(StreamEvent::Error {
-                        provider_id: "stream".to_string(),
-                        action: "play_stream_track".to_string(),
+                    let _ = event_tx.send(StreamEvent::StreamPlaybackFailed {
+                        req_id,
+                        spotify_id: spotify_id.clone(),
                         message: err,
                     });
                 }
@@ -1091,9 +1168,9 @@ fn run_prefetch_loop(
                     } else {
                         "Stream prefetch worker panicked".to_string()
                     };
-                    let _ = event_tx.send(StreamEvent::Error {
-                        provider_id: "stream".to_string(),
-                        action: "play_stream_track".to_string(),
+                    let _ = event_tx.send(StreamEvent::StreamPlaybackFailed {
+                        req_id,
+                        spotify_id: spotify_id.clone(),
                         message: format!("Stream prefetch worker panicked: {msg}"),
                     });
                 }
@@ -1115,9 +1192,10 @@ fn run_stream_worker(
     active_resolutions: Arc<Mutex<HashSet<String>>>,
     pending_prefetch: Arc<Mutex<VecDeque<StreamTrack>>>,
     current_prefetch: Arc<Mutex<Option<String>>>,
-    promoted_to_playback: Arc<Mutex<HashMap<String, StreamTrack>>>,
+    promoted_to_playback: Arc<Mutex<HashMap<String, (u64, StreamTrack)>>>,
     prefetch_running: Arc<AtomicBool>,
     shutdown_flag: Arc<AtomicBool>,
+    data_dir: Option<std::path::PathBuf>,
 ) {
     let mut provider_map: HashMap<String, usize> = HashMap::new();
     for (idx, p) in providers.iter().enumerate() {
@@ -1126,7 +1204,12 @@ fn run_stream_worker(
 
     let mut active_provider_id: Option<String> = None;
     let mut webview_player: Option<YouTubeWebviewPlayer> = None;
-    let download_manager = Arc::new(crate::streams::downloader::DownloadManager::new(event_tx.clone()));
+    let download_manager = Arc::new(
+        crate::streams::downloader::DownloadManager::new_with_data_dir(
+            event_tx.clone(),
+            data_dir.clone(),
+        ),
+    );
     let poll_interval = std::time::Duration::from_millis(200);
 
     loop {
@@ -1148,14 +1231,16 @@ fn run_stream_worker(
                     }
                     break;
                 }
-                StreamCommand::PlayStreamTrack(track) => {
+                StreamCommand::PlayStreamTrack { req_id, track } => {
                     active_provider_id = Some("stream".to_string());
+                    let worker_cache_dir = cache_dir_for_data_dir(data_dir.as_deref());
 
                     // 1. Instant Cache Hit Check (0ms startup latency for previously played or pre-cached streams)
                     if let Some((spotify_id, cache_path)) =
-                        crate::streams::downloader::get_cached_stream_path(&track)
+                        crate::streams::downloader::get_cached_stream_path_in_dir(&worker_cache_dir, &track)
                     {
                         let _ = event_tx.send(StreamEvent::StreamPlaybackReady {
+                            req_id,
                             spotify_id,
                             cache_path,
                             track,
@@ -1178,7 +1263,7 @@ fn run_stream_worker(
                                 Ok(g) => g,
                                 Err(p) => p.into_inner(),
                             };
-                            prom_guard.insert(spotify_id.clone(), track.clone());
+                            prom_guard.insert(spotify_id.clone(), (req_id, track.clone()));
                             true
                         } else {
                             false
@@ -1197,9 +1282,10 @@ fn run_stream_worker(
 
                     // 2b. Re-check instant cache in case prefetch finished just as we checked
                     if let Some((cached_id, cache_path)) =
-                        crate::streams::downloader::get_cached_stream_path(&track)
+                        crate::streams::downloader::get_cached_stream_path_in_dir(&worker_cache_dir, &track)
                     {
                         let _ = event_tx.send(StreamEvent::StreamPlaybackReady {
+                            req_id,
                             spotify_id: cached_id,
                             cache_path,
                             track,
@@ -1233,6 +1319,8 @@ fn run_stream_worker(
                     let track_clone = track.clone();
                     let active_res = active_resolutions.clone();
                     let res_id = spotify_id.clone();
+                    let err_id = spotify_id.clone();
+                    let db_path = data_dir.as_ref().map(|d| d.join("library.db"));
 
                     let spawn_res = std::thread::Builder::new()
                         .name("stream-playback-worker".to_string())
@@ -1242,18 +1330,23 @@ fn run_stream_worker(
                                 active_resolutions: active_res,
                             };
                             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                match crate::streams::downloader::cache_stream_track(&track_clone) {
+                                match crate::streams::downloader::cache_stream_track_in_dir(
+                                    &worker_cache_dir,
+                                    db_path.as_deref(),
+                                    &track_clone,
+                                ) {
                                     Ok((spotify_id, cache_path)) => {
                                         let _ = tx.send(StreamEvent::StreamPlaybackReady {
+                                            req_id,
                                             spotify_id,
                                             cache_path,
                                             track: track_clone,
                                         });
                                     }
                                     Err(err) => {
-                                        let _ = tx.send(StreamEvent::Error {
-                                            provider_id: "stream".to_string(),
-                                            action: "play_stream_track".to_string(),
+                                        let _ = tx.send(StreamEvent::StreamPlaybackFailed {
+                                            req_id,
+                                            spotify_id: err_id.clone(),
                                             message: err,
                                         });
                                     }
@@ -1268,9 +1361,9 @@ fn run_stream_worker(
                                 } else {
                                     "Stream playback worker panicked".to_string()
                                 };
-                                let _ = tx.send(StreamEvent::Error {
-                                    provider_id: "stream".to_string(),
-                                    action: "play_stream_track".to_string(),
+                                let _ = tx.send(StreamEvent::StreamPlaybackFailed {
+                                    req_id,
+                                    spotify_id: err_id.clone(),
                                     message: format!("Stream playback worker panicked: {msg}"),
                                 });
                             }
@@ -1282,9 +1375,9 @@ fn run_stream_worker(
                             Err(p) => p.into_inner(),
                         };
                         set.remove(&spotify_id);
-                        let _ = event_tx.send(StreamEvent::Error {
-                            provider_id: "stream".to_string(),
-                            action: "play_stream_track".to_string(),
+                        let _ = event_tx.send(StreamEvent::StreamPlaybackFailed {
+                            req_id,
+                            spotify_id,
                             message: format!("Failed to spawn stream playback thread: {e}"),
                         });
                     }
@@ -1337,7 +1430,7 @@ fn run_stream_worker(
                     spotify_id,
                     alternative,
                 } => {
-                    match crate::library::Database::open() {
+                    match open_db_in_data_dir(data_dir.as_deref()) {
                         Ok(db) => {
                             if let Err(e) = select_alternative_match(&db, &spotify_id, &alternative) {
                                 let _ = event_tx.send(StreamEvent::Error {
@@ -1393,7 +1486,7 @@ fn run_stream_worker(
                     });
                 }
                 StreamCommand::PrefetchNextTrack(next_track) => {
-                    if let Ok(db) = crate::library::Database::open() {
+                    if let Ok(db) = open_db_in_data_dir(data_dir.as_deref()) {
                         let api_key = CredentialStore::get_youtube_api_key().ok().flatten();
                         prefetch_next_track_match(Arc::new(db), api_key, next_track);
                     }
@@ -1404,9 +1497,10 @@ fn run_stream_worker(
                         Err(p) => p.into_inner().clone(),
                     };
 
+                    let worker_cache_dir = cache_dir_for_data_dir(data_dir.as_deref());
                     let mut filtered_tracks: Vec<StreamTrack> = Vec::new();
                     for track in tracks {
-                        if crate::streams::downloader::get_cached_stream_path(&track).is_some() {
+                        if crate::streams::downloader::get_cached_stream_path_in_dir(&worker_cache_dir, &track).is_some() {
                             continue;
                         }
                         let track_id = crate::streams::downloader::extract_stream_track_id(&track);
@@ -1440,6 +1534,7 @@ fn run_stream_worker(
                         prefetch_running.clone(),
                         shutdown_flag.clone(),
                         event_tx.clone(),
+                        data_dir.clone(),
                     );
                 }
                 StreamCommand::OpenBrowserUrl { url } => {
@@ -1663,15 +1758,17 @@ fn run_stream_worker(
                 }
                 StreamCommand::ImportSpotifyLink(url) => {
                     let tx = event_tx.clone();
+                    let worker_data_dir = data_dir.clone();
                     thread::spawn(move || {
-                        let db_opt = crate::library::Database::open().ok();
+                        let db_opt = open_db_in_data_dir(worker_data_dir.as_deref()).ok();
                         let fetcher = match &db_opt {
                             Some(db) => PublicSpotifyFetcher::with_db(db.clone()),
                             None => PublicSpotifyFetcher::new(),
                         };
                         let mut res = fetcher.fetch_metadata(&url);
                         if let Ok(ref mut import_result) = res {
-                            let db_to_use = db_opt.or_else(|| crate::library::Database::open().ok());
+                            let db_to_use =
+                                db_opt.or_else(|| open_db_in_data_dir(worker_data_dir.as_deref()).ok());
                             if let Some(ref db) = db_to_use {
                                 if let Ok(matched) = crate::streams::matcher::find_in_my_library(db, &import_result.tracks) {
                                     import_result.tracks = matched;
@@ -1683,8 +1780,9 @@ fn run_stream_worker(
                 }
                 StreamCommand::MatchLibrary(tracks) => {
                     let tx = event_tx.clone();
+                    let worker_data_dir = data_dir.clone();
                     thread::spawn(move || {
-                        match crate::library::Database::open() {
+                        match open_db_in_data_dir(worker_data_dir.as_deref()) {
                             Ok(db) => {
                                 match crate::streams::matcher::find_in_my_library(&db, &tracks) {
                                     Ok(matched) => {
@@ -1711,8 +1809,9 @@ fn run_stream_worker(
                 }
                 StreamCommand::SaveImportedPlaylist { name, tracks } => {
                     let tx = event_tx.clone();
+                    let worker_data_dir = data_dir.clone();
                     thread::spawn(move || {
-                        match crate::library::Database::open() {
+                        match open_db_in_data_dir(worker_data_dir.as_deref()) {
                             Ok(db) => {
                                 match crate::streams::matcher::save_imported_playlist(&db, &name, &tracks) {
                                     Ok(res) => {
@@ -1761,6 +1860,12 @@ fn run_stream_worker(
                 }
                 StreamCommand::ClearCompletedDownloads => {
                     download_manager.clear_completed();
+                }
+                StreamCommand::SetMusicFolders(folders) => {
+                    download_manager.set_music_folders(folders);
+                }
+                StreamCommand::SetWriteGenreTags(enabled) => {
+                    download_manager.set_write_genre_tags(enabled);
                 }
             }
         }
@@ -2061,7 +2166,10 @@ mod tests {
             original_url: target_url.to_string(),
         };
 
-        if let Ok(db) = crate::library::Database::open() {
+        let temp_dir = crate::config::TestTempDir::new("import_local_match");
+        let db_path = temp_dir.path().join("library.db");
+        let db = crate::library::Database::open_at(&db_path).expect("open isolated db");
+        {
             let serialized = serde_json::to_string(&sample_item).expect("serialize");
             let _ = db.set_stream_cache(target_uri, "spotify", "track", &serialized);
 
@@ -2079,7 +2187,10 @@ mod tests {
             let local_id = db.upsert_track(&local_trk).expect("upsert local track");
 
             let (provider, _) = TestProvider::new();
-            let mut controller = StreamController::new(vec![Box::new(provider)]);
+            let mut controller = StreamController::new_with_data_dir(
+                vec![Box::new(provider)],
+                temp_dir.path().to_path_buf(),
+            );
 
             controller.import_spotify_link(target_url);
 
@@ -2104,18 +2215,18 @@ mod tests {
                 }
             }
 
-            // Cleanup local test track
-            let conn = db.lock_conn();
-            let _ = conn.execute("DELETE FROM tracks WHERE id = ?1", rusqlite::params![local_id]);
-
             assert!(matched_local, "Imported tracks must be automatically matched against local library");
         }
     }
 
     #[test]
     fn test_stream_controller_matcher_and_playlist_commands() {
+        let temp_dir = crate::config::TestTempDir::new("matcher_playlist_cmds");
         let (provider, _) = TestProvider::new();
-        let mut controller = StreamController::new(vec![Box::new(provider)]);
+        let mut controller = StreamController::new_with_data_dir(
+            vec![Box::new(provider)],
+            temp_dir.path().to_path_buf(),
+        );
 
         // Test match_library dispatch
         let track = StreamTrack::new(
@@ -2172,13 +2283,7 @@ mod tests {
         }
         assert!(got_saved);
         assert!(!controller.is_busy);
-
-        // Cleanup: ensure test playlist is never left in the user database
-        if let Some(id) = saved_id {
-            if let Ok(db) = crate::library::Database::open() {
-                let _ = db.delete_playlist(id);
-            }
-        }
+        assert!(saved_id.is_some());
     }
 
     #[test]
@@ -2281,7 +2386,7 @@ mod tests {
         assert_eq!(controller.active_downloads_count(), 1);
         assert_eq!(controller.download_jobs.len(), 1);
         assert_eq!(controller.download_jobs[0].status, DownloadStatus::Queued);
-        assert_eq!(controller.download_jobs[0].format, DownloadFormat::Flac);
+        assert_eq!(controller.download_jobs[0].format, DownloadFormat::M4a);
 
         // 2. Cancel download
         controller.cancel_download(&track.id);
@@ -2344,8 +2449,8 @@ mod tests {
         let (provider, _) = TestProvider::new();
         let mut controller = StreamController::new(vec![Box::new(provider)]);
 
-        // 1. Verify default selected format is FLAC
-        assert_eq!(controller.selected_download_format, DownloadFormat::Flac);
+        // 1. Verify default selected format is M4A
+        assert_eq!(controller.selected_download_format, DownloadFormat::M4a);
 
         let track1 = StreamTrack::new(
             "tr_1",
@@ -2361,11 +2466,11 @@ mod tests {
         // 2. download_track uses default format
         controller.download_track(track1);
         assert_eq!(controller.download_jobs.len(), 1);
-        assert_eq!(controller.download_jobs[0].format, DownloadFormat::Flac);
+        assert_eq!(controller.download_jobs[0].format, DownloadFormat::M4a);
 
         // 3. Update format via set_download_format
-        controller.set_download_format(DownloadFormat::Opus);
-        assert_eq!(controller.selected_download_format, DownloadFormat::Opus);
+        controller.set_download_format(DownloadFormat::Mp3);
+        assert_eq!(controller.selected_download_format, DownloadFormat::Mp3);
 
         let track2 = StreamTrack::new(
             "tr_2",
@@ -2379,7 +2484,7 @@ mod tests {
         );
         controller.download_track(track2);
         assert_eq!(controller.download_jobs.len(), 2);
-        assert_eq!(controller.download_jobs[1].format, DownloadFormat::Opus);
+        assert_eq!(controller.download_jobs[1].format, DownloadFormat::Mp3);
 
         // 4. Explicitly download with a specific format
         let track3 = StreamTrack::new(
@@ -2392,9 +2497,9 @@ mod tests {
             "spotify:track:tr_3",
             "spotify",
         );
-        controller.download_track_with_format(track3, DownloadFormat::Wav);
+        controller.download_track_with_format(track3, DownloadFormat::M4a);
         assert_eq!(controller.download_jobs.len(), 3);
-        assert_eq!(controller.download_jobs[2].format, DownloadFormat::Wav);
+        assert_eq!(controller.download_jobs[2].format, DownloadFormat::M4a);
     }
 
     #[test]
@@ -2424,6 +2529,7 @@ mod tests {
             current_prefetch: Arc::new(Mutex::new(None)),
             promoted_to_playback: Arc::new(Mutex::new(HashMap::new())),
             shutdown_flag: Arc::new(AtomicBool::new(false)),
+            data_dir: None,
         };
 
         let track = StreamTrack::new(
@@ -2440,6 +2546,7 @@ mod tests {
         let cache_path = std::path::PathBuf::from("C:\\temp\\eclipse_stream_cache\\eclipse_stream_playback_ready_1.mp3");
         event_tx
             .send(StreamEvent::StreamPlaybackReady {
+                req_id: 1,
                 spotify_id: "playback_ready_1".to_string(),
                 cache_path: cache_path.clone(),
                 track: track.clone(),
@@ -2458,7 +2565,7 @@ mod tests {
     fn test_stream_controller_download_tracks_batch_contract() {
         let (provider, _) = TestProvider::new();
         let mut controller = StreamController::new(vec![Box::new(provider)]);
-        controller.set_download_format(DownloadFormat::Flac);
+        controller.set_download_format(DownloadFormat::M4a);
 
         // Track 1: Available locally via local_track_id
         let mut t1 = StreamTrack::new(
@@ -2500,7 +2607,7 @@ mod tests {
         controller.download_jobs.push(DownloadJob::with_format(
             "trk_active_3",
             t3.clone(),
-            DownloadFormat::Flac,
+            DownloadFormat::M4a,
         ));
 
         // Track 4 & 5: Unmatched, not queued yet
@@ -2547,11 +2654,15 @@ mod tests {
 
     #[test]
     fn test_instant_cache_hit_emits_playback_ready_immediately() {
+        let temp_dir = crate::config::TestTempDir::new("instant_cache_hit");
         let (provider, _) = TestProvider::new();
-        let mut controller = StreamController::new(vec![Box::new(provider)]);
+        let mut controller = StreamController::new_with_data_dir(
+            vec![Box::new(provider)],
+            temp_dir.path().to_path_buf(),
+        );
 
         let spotify_id = "test_instant_hit_abc123";
-        let cache_dir = crate::streams::downloader::get_stream_cache_dir();
+        let cache_dir = temp_dir.path().join("stream_cache");
         let _ = std::fs::create_dir_all(&cache_dir);
         let cache_file = cache_dir.join(format!("eclipse_stream_{spotify_id}.mp3"));
 
@@ -2580,6 +2691,7 @@ mod tests {
                 let events = controller.update();
                 for ev in events {
                     if let StreamEvent::StreamPlaybackReady {
+                        req_id: _,
                         spotify_id: ref id,
                         ref cache_path,
                         track: ref ready_track,
@@ -2628,8 +2740,12 @@ mod tests {
 
     #[test]
     fn test_stream_controller_cache_delegation_methods() {
+        let temp_dir = crate::config::TestTempDir::new("cache_delegation");
         let (provider, _) = TestProvider::new();
-        let controller = StreamController::new(vec![Box::new(provider)]);
+        let controller = StreamController::new_with_data_dir(
+            vec![Box::new(provider)],
+            temp_dir.path().to_path_buf(),
+        );
 
         // Check cache size method returns a valid u64
         let size = controller.get_stream_cache_size();
@@ -2645,12 +2761,16 @@ mod tests {
 
     #[test]
     fn test_prefetch_stream_tracks_queue_filtering_and_bounded_size() {
+        let temp_dir = crate::config::TestTempDir::new("prefetch_filtering");
         let (provider, _) = TestProvider::new();
-        let mut controller = StreamController::new(vec![Box::new(provider)]);
+        let mut controller = StreamController::new_with_data_dir(
+            vec![Box::new(provider)],
+            temp_dir.path().to_path_buf(),
+        );
 
         // 1. Create a dummy cached stream file for track 0
         let cached_id = "test_pf_cached_001";
-        let cache_dir = crate::streams::downloader::get_stream_cache_dir();
+        let cache_dir = temp_dir.path().join("stream_cache");
         let _ = std::fs::create_dir_all(&cache_dir);
         let cache_file = cache_dir.join(format!("eclipse_stream_{cached_id}.mp3"));
         let _ = std::fs::write(&cache_file, vec![0u8; 2048]);
@@ -2839,6 +2959,7 @@ mod tests {
         let (cmd_tx, _cmd_rx) = channel::<StreamCommand>();
         let (event_tx, event_rx) = channel::<StreamEvent>();
         let _ = event_tx.send(StreamEvent::StreamPlaybackReady {
+            req_id: 0,
             spotify_id: track_id.to_string(),
             cache_path: cache_path.clone(),
             track: track.clone(),
@@ -2856,12 +2977,16 @@ mod tests {
 
     #[test]
     fn test_silent_prefetch_remains_silent_to_ui() {
+        let temp_dir = crate::config::TestTempDir::new("silent_prefetch");
         let (provider, _) = TestProvider::new();
-        let mut controller = StreamController::new(vec![Box::new(provider)]);
+        let mut controller = StreamController::new_with_data_dir(
+            vec![Box::new(provider)],
+            temp_dir.path().to_path_buf(),
+        );
 
         // Create a dummy cached stream file so prefetch loop succeeds immediately
         let track_id = "test_silent_pf_888";
-        let cache_dir = crate::streams::downloader::get_stream_cache_dir();
+        let cache_dir = temp_dir.path().join("stream_cache");
         let _ = std::fs::create_dir_all(&cache_dir);
         let cache_file = cache_dir.join(format!("eclipse_stream_{track_id}.mp3"));
         let _ = std::fs::write(&cache_file, vec![0u8; 2048]);
@@ -2935,6 +3060,7 @@ mod tests {
             prefetch_running,
             controller.shutdown_flag.clone(),
             event_tx,
+            None,
         );
 
         // While active_resolutions is non-empty, prefetch must defer and not pop t_pending
@@ -2948,5 +3074,51 @@ mod tests {
 
         // Cleanup
         controller.shutdown_flag.store(true, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn test_stream_playback_req_id_preserved_on_cache_hit() {
+        let temp_dir = crate::config::TestTempDir::new("stream_req_id");
+        let (provider, _) = TestProvider::new();
+        let mut controller = StreamController::new_with_data_dir(
+            vec![Box::new(provider)],
+            temp_dir.path().to_path_buf(),
+        );
+
+        let spotify_id = "req_id_test_1";
+        let cache_dir = temp_dir.path().join("stream_cache");
+        let _ = std::fs::create_dir_all(&cache_dir);
+        let cache_file = cache_dir.join(format!("eclipse_stream_{spotify_id}.mp3"));
+        std::fs::write(&cache_file, vec![0u8; 2048]).unwrap();
+
+        let track = StreamTrack::new(
+            spotify_id,
+            "ReqId Song",
+            "Artist",
+            "Album",
+            120.0,
+            None,
+            format!("spotify:track:{spotify_id}"),
+            "spotify",
+        );
+
+        controller.play_stream_track_with_id(42, track);
+
+        let mut got_req_id = None;
+        let start = std::time::Instant::now();
+        while start.elapsed() < Duration::from_millis(800) {
+            for ev in controller.update() {
+                if let StreamEvent::StreamPlaybackReady { req_id, .. } = ev {
+                    got_req_id = Some(req_id);
+                    break;
+                }
+            }
+            if got_req_id.is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        assert_eq!(got_req_id, Some(42));
     }
 }

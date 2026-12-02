@@ -494,6 +494,7 @@ mod tests {
             favorite: false,
             has_art: false,
             folder: "C:/music".to_string(),
+            added_at: 0.0,
         }
     }
 

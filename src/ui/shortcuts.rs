@@ -42,7 +42,18 @@ pub fn handle_shortcuts(
 
     // 2. Playback & navigation shortcuts (only when not typing in a text field)
     if ctx.input(|i| i.key_pressed(Key::Space)) {
-        if player.playback_source.is_stream() {
+        if player.engine.current_path().is_some()
+            || (!player.playback_source.is_stream() && player.current_track().is_some())
+        {
+            player.engine.toggle_play_pause();
+            let is_paused = player.engine.is_paused() || player.engine.is_fading_out();
+            let msg = if is_paused { "Paused" } else { "Playing" };
+            return ShortcutAction {
+                status_message: Some(msg.to_string()),
+                focus_search: ctrl_k,
+                exit_app: false,
+            };
+        } else if player.playback_source.is_stream() {
             if let Some(sc) = stream_controller {
                 let prov_id = player.stream_provider_id().unwrap_or("spotify");
                 let is_playing = sc.active_state.as_ref().map(|s| s.is_playing).unwrap_or(false);
@@ -58,14 +69,6 @@ pub fn handle_shortcuts(
                     exit_app: false,
                 };
             }
-        } else if player.current_track().is_some() {
-            player.engine.toggle_play_pause();
-            let msg = if player.engine.is_playing() { "Playing" } else { "Paused" };
-            return ShortcutAction {
-                status_message: Some(msg.to_string()),
-                focus_search: ctrl_k,
-                exit_app: false,
-            };
         } else if !player.queue.is_empty() {
             player.play_index(0);
             return ShortcutAction {

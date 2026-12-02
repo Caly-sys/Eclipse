@@ -4,6 +4,13 @@ use rusqlite::{params, Connection, Result};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+fn now_unix_secs() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
 fn map_track_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Track> {
     Ok(Track {
         id: row.get(0)?,
@@ -25,6 +32,7 @@ fn map_track_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Track> {
         favorite: row.get::<_, i32>(16)? != 0,
         has_art: row.get::<_, i32>(17)? != 0,
         folder: row.get(18)?,
+        added_at: row.get(19)?,
     })
 }
 
@@ -131,6 +139,13 @@ impl Database {
 
     pub fn open() -> Result<Self> {
         let db_path = app_data_dir().join("library.db");
+        Self::open_at(&db_path)
+    }
+
+    pub fn open_at(db_path: &std::path::Path) -> Result<Self> {
+        if let Some(parent) = db_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
         let conn = Connection::open(db_path)?;
         let _ = conn.execute_batch("PRAGMA journal_mode = WAL;");
         Self::init_schema(&conn)?;
@@ -158,15 +173,17 @@ impl Database {
         if tracks.is_empty() {
             return Ok(0);
         }
+        let now = now_unix_secs();
         let mut conn = self.lock_conn();
         let tx = conn.transaction()?;
         {
+            // Keep `added` out of ON CONFLICT DO UPDATE so routine rescans preserve first-seen timestamp.
             let mut stmt = tx.prepare_cached(
                 "INSERT INTO tracks (
                     path, title, artist, albumartist, album, genre, year, track,
                     duration, bitrate, samplerate, channels, codec, filesize,
-                    has_art, folder
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                    has_art, folder, added
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
                 ON CONFLICT(path) DO UPDATE SET
                     title = excluded.title,
                     artist = excluded.artist,
@@ -186,6 +203,7 @@ impl Database {
             )?;
 
             for t in tracks {
+                let added = if t.added_at > 0.0 { t.added_at } else { now };
                 stmt.execute(params![
                     t.path,
                     t.title,
@@ -203,6 +221,7 @@ impl Database {
                     t.file_size,
                     t.has_art as i32,
                     t.folder,
+                    added,
                 ])?;
             }
         }
@@ -215,13 +234,18 @@ impl Database {
     }
 
     pub fn upsert_track(&self, t: &Track) -> Result<i64> {
+        let added = if t.added_at > 0.0 {
+            t.added_at
+        } else {
+            now_unix_secs()
+        };
         let conn = self.lock_conn();
         conn.execute(
             "INSERT INTO tracks (
                 path, title, artist, albumartist, album, genre, year, track,
                 duration, bitrate, samplerate, channels, codec, filesize,
-                has_art, folder
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                has_art, folder, added
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
             ON CONFLICT(path) DO UPDATE SET
                 title = excluded.title,
                 artist = excluded.artist,
@@ -255,12 +279,22 @@ impl Database {
                 t.file_size,
                 t.has_art as i32,
                 t.folder,
+                added,
             ],
         )?;
 
         let mut stmt = conn.prepare("SELECT id FROM tracks WHERE path = ?1")?;
         let id: i64 = stmt.query_row(params![t.path], |row| row.get(0))?;
         Ok(id)
+    }
+
+    pub fn set_track_added_at(&self, track_id: i64, added_at: f64) -> Result<()> {
+        let conn = self.lock_conn();
+        conn.execute(
+            "UPDATE tracks SET added = ?1 WHERE id = ?2",
+            params![added_at, track_id],
+        )?;
+        Ok(())
     }
 
     pub fn get_all_tracks(&self) -> Result<Vec<Track>> {
@@ -270,7 +304,7 @@ impl Database {
                     COALESCE(album,''), COALESCE(genre,''), COALESCE(year,0), COALESCE(track,0),
                     COALESCE(duration,0.0), COALESCE(bitrate,0), COALESCE(samplerate,0),
                     COALESCE(channels,2), COALESCE(codec,''), COALESCE(filesize,0),
-                    COALESCE(play_count,0), COALESCE(favorite,0), COALESCE(has_art,0), COALESCE(folder,'')
+                    COALESCE(play_count,0), COALESCE(favorite,0), COALESCE(has_art,0), COALESCE(folder,''), COALESCE(added,0.0)
              FROM tracks ORDER BY artist COLLATE NOCASE, album COLLATE NOCASE, track ASC",
         )?;
 
@@ -289,7 +323,7 @@ impl Database {
                     COALESCE(album,''), COALESCE(genre,''), COALESCE(year,0), COALESCE(track,0),
                     COALESCE(duration,0.0), COALESCE(bitrate,0), COALESCE(samplerate,0),
                     COALESCE(channels,2), COALESCE(codec,''), COALESCE(filesize,0),
-                    COALESCE(play_count,0), COALESCE(favorite,0), COALESCE(has_art,0), COALESCE(folder,'')
+                    COALESCE(play_count,0), COALESCE(favorite,0), COALESCE(has_art,0), COALESCE(folder,''), COALESCE(added,0.0)
              FROM tracks WHERE id = ?1",
         )?;
 
@@ -346,7 +380,7 @@ impl Database {
                     COALESCE(album,''), COALESCE(genre,''), COALESCE(year,0), COALESCE(track,0),
                     COALESCE(duration,0.0), COALESCE(bitrate,0), COALESCE(samplerate,0),
                     COALESCE(channels,2), COALESCE(codec,''), COALESCE(filesize,0),
-                    COALESCE(play_count,0), COALESCE(favorite,0), COALESCE(has_art,0), COALESCE(folder,'')
+                    COALESCE(play_count,0), COALESCE(favorite,0), COALESCE(has_art,0), COALESCE(folder,''), COALESCE(added,0.0)
              FROM tracks WHERE path = ?1",
         )?;
 
@@ -374,7 +408,7 @@ impl Database {
                     COALESCE(album,''), COALESCE(genre,''), COALESCE(year,0), COALESCE(track,0),
                     COALESCE(duration,0.0), COALESCE(bitrate,0), COALESCE(samplerate,0),
                     COALESCE(channels,2), COALESCE(codec,''), COALESCE(filesize,0),
-                    COALESCE(play_count,0), COALESCE(favorite,0), COALESCE(has_art,0), COALESCE(folder,'')
+                    COALESCE(play_count,0), COALESCE(favorite,0), COALESCE(has_art,0), COALESCE(folder,''), COALESCE(added,0.0)
              FROM tracks
              WHERE genre IS NULL 
                 OR TRIM(genre) = '' 
@@ -424,7 +458,7 @@ impl Database {
                     COALESCE(album,''), COALESCE(genre,''), COALESCE(year,0), COALESCE(track,0),
                     COALESCE(duration,0.0), COALESCE(bitrate,0), COALESCE(samplerate,0),
                     COALESCE(channels,2), COALESCE(codec,''), COALESCE(filesize,0),
-                    COALESCE(play_count,0), COALESCE(favorite,0), COALESCE(has_art,0), COALESCE(folder,'')
+                    COALESCE(play_count,0), COALESCE(favorite,0), COALESCE(has_art,0), COALESCE(folder,''), COALESCE(added,0.0)
              FROM tracks
              WHERE LOWER(TRIM(genre)) = LOWER(TRIM(?1))
              ORDER BY artist COLLATE NOCASE, album COLLATE NOCASE, track ASC",
@@ -517,7 +551,7 @@ impl Database {
                     COALESCE(t.album,''), COALESCE(t.genre,''), COALESCE(t.year,0), COALESCE(t.track,0),
                     COALESCE(t.duration,0.0), COALESCE(t.bitrate,0), COALESCE(t.samplerate,0),
                     COALESCE(t.channels,2), COALESCE(t.codec,''), COALESCE(t.filesize,0),
-                    COALESCE(t.play_count,0), COALESCE(t.favorite,0), COALESCE(t.has_art,0), COALESCE(t.folder,'')
+                    COALESCE(t.play_count,0), COALESCE(t.favorite,0), COALESCE(t.has_art,0), COALESCE(t.folder,''), COALESCE(t.added,0.0)
              FROM tracks t
              INNER JOIN playlist_items pi ON t.id = pi.track_id
              WHERE pi.playlist_id = ?1
@@ -539,7 +573,7 @@ impl Database {
                     COALESCE(t.album,''), COALESCE(t.genre,''), COALESCE(t.year,0), COALESCE(t.track,0),
                     COALESCE(t.duration,0.0), COALESCE(t.bitrate,0), COALESCE(t.samplerate,0),
                     COALESCE(t.channels,2), COALESCE(t.codec,''), COALESCE(t.filesize,0),
-                    COALESCE(t.play_count,0), COALESCE(t.favorite,0), COALESCE(t.has_art,0), COALESCE(t.folder,'')
+                    COALESCE(t.play_count,0), COALESCE(t.favorite,0), COALESCE(t.has_art,0), COALESCE(t.folder,''), COALESCE(t.added,0.0)
              FROM tracks t
              INNER JOIN (
                  SELECT track_id, MAX(timestamp) as ts FROM history GROUP BY track_id ORDER BY ts DESC LIMIT ?1
@@ -566,7 +600,7 @@ impl Database {
                     COALESCE(album,''), COALESCE(genre,''), COALESCE(year,0), COALESCE(track,0),
                     COALESCE(duration,0.0), COALESCE(bitrate,0), COALESCE(samplerate,0),
                     COALESCE(channels,2), COALESCE(codec,''), COALESCE(filesize,0),
-                    COALESCE(play_count,0), COALESCE(favorite,0), COALESCE(has_art,0), COALESCE(folder,'')
+                    COALESCE(play_count,0), COALESCE(favorite,0), COALESCE(has_art,0), COALESCE(folder,''), COALESCE(added,0.0)
              FROM tracks WHERE play_count > 0 ORDER BY play_count DESC, id DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![limit as i64], map_track_row)?;
@@ -584,7 +618,7 @@ impl Database {
                     COALESCE(album,''), COALESCE(genre,''), COALESCE(year,0), COALESCE(track,0),
                     COALESCE(duration,0.0), COALESCE(bitrate,0), COALESCE(samplerate,0),
                     COALESCE(channels,2), COALESCE(codec,''), COALESCE(filesize,0),
-                    COALESCE(play_count,0), COALESCE(favorite,0), COALESCE(has_art,0), COALESCE(folder,'')
+                    COALESCE(play_count,0), COALESCE(favorite,0), COALESCE(has_art,0), COALESCE(folder,''), COALESCE(added,0.0)
              FROM tracks ORDER BY play_count DESC, title COLLATE NOCASE ASC LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![limit as i64], map_track_row)?;
@@ -596,21 +630,7 @@ impl Database {
     }
 
     pub fn get_smart_recently_added(&self, limit: usize) -> Result<Vec<Track>> {
-        let conn = self.lock_conn();
-        let mut stmt = conn.prepare(
-            "SELECT id, path, COALESCE(title,''), COALESCE(artist,''), COALESCE(albumartist,''),
-                    COALESCE(album,''), COALESCE(genre,''), COALESCE(year,0), COALESCE(track,0),
-                    COALESCE(duration,0.0), COALESCE(bitrate,0), COALESCE(samplerate,0),
-                    COALESCE(channels,2), COALESCE(codec,''), COALESCE(filesize,0),
-                    COALESCE(play_count,0), COALESCE(favorite,0), COALESCE(has_art,0), COALESCE(folder,'')
-             FROM tracks ORDER BY added DESC, id DESC LIMIT ?1",
-        )?;
-        let rows = stmt.query_map(params![limit as i64], map_track_row)?;
-        let mut list = Vec::new();
-        for r in rows {
-            list.push(r?);
-        }
-        Ok(list)
+        self.get_recently_added(limit)
     }
 
     pub fn get_smart_favorites(&self) -> Result<Vec<Track>> {
@@ -620,7 +640,7 @@ impl Database {
                     COALESCE(album,''), COALESCE(genre,''), COALESCE(year,0), COALESCE(track,0),
                     COALESCE(duration,0.0), COALESCE(bitrate,0), COALESCE(samplerate,0),
                     COALESCE(channels,2), COALESCE(codec,''), COALESCE(filesize,0),
-                    COALESCE(play_count,0), COALESCE(favorite,0), COALESCE(has_art,0), COALESCE(folder,'')
+                    COALESCE(play_count,0), COALESCE(favorite,0), COALESCE(has_art,0), COALESCE(folder,''), COALESCE(added,0.0)
              FROM tracks WHERE favorite != 0 ORDER BY artist COLLATE NOCASE, album COLLATE NOCASE, track ASC",
         )?;
         let rows = stmt.query_map([], map_track_row)?;
@@ -638,7 +658,7 @@ impl Database {
                     COALESCE(album,''), COALESCE(genre,''), COALESCE(year,0), COALESCE(track,0),
                     COALESCE(duration,0.0), COALESCE(bitrate,0), COALESCE(samplerate,0),
                     COALESCE(channels,2), COALESCE(codec,''), COALESCE(filesize,0),
-                    COALESCE(play_count,0), COALESCE(favorite,0), COALESCE(has_art,0), COALESCE(folder,'')
+                    COALESCE(play_count,0), COALESCE(favorite,0), COALESCE(has_art,0), COALESCE(folder,''), COALESCE(added,0.0)
              FROM tracks WHERE play_count = 0 ORDER BY artist COLLATE NOCASE, album COLLATE NOCASE, track ASC LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![limit as i64], map_track_row)?;
@@ -656,7 +676,7 @@ impl Database {
                     COALESCE(album,''), COALESCE(genre,''), COALESCE(year,0), COALESCE(track,0),
                     COALESCE(duration,0.0), COALESCE(bitrate,0), COALESCE(samplerate,0),
                     COALESCE(channels,2), COALESCE(codec,''), COALESCE(filesize,0),
-                    COALESCE(play_count,0), COALESCE(favorite,0), COALESCE(has_art,0), COALESCE(folder,'')
+                    COALESCE(play_count,0), COALESCE(favorite,0), COALESCE(has_art,0), COALESCE(folder,''), COALESCE(added,0.0)
              FROM tracks ORDER BY RANDOM() LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![limit as i64], map_track_row)?;
@@ -674,7 +694,7 @@ impl Database {
                     COALESCE(album,''), COALESCE(genre,''), COALESCE(year,0), COALESCE(track,0),
                     COALESCE(duration,0.0), COALESCE(bitrate,0), COALESCE(samplerate,0),
                     COALESCE(channels,2), COALESCE(codec,''), COALESCE(filesize,0),
-                    COALESCE(play_count,0), COALESCE(favorite,0), COALESCE(has_art,0), COALESCE(folder,'')
+                    COALESCE(play_count,0), COALESCE(favorite,0), COALESCE(has_art,0), COALESCE(folder,''), COALESCE(added,0.0)
              FROM tracks ORDER BY play_count DESC, id ASC LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![limit as i64], map_track_row)?;
@@ -690,14 +710,18 @@ impl Database {
     }
 
     pub fn get_recently_added_tracks(&self, limit: usize) -> Result<Vec<Track>> {
+        self.get_recently_added(limit)
+    }
+
+    pub fn get_recently_added(&self, limit: usize) -> Result<Vec<Track>> {
         let conn = self.lock_conn();
         let mut stmt = conn.prepare(
             "SELECT id, path, COALESCE(title,''), COALESCE(artist,''), COALESCE(albumartist,''),
                     COALESCE(album,''), COALESCE(genre,''), COALESCE(year,0), COALESCE(track,0),
                     COALESCE(duration,0.0), COALESCE(bitrate,0), COALESCE(samplerate,0),
                     COALESCE(channels,2), COALESCE(codec,''), COALESCE(filesize,0),
-                    COALESCE(play_count,0), COALESCE(favorite,0), COALESCE(has_art,0), COALESCE(folder,'')
-             FROM tracks ORDER BY id DESC LIMIT ?1",
+                    COALESCE(play_count,0), COALESCE(favorite,0), COALESCE(has_art,0), COALESCE(folder,''), COALESCE(added,0.0)
+             FROM tracks ORDER BY COALESCE(added, 0.0) DESC, id DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![limit as i64], map_track_row)?;
         let mut list = Vec::new();
@@ -705,10 +729,6 @@ impl Database {
             list.push(r?);
         }
         Ok(list)
-    }
-
-    pub fn get_recently_added(&self, limit: usize) -> Result<Vec<Track>> {
-        self.get_recently_added_tracks(limit)
     }
 
     pub fn get_most_recent_or_first_track(&self) -> Option<Track> {
@@ -724,7 +744,7 @@ impl Database {
                         COALESCE(album,''), COALESCE(genre,''), COALESCE(year,0), COALESCE(track,0),
                         COALESCE(duration,0.0), COALESCE(bitrate,0), COALESCE(samplerate,0),
                         COALESCE(channels,2), COALESCE(codec,''), COALESCE(filesize,0),
-                        COALESCE(play_count,0), COALESCE(favorite,0), COALESCE(has_art,0), COALESCE(folder,'')
+                        COALESCE(play_count,0), COALESCE(favorite,0), COALESCE(has_art,0), COALESCE(folder,''), COALESCE(added,0.0)
                  FROM tracks ORDER BY id ASC LIMIT 1",
             )
             .ok()?;
@@ -1002,18 +1022,336 @@ impl Database {
         Ok(())
     }
 
+    /// Automatically relocate local tracks whose files were moved on disk.
+    ///
+    /// When a user moves their music folder or project directory, existing track records in the database
+    /// point to old file paths that no longer exist, but the physical audio files exist under one of the
+    /// currently configured root directories.
+    ///
+    /// This method:
+    /// 1. Finds all missing local tracks whose drive/volume is mounted.
+    /// 2. For each missing track, checks if the audio file exists in `configured_roots`:
+    ///    - First checks direct relative subpath (e.g. `root.join(relative_path)`).
+    ///    - Fallback: searches files in active roots matching filename (case-insensitive on Windows).
+    /// 3. If a matching existing file is found on disk:
+    ///    - If a duplicate track already exists in `tracks` for that new path (e.g. from a recent scan):
+    ///      Merges them cleanly:
+    ///      - Retains the original track ID (preserving playlist entries, play count, favorites, history).
+    ///      - Updates path, folder, and audio metadata to the new location.
+    ///      - Re-links any playlist items pointing to the duplicate track ID to the original track ID.
+    ///      - Deletes the duplicate track row.
+    ///    - If no track row exists for that new path yet:
+    ///      Updates the existing track row's `path` and `folder` to the new location.
+    ///
+    /// Returns the number of relocated/healed tracks.
+    pub fn relocate_missing_tracks(
+        &self,
+        configured_roots: &[std::path::PathBuf],
+    ) -> Result<usize> {
+        let active_roots: Vec<&std::path::PathBuf> = configured_roots
+            .iter()
+            .filter(|r| r.exists() && r.is_dir())
+            .collect();
+
+        if active_roots.is_empty() {
+            return Ok(0);
+        }
+
+        let local_tracks: Vec<(i64, String, String, String, String, i64, bool)> = {
+            let conn = self.lock_conn();
+            let mut stmt = conn.prepare(
+                "SELECT id, path, folder, title, artist, play_count, favorite FROM tracks WHERE source = 'local'",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get::<_, i32>(6)? != 0,
+                ))
+            })?;
+            let mut list = Vec::new();
+            for item in rows.flatten() {
+                list.push(item);
+            }
+            list
+        };
+
+        let mut missing_tracks = Vec::new();
+        let mut existing_paths_to_id: std::collections::HashMap<String, (i64, i64, bool)> =
+            std::collections::HashMap::new();
+
+        for (id, path, folder, title, artist, play_count, fav) in local_tracks {
+            // NEVER relocate or touch stream tracks
+            if path.starts_with("http://")
+                || path.starts_with("https://")
+                || path.starts_with("spotify:")
+                || path.starts_with("youtube:")
+                || path.starts_with("stream:")
+            {
+                continue;
+            }
+
+            let p = std::path::Path::new(&path);
+            if p.exists() {
+                let norm = if cfg!(target_os = "windows") {
+                    path.replace('/', "\\").to_lowercase()
+                } else {
+                    path.clone()
+                };
+                existing_paths_to_id.insert(norm, (id, play_count, fav));
+            } else if is_volume_mounted(p) {
+                missing_tracks.push((id, path, folder, title, artist, play_count, fav));
+            }
+        }
+
+        if missing_tracks.is_empty() {
+            return Ok(0);
+        }
+
+        // Fast disk file index of active roots by filename
+        let mut disk_files_by_filename: std::collections::HashMap<String, Vec<std::path::PathBuf>> =
+            std::collections::HashMap::new();
+
+        for root in &active_roots {
+            for entry in walkdir::WalkDir::new(root)
+                .follow_links(true)
+                .into_iter()
+                .filter_map(|e| e.ok())
+            {
+                let p = entry.path();
+                if p.is_file() {
+                    if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+                        let ext_lower = ext.to_lowercase();
+                        if crate::library::scanner::AUDIO_EXTENSIONS.contains(&ext_lower.as_str()) {
+                            if let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
+                                let key = fname.to_lowercase();
+                                disk_files_by_filename
+                                    .entry(key)
+                                    .or_default()
+                                    .push(p.to_path_buf());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        let mut relocated_count = 0;
+
+        {
+            let mut stmt_update_track = tx.prepare(
+                "UPDATE tracks SET path = ?1, folder = ?2, play_count = MAX(play_count, ?3), favorite = MAX(favorite, ?4) WHERE id = ?5",
+            )?;
+            let mut stmt_delete_track = tx.prepare("DELETE FROM tracks WHERE id = ?1")?;
+            let mut stmt_relink_playlist_items = tx.prepare(
+                "UPDATE OR IGNORE playlist_items SET track_id = ?1 WHERE track_id = ?2",
+            )?;
+            let mut stmt_clean_playlist_items = tx.prepare(
+                "DELETE FROM playlist_items WHERE track_id = ?1",
+            )?;
+            let mut stmt_relink_history = tx.prepare(
+                "UPDATE history SET track_id = ?1 WHERE track_id = ?2",
+            )?;
+
+            // Optional playlist_tracks table
+            let has_playlist_tracks: bool = match tx.query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='playlist_tracks'",
+                [],
+                |row| row.get::<_, i64>(0),
+            ) {
+                Ok(count) => count > 0,
+                Err(_) => false,
+            };
+
+            for (old_id, old_path_str, old_folder_str, _title, _artist, old_play_count, old_fav) in missing_tracks {
+                let old_path = std::path::Path::new(&old_path_str);
+                let Some(fname) = old_path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+
+                // Look up matching files by filename in active roots
+                let key = fname.to_lowercase();
+                let Some(candidates) = disk_files_by_filename.get(&key) else {
+                    continue;
+                };
+
+                // Pick the best candidate:
+                // If multiple candidates, pick the one whose parent folder matches the old parent folder
+                let candidate = if candidates.len() == 1 {
+                    &candidates[0]
+                } else {
+                    let old_parent_name = old_path
+                        .parent()
+                        .and_then(|p| p.file_name())
+                        .and_then(|n| n.to_str())
+                        .map(|s| s.to_lowercase());
+                    candidates
+                        .iter()
+                        .find(|c| {
+                            if let Some(ref opn) = old_parent_name {
+                                c.parent()
+                                    .and_then(|p| p.file_name())
+                                    .and_then(|n| n.to_str())
+                                    .map(|s| s.to_lowercase() == *opn)
+                                    .unwrap_or(false)
+                            } else {
+                                false
+                            }
+                        })
+                        .unwrap_or(&candidates[0])
+                };
+
+                let new_path_str = candidate.to_string_lossy().to_string();
+                let new_folder_str = candidate
+                    .parent()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_else(|| old_folder_str.clone());
+
+                let norm_new = if cfg!(target_os = "windows") {
+                    new_path_str.replace('/', "\\").to_lowercase()
+                } else {
+                    new_path_str.clone()
+                };
+
+                if let Some((dup_id, dup_play_count, dup_fav)) = existing_paths_to_id.remove(&norm_new) {
+                    if dup_id != old_id {
+                        // Duplicate track row was already created by scanner for the new path!
+                        // Merge duplicate into old_id (so old_id keeps its playlist items and history)
+                        let combined_play_count = old_play_count.max(dup_play_count);
+                        let combined_fav = if old_fav || dup_fav { 1 } else { 0 };
+
+                        // 1. Re-link playlist items
+                        let _ = stmt_relink_playlist_items.execute(params![old_id, dup_id]);
+                        let _ = stmt_clean_playlist_items.execute(params![dup_id]);
+
+                        if has_playlist_tracks {
+                            let _ = tx.execute(
+                                "UPDATE OR IGNORE playlist_tracks SET track_id = ?1 WHERE track_id = ?2",
+                                params![old_id, dup_id],
+                            );
+                            let _ = tx.execute(
+                                "DELETE FROM playlist_tracks WHERE track_id = ?1",
+                                params![dup_id],
+                            );
+                        }
+
+                        // 2. Re-link history
+                        let _ = stmt_relink_history.execute(params![old_id, dup_id]);
+
+                        // 3. Delete duplicate track from tracks
+                        let _ = stmt_delete_track.execute(params![dup_id]);
+
+                        // 4. Update original track to the new path
+                        let _ = stmt_update_track.execute(params![
+                            new_path_str,
+                            new_folder_str,
+                            combined_play_count,
+                            combined_fav,
+                            old_id,
+                        ]);
+
+                        relocated_count += 1;
+                        continue;
+                    }
+                }
+
+                // No duplicate row exists: simply update the track's path and folder
+                let _ = stmt_update_track.execute(params![
+                    new_path_str,
+                    new_folder_str,
+                    old_play_count,
+                    if old_fav { 1 } else { 0 },
+                    old_id,
+                ]);
+                relocated_count += 1;
+            }
+        }
+
+        tx.commit()?;
+        Ok(relocated_count)
+    }
+
+    /// Prune tracks belonging to a folder that was removed from library configuration.
+    /// Tracks that also fall under any `remaining_roots` are retained.
+    pub fn prune_tracks_in_folder(
+        &self,
+        folder_path: &str,
+        remaining_roots: &[std::path::PathBuf],
+    ) -> Result<usize> {
+        let folder_p = std::path::Path::new(folder_path);
+        let candidates: Vec<(i64, String)> = {
+            let conn = self.lock_conn();
+            let mut stmt = conn.prepare("SELECT id, path FROM tracks WHERE source = 'local'")?;
+            let rows = stmt.query_map([], |row| {
+                let id: i64 = row.get(0)?;
+                let path: String = row.get(1)?;
+                Ok((id, path))
+            })?;
+            let mut list = Vec::new();
+            for item in rows.flatten() {
+                list.push(item);
+            }
+            list
+        };
+
+        let mut to_delete = Vec::new();
+        for (id, path) in candidates {
+            let p = std::path::Path::new(&path);
+            if is_path_under_root(p, folder_p) {
+                // Ensure it does not belong to any remaining configured root
+                let under_other = remaining_roots.iter().any(|r| is_path_under_root(p, r));
+                if !under_other {
+                    to_delete.push(id);
+                }
+            }
+        }
+
+        let count = to_delete.len();
+        for id in to_delete {
+            self.delete_track(id)?;
+        }
+        Ok(count)
+    }
+
+    /// Return a map of `path -> filesize` for all local tracks currently in the library,
+    /// used by incremental folder scans to skip unchanged files.
+    pub fn get_local_track_paths_and_sizes(&self) -> Result<std::collections::HashMap<String, u64>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT path, COALESCE(filesize, 0) FROM tracks WHERE COALESCE(source, 'local') = 'local'",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let path: String = row.get(0)?;
+            let size: i64 = row.get(1)?;
+            Ok((path, size.max(0) as u64))
+        })?;
+        let mut map = std::collections::HashMap::new();
+        for pair in rows.flatten() {
+            map.insert(pair.0, pair.1);
+        }
+        Ok(map)
+    }
+
     /// Prune missing local audio files from the database.
     ///
     /// Rules:
     /// 1. Only checks local tracks (`source = 'local'`).
     /// 2. NEVER prunes remote or stream tracks (skips any path starting with http://, https://,
     ///    spotify:, youtube:, stream:, or where source != 'local').
-    /// 3. Checks parent root existence: verifies whether the track belongs to any configured root
+    /// 3. Checks volume existence: if the drive or volume containing the track is unmounted,
+    ///    never prunes the track.
+    /// 4. Checks parent root existence: verifies whether the track belongs to any configured root
     ///    folder in `configured_roots`.
-    /// 4. If the configured root folder containing the track does NOT exist on disk (e.g. unplugged
+    /// 5. If the configured root folder containing the track does NOT exist on disk (e.g. unplugged
     ///    external drive or unmounted share), does NOT prune that track!
-    /// 5. Only if the configured root folder exists on disk, checks `!Path::new(&track.path).exists()`.
-    /// 6. If the root exists but the file is missing on disk, deletes the track via `self.delete_track(id)`
+    /// 6. Only if the configured root folder exists on disk, checks `!Path::new(&track.path).exists()`.
+    /// 7. If the root exists but the file is missing on disk, deletes the track via `self.delete_track(id)`
     ///    and records its ID.
     ///
     /// Returns the list of deleted track IDs.
@@ -1055,6 +1393,11 @@ impl Database {
 
             let track_p = std::path::Path::new(&path);
 
+            // If the drive/volume containing the track is unmounted, NEVER prune
+            if !is_volume_mounted(track_p) {
+                continue;
+            }
+
             // Find configured root(s) containing this track
             let containing_roots: Vec<&std::path::PathBuf> = configured_roots
                 .iter()
@@ -1079,6 +1422,27 @@ impl Database {
         }
 
         Ok(pruned_ids)
+    }
+}
+
+/// Check if the drive or volume containing the path is mounted and accessible.
+/// On Windows, checks if the drive letter or volume prefix exists (e.g. C:\).
+pub fn is_volume_mounted(path: &std::path::Path) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use std::path::Component;
+        for comp in path.components() {
+            if let Component::Prefix(prefix) = comp {
+                let drive_str = format!("{}\\", prefix.as_os_str().to_string_lossy());
+                return std::path::Path::new(&drive_str).exists();
+            }
+        }
+        true
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = path;
+        true
     }
 }
 
@@ -1165,6 +1529,7 @@ mod tests {
             favorite: false,
             has_art: false,
             folder: "C:/music".to_string(),
+            added_at: 0.0,
         }
     }
 
@@ -1196,21 +1561,40 @@ mod tests {
     #[test]
     fn test_recently_added_tracks_ordering() -> Result<()> {
         let db = Database::open_in_memory()?;
-        let id1 = db.upsert_track(&dummy_track("track1.flac", "Track 1", "Artist A", 180.0))?;
-        let id2 = db.upsert_track(&dummy_track("track2.flac", "Track 2", "Artist B", 200.0))?;
-        let id3 = db.upsert_track(&dummy_track("track3.flac", "Track 3", "Artist C", 220.0))?;
+        let mut t1 = dummy_track("track1.flac", "Track 1", "Artist A", 180.0);
+        t1.added_at = 1_700_000_100.0;
+        let id1 = db.upsert_track(&t1)?;
 
-        let recent = db.get_recently_added_tracks(2)?;
-        assert_eq!(recent.len(), 2);
-        assert_eq!(recent[0].id, id3);
-        assert_eq!(recent[1].id, id2);
+        let mut t2 = dummy_track("track2.flac", "Track 2", "Artist B", 200.0);
+        t2.added_at = 1_700_000_200.0;
+        let id2 = db.upsert_track(&t2)?;
 
-        // Test alias get_recently_added
-        let recent_alias = db.get_recently_added(3)?;
-        assert_eq!(recent_alias.len(), 3);
-        assert_eq!(recent_alias[0].id, id3);
-        assert_eq!(recent_alias[1].id, id2);
-        assert_eq!(recent_alias[2].id, id1);
+        let mut t3 = dummy_track("track3.flac", "Track 3", "Artist C", 220.0);
+        t3.added_at = 1_700_000_300.0;
+        let id3 = db.upsert_track(&t3)?;
+
+        // Routine rescan with added_at = 0.0 must preserve original added_at timestamp
+        let mut rescan_t1 = dummy_track("track1.flac", "Track 1 Updated", "Artist A", 180.0);
+        rescan_t1.added_at = 0.0;
+        db.upsert_tracks_batch(&[rescan_t1])?;
+        let reloaded_t1 = db.get_track_by_id(id1)?.expect("t1 exists");
+        assert_eq!(reloaded_t1.title, "Track 1 Updated");
+        assert_eq!(reloaded_t1.added_at, 1_700_000_100.0);
+
+        // First insert without added_at sets a current non-zero timestamp
+        let t4 = dummy_track("track4.flac", "Track 4", "Artist D", 210.0);
+        let id4 = db.upsert_track(&t4)?;
+        let reloaded_t4 = db.get_track_by_id(id4)?.expect("t4 exists");
+        assert!(reloaded_t4.added_at > 1_700_000_300.0);
+
+        // get_recently_added, get_recently_added_tracks, and get_smart_recently_added all match
+        let expected_ids = [id4, id3, id2, id1];
+        let canonical: Vec<i64> = db.get_recently_added(4)?.into_iter().map(|t| t.id).collect();
+        let alias_tracks: Vec<i64> = db.get_recently_added_tracks(4)?.into_iter().map(|t| t.id).collect();
+        let smart: Vec<i64> = db.get_smart_recently_added(4)?.into_iter().map(|t| t.id).collect();
+        assert_eq!(canonical, expected_ids);
+        assert_eq!(alias_tracks, expected_ids);
+        assert_eq!(smart, expected_ids);
         Ok(())
     }
 
@@ -1375,6 +1759,7 @@ mod tests {
             favorite: false,
             has_art: false,
             folder: "C:\\music".to_string(),
+            added_at: 0.0,
         };
         db.upsert_track(&track)?;
         let loaded = db.get_track_by_path("C:\\music\\art_test.flac")?.expect("found track");
@@ -1414,6 +1799,7 @@ mod tests {
             favorite: false,
             has_art: false,
             folder: "C:\\music".to_string(),
+            added_at: 0.0,
         };
         let track2 = Track {
             id: 0,
@@ -1435,6 +1821,7 @@ mod tests {
             favorite: false,
             has_art: false,
             folder: "C:\\music".to_string(),
+            added_at: 0.0,
         };
         let track3 = Track {
             id: 0,
@@ -1456,6 +1843,7 @@ mod tests {
             favorite: false,
             has_art: false,
             folder: "C:\\music".to_string(),
+            added_at: 0.0,
         };
 
         let id1 = db.upsert_track(&track1)?;
@@ -1517,6 +1905,7 @@ mod tests {
             favorite: false,
             has_art: false,
             folder: "C:\\music".to_string(),
+            added_at: 0.0,
         };
 
         let stream_track1 = Track {
@@ -1539,6 +1928,7 @@ mod tests {
             favorite: false,
             has_art: false,
             folder: String::new(),
+            added_at: 0.0,
         };
 
         let stream_track2 = Track {
@@ -1561,6 +1951,7 @@ mod tests {
             favorite: false,
             has_art: false,
             folder: String::new(),
+            added_at: 0.0,
         };
 
         let local_id = db.upsert_track(&local_track)?;
@@ -1634,6 +2025,7 @@ mod tests {
             favorite: false,
             has_art: false,
             folder: "C:\\music".to_string(),
+            added_at: 0.0,
         };
 
         let track_id = db.upsert_track(&track)?;
@@ -1728,6 +2120,7 @@ mod tests {
             favorite: false,
             has_art: false,
             folder: temp_dir.to_string_lossy().to_string(),
+            added_at: 0.0,
         };
 
         let track_id = db.upsert_track(&track)?;
@@ -1780,6 +2173,7 @@ mod tests {
             favorite: false,
             has_art: false,
             folder: String::new(),
+            added_at: 0.0,
         };
 
         let stream_track2 = Track {
@@ -1802,6 +2196,7 @@ mod tests {
             favorite: false,
             has_art: false,
             folder: String::new(),
+            added_at: 0.0,
         };
 
         let stream_track3 = Track {
@@ -1824,6 +2219,7 @@ mod tests {
             favorite: false,
             has_art: false,
             folder: String::new(),
+            added_at: 0.0,
         };
 
         // 2. Track on an unmounted / non-existent root folder (e.g. unplugged external drive)
@@ -1850,6 +2246,7 @@ mod tests {
             favorite: false,
             has_art: false,
             folder: "Z:\\EclipseNonExistentDrive\\Music".to_string(),
+            added_at: 0.0,
         };
 
         let s1_id = db.upsert_track(&stream_track1)?;
@@ -1878,5 +2275,165 @@ mod tests {
         assert!(db.get_track_by_id(unmounted_id)?.is_some(), "Unmounted drive track must not be pruned");
 
         Ok(())
+    }
+
+    #[test]
+    fn test_relocate_missing_tracks_single_and_duplicate_merge() -> Result<(), Box<dyn std::error::Error>> {
+        let db = Database::open_in_memory()?;
+        let timestamp = match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+            Ok(d) => d.as_nanos(),
+            Err(_) => 0,
+        };
+
+        let temp_old = std::env::temp_dir().join(format!("eclipse_reloc_old_{timestamp}"));
+        let temp_new = std::env::temp_dir().join(format!("eclipse_reloc_new_{timestamp}"));
+        std::fs::create_dir_all(&temp_old)?;
+        std::fs::create_dir_all(&temp_new)?;
+
+        let old_file = temp_old.join("Marigold.flac");
+        let new_file = temp_new.join("Marigold.flac");
+        std::fs::write(&new_file, b"audio flac dummy content")?;
+
+        let mut old_track = Track {
+            id: 0,
+            path: old_file.to_string_lossy().to_string(),
+            title: "Marigold".to_string(),
+            artist: "Aimyon".to_string(),
+            album_artist: "Aimyon".to_string(),
+            album: "Album".to_string(),
+            genre: "J-Pop".to_string(),
+            year: 2018,
+            track_number: 1,
+            duration_secs: 240.0,
+            bitrate_kbps: 1000,
+            sample_rate: 44100,
+            channels: 2,
+            format: "FLAC".to_string(),
+            file_size: 1024,
+            play_count: 50,
+            favorite: true,
+            has_art: false,
+            folder: temp_old.to_string_lossy().to_string(),
+            added_at: 0.0,
+        };
+
+        let old_id = db.upsert_track(&old_track)?;
+        db.set_track_play_count(old_id, 50)?;
+        let _ = db.toggle_favorite(old_id)?;
+        old_track.id = old_id;
+
+        // Add to playlist
+        let pl_id = db.create_playlist("Favorites")?;
+        db.add_track_to_playlist(pl_id, old_id)?;
+
+        // Part 1: Relocate single missing file when no duplicate exists
+        let relocated = db.relocate_missing_tracks(&[temp_new.clone()])?;
+        assert_eq!(relocated, 1);
+
+        let healed = db.get_track_by_id(old_id)?.expect("track must still exist");
+        assert_eq!(healed.path, new_file.to_string_lossy().to_string());
+        assert_eq!(healed.play_count, 50);
+        assert!(healed.favorite);
+
+        let pl_tracks = db.get_playlist_tracks(pl_id)?;
+        assert_eq!(pl_tracks.len(), 1);
+        assert_eq!(pl_tracks[0].id, old_id);
+
+        // Part 2: Test duplicate merge:
+        // Simulate a scanner inserting a duplicate row for a second file
+        let new_file2 = temp_new.join("Song2.flac");
+        std::fs::write(&new_file2, b"audio flac dummy content 2")?;
+        let old_file2 = temp_old.join("Song2.flac");
+
+        let old_track2 = Track {
+            id: 0,
+            path: old_file2.to_string_lossy().to_string(),
+            title: "Song 2".to_string(),
+            artist: "Artist".to_string(),
+            album_artist: "Artist".to_string(),
+            album: "Album".to_string(),
+            genre: "Rock".to_string(),
+            year: 2020,
+            track_number: 2,
+            duration_secs: 180.0,
+            bitrate_kbps: 1000,
+            sample_rate: 44100,
+            channels: 2,
+            format: "FLAC".to_string(),
+            file_size: 2048,
+            play_count: 35,
+            favorite: true,
+            has_art: false,
+            folder: temp_old.to_string_lossy().to_string(),
+            added_at: 0.0,
+        };
+        let orig_id2 = db.upsert_track(&old_track2)?;
+        db.set_track_play_count(orig_id2, 35)?;
+        let _ = db.toggle_favorite(orig_id2)?;
+        db.add_track_to_playlist(pl_id, orig_id2)?;
+
+        // Scanner inserted duplicate track with new path and 0 play count
+        let mut dup_track = old_track2.clone();
+        dup_track.id = 0;
+        dup_track.path = new_file2.to_string_lossy().to_string();
+        dup_track.folder = temp_new.to_string_lossy().to_string();
+        dup_track.play_count = 0;
+        dup_track.favorite = false;
+        let dup_id = db.upsert_track(&dup_track)?;
+
+        assert_ne!(orig_id2, dup_id);
+        let relocated2 = db.relocate_missing_tracks(&[temp_new.clone()])?;
+        assert_eq!(relocated2, 1);
+
+        // Verify duplicate row was deleted
+        assert!(db.get_track_by_id(dup_id)?.is_none(), "Duplicate row must be deleted");
+
+        // Verify original row was preserved with play_count and playlist items
+        let orig_healed = db.get_track_by_id(orig_id2)?.expect("original track must exist");
+        assert_eq!(orig_healed.path, new_file2.to_string_lossy().to_string());
+        assert_eq!(orig_healed.play_count, 35);
+        assert!(orig_healed.favorite);
+
+        let pl_tracks2 = db.get_playlist_tracks(pl_id)?;
+        assert_eq!(pl_tracks2.len(), 2);
+        assert!(pl_tracks2.iter().any(|t| t.id == orig_id2));
+
+        // Cleanup temp directories
+        let _ = std::fs::remove_dir_all(&temp_old);
+        let _ = std::fs::remove_dir_all(&temp_new);
+        Ok(())
+    }
+
+    #[test]
+    fn test_prune_tracks_in_folder() -> Result<(), Box<dyn std::error::Error>> {
+        let db = Database::open_in_memory()?;
+        let folder_a_str = "C:\\Music\\FolderA";
+        let folder_b = std::path::PathBuf::from("C:\\Music\\FolderB");
+
+        let t1 = dummy_track("C:\\Music\\FolderA\\t1.flac", "T1", "A", 180.0);
+        let t2 = dummy_track("C:\\Music\\FolderA\\Sub\\t2.flac", "T2", "A", 200.0);
+        let t3 = dummy_track("C:\\Music\\FolderB\\t3.flac", "T3", "B", 220.0);
+
+        let id1 = db.upsert_track(&t1)?;
+        let id2 = db.upsert_track(&t2)?;
+        let id3 = db.upsert_track(&t3)?;
+
+        let deleted = db.prune_tracks_in_folder(folder_a_str, &[folder_b])?;
+        assert_eq!(deleted, 2);
+
+        assert!(db.get_track_by_id(id1)?.is_none());
+        assert!(db.get_track_by_id(id2)?.is_none());
+        assert!(db.get_track_by_id(id3)?.is_some());
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_is_volume_mounted() {
+        #[cfg(target_os = "windows")]
+        {
+            assert!(super::is_volume_mounted(std::path::Path::new("C:\\music\\sample.mp3")));
+            assert!(!super::is_volume_mounted(std::path::Path::new("Z:\\nonexistent\\drive\\sample.mp3")));
+        }
     }
 }

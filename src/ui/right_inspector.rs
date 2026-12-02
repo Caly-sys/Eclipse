@@ -781,6 +781,9 @@ fn render_lyrics_tab(ui: &mut egui::Ui, ctx: &mut InspectorContext, palette: &Be
     ui.add_space(4.0_f32);
     ui.spacing_mut().item_spacing = vec2(0.0_f32, 6.0_f32);
 
+    let lyrics_scale = (ctx.player.lyrics_font_size / 18.0).clamp(0.75, 1.6);
+    let synced_autoscroll = ctx.player.synced_autoscroll;
+
     for (i, line) in fs_lyrics.lines.iter().enumerate() {
         let is_active = Some(i) == active_idx;
         let is_past = match active_idx {
@@ -811,16 +814,16 @@ fn render_lyrics_tab(ui: &mut egui::Ui, ctx: &mut InspectorContext, palette: &Be
         // Inactive past lines: palette.text_muted
         let rich = if is_active {
             RichText::new(display_text)
-                .size(14.5_f32)
+                .size(14.5_f32 * lyrics_scale)
                 .strong()
                 .color(Color32::WHITE)
         } else if is_past {
             RichText::new(display_text)
-                .size(13.0_f32)
+                .size(13.0_f32 * lyrics_scale)
                 .color(palette.text_muted)
         } else {
             RichText::new(display_text)
-                .size(13.0_f32)
+                .size(13.0_f32 * lyrics_scale)
                 .color(palette.text_secondary)
         };
 
@@ -889,7 +892,9 @@ fn render_lyrics_tab(ui: &mut egui::Ui, ctx: &mut InspectorContext, palette: &Be
         let text_pos = pos2(text_x, text_y);
 
         if !is_active && is_hovered {
-            let hover_rich = RichText::new(display_text).size(13.0_f32).color(palette.text_primary);
+            let hover_rich = RichText::new(display_text)
+                .size(13.0_f32 * lyrics_scale)
+                .color(palette.text_primary);
             let hover_widget: egui::WidgetText = hover_rich.into();
             let hover_galley = hover_widget.into_galley(
                 ui,
@@ -925,7 +930,7 @@ fn render_lyrics_tab(ui: &mut egui::Ui, ctx: &mut InspectorContext, palette: &Be
             action = InspectorAction::SeekTo(line.time_secs);
         }
 
-        if is_active && should_scroll {
+        if is_active && should_scroll && synced_autoscroll {
             row_resp.scroll_to_me(Some(egui::Align::Center));
         }
     }
@@ -1090,6 +1095,7 @@ mod tests {
             favorite: false,
             has_art: false,
             folder: "".to_string(),
+            added_at: 0.0,
         }
     }
 

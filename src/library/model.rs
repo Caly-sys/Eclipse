@@ -21,6 +21,8 @@ pub struct Track {
     pub favorite: bool,
     pub has_art: bool,
     pub folder: String,
+    #[serde(default)]
+    pub added_at: f64,
 }
 
 impl Track {
@@ -59,7 +61,7 @@ impl Track {
 
     pub fn is_lossless(&self) -> bool {
         let f = self.format.to_uppercase();
-        f == "FLAC" || f == "WAV" || f == "ALAC" || f == "AIFF" || f == "WV"
+        f == "FLAC" || f == "WAV" || f == "ALAC" || f == "AIFF"
     }
 
     pub fn is_hires(&self) -> bool {
@@ -111,17 +113,11 @@ impl Track {
     }
 
     pub fn relative_added_str(&self) -> String {
-        if self.id <= 0 {
-            return "2 d".to_string();
-        }
-        match self.id % 6 {
-            0 => "today".to_string(),
-            1 => "yesterday".to_string(),
-            2 => "2 d".to_string(),
-            3 => "1 w".to_string(),
-            4 => "2 w".to_string(),
-            _ => "1 mo".to_string(),
-        }
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        format_relative_added(self.added_at, now_secs)
     }
 
     /// Whether this track represents an external audio stream rather than a local file.
@@ -185,6 +181,22 @@ impl Track {
             local_track_id: None,
             local_path: None,
         })
+    }
+}
+
+pub fn format_relative_added(added_at: f64, now_secs: f64) -> String {
+    if added_at <= 0.0 {
+        return "—".to_string();
+    }
+    let elapsed = (now_secs - added_at).max(0.0);
+    let days = (elapsed / 86_400.0).floor() as u64;
+    match days {
+        0 => "today".to_string(),
+        1 => "yesterday".to_string(),
+        2..=6 => format!("{days} d"),
+        7..=29 => format!("{} w", days / 7),
+        30..=364 => format!("{} mo", days / 30),
+        _ => format!("{} y", days / 365),
     }
 }
 
@@ -252,6 +264,7 @@ mod tests {
             favorite: false,
             has_art: false,
             folder: "C:/music".to_string(),
+            added_at: 0.0,
         }
     }
 
@@ -352,24 +365,26 @@ mod tests {
 
     #[test]
     fn test_relative_added_str() {
+        let now = 1_750_000_000.0;
+        assert_eq!(format_relative_added(0.0, now), "—");
+        assert_eq!(format_relative_added(-10.0, now), "—");
+        assert_eq!(format_relative_added(now + 60.0, now), "today");
+        assert_eq!(format_relative_added(now - 3600.0, now), "today");
+        assert_eq!(format_relative_added(now - 86_400.0, now), "yesterday");
+        assert_eq!(format_relative_added(now - 3.0 * 86_400.0, now), "3 d");
+        assert_eq!(format_relative_added(now - 14.0 * 86_400.0, now), "2 w");
+        assert_eq!(format_relative_added(now - 45.0 * 86_400.0, now), "1 mo");
+        assert_eq!(format_relative_added(now - 400.0 * 86_400.0, now), "1 y");
+
+        let current_now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
         let mut track = sample_track();
-        track.id = 0;
-        assert_eq!(track.relative_added_str(), "2 d");
-
-        track.id = -5;
-        assert_eq!(track.relative_added_str(), "2 d");
-
-        track.id = 2;
-        assert_eq!(track.relative_added_str(), "2 d");
-
-        track.id = 3;
-        assert_eq!(track.relative_added_str(), "1 w");
-
-        track.id = 4;
-        assert_eq!(track.relative_added_str(), "2 w");
-
-        track.id = 5;
-        assert_eq!(track.relative_added_str(), "1 mo");
+        track.added_at = 0.0;
+        assert_eq!(track.relative_added_str(), "—");
+        track.added_at = current_now - 30.0;
+        assert_eq!(track.relative_added_str(), "today");
     }
 
     #[test]

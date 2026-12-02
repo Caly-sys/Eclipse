@@ -22,12 +22,18 @@ pub enum VisualizerStyle {
 #[serde(default)]
 pub struct AudioSettings {
     pub output_device: String,
+    // shortcut: hidden from Settings UI until WASAPI exclusive output stream configuration is wired;
+    // kept in config for backwards-compatible deserialization.
     pub exclusive_mode: bool,
+    // shortcut: hidden from Settings UI until cpal BufferSize configuration is wired;
+    // kept in config for backwards-compatible deserialization.
     pub buffer_ms: u32,
     pub gapless_playback: bool,
     pub crossfade_sec: f32,
     pub fade_pause_resume_ms: u32,
     pub volume_leveling: String,
+    // shortcut: hidden from Settings UI until runtime EBU R128 loudness measurement is implemented;
+    // kept in config for backwards-compatible deserialization.
     pub smart_target_lufs: f32,
 }
 
@@ -58,6 +64,8 @@ impl AudioSettings {
     pub const VOLUME_LEVELING_MODES: [&'static str; 4] = ["off", "rg_track", "rg_album", "smart_lufs"];
 }
 
+// shortcut: Equalizer UI tab is hidden until an active 10-band biquad DSP filter graph
+// is wired into AudioEngine; kept on AppConfig for backwards-compatible deserialization.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct EqualizerSettings {
@@ -155,6 +163,7 @@ pub struct LibrarySettings {
     pub music_folders: Vec<String>,
     pub scan_on_startup: bool,
     pub ignore_short_clips: bool,
+    pub write_genre_tags_to_files: bool,
 }
 
 impl Default for LibrarySettings {
@@ -163,6 +172,7 @@ impl Default for LibrarySettings {
             music_folders: default_music_folders(),
             scan_on_startup: true,
             ignore_short_clips: false,
+            write_genre_tags_to_files: false,
         }
     }
 }
@@ -202,7 +212,7 @@ impl Default for StreamingSettings {
             show_spotify: true,
             show_youtube_music: true,
             enable_streaming: false,
-            preferred_download_format: "FLAC".to_string(),
+            preferred_download_format: "M4A".to_string(),
         }
     }
 }
@@ -302,10 +312,7 @@ pub type AppSettings = AppConfig;
 
 pub fn default_music_folders() -> Vec<String> {
     let mut folders = Vec::new();
-    let muse_path = Path::new(r"C:\music\Muse");
-    if muse_path.exists() {
-        folders.push(muse_path.to_string_lossy().to_string());
-    } else if let Some(user_dirs) = dirs_home() {
+    if let Some(user_dirs) = dirs_home() {
         let music = user_dirs.join("Music");
         if music.exists() {
             folders.push(music.to_string_lossy().to_string());
@@ -358,6 +365,7 @@ impl Default for AppConfig {
                 music_folders: folders,
                 scan_on_startup,
                 ignore_short_clips: false,
+                write_genre_tags_to_files: false,
             },
             lyrics: LyricsSettings::default(),
             streaming: StreamingSettings::default(),
@@ -367,6 +375,63 @@ impl Default for AppConfig {
     }
 }
 
+#[cfg(test)]
+pub struct TestTempDir(PathBuf);
+
+#[cfg(test)]
+impl TestTempDir {
+    pub fn new(prefix: &str) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "eclipse_{prefix}_{}_{}_{}",
+            std::process::id(),
+            id,
+            nanos
+        ));
+        let _ = fs::create_dir_all(&dir);
+        Self(dir)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestTempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(test)]
+pub fn app_data_dir() -> PathBuf {
+    use std::sync::OnceLock;
+    static TEST_APP_DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
+    let dir = TEST_APP_DATA_DIR.get_or_init(|| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let d = std::env::temp_dir().join(format!(
+            "eclipse_test_appdata_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let _ = fs::create_dir_all(&d);
+        d
+    });
+    let _ = fs::create_dir_all(dir);
+    dir.clone()
+}
+
+#[cfg(not(test))]
 pub fn app_data_dir() -> PathBuf {
     let base = std::env::var_os("APPDATA")
         .map(PathBuf::from)
@@ -455,43 +520,96 @@ impl AppConfig {
     }
 
     pub fn load() -> Self {
-        let path = Self::config_path();
+        Self::load_or_recover_from_path(&Self::config_path())
+    }
+
+    pub fn load_or_recover_from_path(path: &Path) -> Self {
         if path.exists() {
-            if let Ok(content) = fs::read_to_string(&path) {
-                if let Ok(mut cfg) = serde_json::from_str::<AppConfig>(&content) {
-                    let old_accent = cfg.accent_color;
-                    cfg.normalize();
-                    if old_accent == [255, 178, 92] {
-                        let _ = cfg.save();
+            match fs::read_to_string(path) {
+                Ok(content) => match serde_json::from_str::<AppConfig>(&content) {
+                    Ok(mut cfg) => {
+                        let old_accent = cfg.accent_color;
+                        cfg.normalize();
+                        if old_accent == [255, 178, 92] {
+                            let _ = cfg.save_to_path(path);
+                        }
+                        return cfg;
                     }
-                    return cfg;
+                    Err(e) => {
+                        eprintln!(
+                            "[WARN] Corrupt config at '{}': {}. Backing up before resetting to defaults.",
+                            path.display(),
+                            e
+                        );
+                        Self::backup_corrupt_file(path);
+                    }
+                },
+                Err(e) => {
+                    eprintln!(
+                        "[WARN] Unreadable config at '{}': {}. Backing up before resetting to defaults.",
+                        path.display(),
+                        e
+                    );
+                    Self::backup_corrupt_file(path);
                 }
             }
         }
         let default_cfg = Self::default();
-        let _ = default_cfg.save();
+        let _ = default_cfg.save_to_path(path);
         default_cfg
     }
 
-    pub fn save(&self) -> Result<(), std::io::Error> {
-        let path = Self::config_path();
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
+    fn backup_corrupt_file(path: &Path) {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let file_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "settings.json".to_string());
+        let backup_path = path.with_file_name(format!("{file_name}.corrupt.{ts}.bak"));
+        if fs::rename(path, &backup_path).is_err() {
+            let _ = fs::copy(path, &backup_path);
         }
-        let mut to_save = self.clone();
-        to_save.normalize();
-        let json = serde_json::to_string_pretty(&to_save)?;
-        fs::write(path, json)
+    }
+
+    pub fn save(&self) -> Result<(), std::io::Error> {
+        self.save_to_path(&Self::config_path())
     }
 
     pub fn save_to_path(&self, path: &Path) -> Result<(), std::io::Error> {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
         if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
+            fs::create_dir_all(parent)?;
         }
         let mut to_save = self.clone();
         to_save.normalize();
         let json = serde_json::to_string_pretty(&to_save)?;
-        fs::write(path, json)
+
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let file_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "settings.json".to_string());
+        let tmp_path = path.with_file_name(format!("{file_name}.tmp.{}.{seq}", std::process::id()));
+
+        let write_result = (|| -> std::io::Result<()> {
+            let mut file = fs::File::create(&tmp_path)?;
+            file.write_all(json.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp_path, path)?;
+            Ok(())
+        })();
+
+        if write_result.is_err() {
+            let _ = fs::remove_file(&tmp_path);
+        }
+        write_result
     }
 
     pub fn load_from_path(path: &Path) -> Result<Self, Box<dyn std::error::Error>> {
@@ -815,10 +933,57 @@ mod tests {
     #[test]
     fn test_streaming_settings_preferred_download_format() {
         let default_cfg = AppConfig::default();
-        assert_eq!(default_cfg.streaming.preferred_download_format, "FLAC");
+        assert_eq!(default_cfg.streaming.preferred_download_format, "M4A");
 
         let json = r#"{"show_spotify":true,"show_youtube_music":true,"enable_streaming":false}"#;
         let streaming: StreamingSettings = serde_json::from_str(json).expect("deserialize legacy streaming settings");
-        assert_eq!(streaming.preferred_download_format, "FLAC");
+        assert_eq!(streaming.preferred_download_format, "M4A");
+    }
+
+    #[test]
+    fn test_atomic_save_and_corrupt_config_backup() {
+        let temp = TestTempDir::new("config_safety");
+        let cfg_path = temp.path().join("settings.json");
+
+        let mut cfg = AppConfig::default();
+        cfg.set_theme("Obsidian");
+        cfg.save_to_path(&cfg_path).expect("atomic save");
+        assert!(cfg_path.is_file());
+
+        // Ensure no .tmp files linger in the same directory
+        let tmp_count = fs::read_dir(temp.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .count();
+        assert_eq!(tmp_count, 0);
+
+        // Corrupt the config file and verify load_or_recover_from_path backs it up
+        let corrupt_payload = "{ invalid json :::";
+        fs::write(&cfg_path, corrupt_payload).unwrap();
+
+        let recovered = AppConfig::load_or_recover_from_path(&cfg_path);
+        assert_eq!(recovered.theme, "Eclipse");
+
+        let backups: Vec<PathBuf> = fs::read_dir(temp.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.to_string_lossy().contains(".corrupt.") && p.to_string_lossy().ends_with(".bak"))
+            .collect();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(fs::read_to_string(&backups[0]).unwrap(), corrupt_payload);
+    }
+
+    #[test]
+    fn test_write_genre_tags_to_files_defaults_false_and_roundtrips() {
+        let default_cfg = AppConfig::default();
+        assert!(!default_cfg.library.write_genre_tags_to_files);
+
+        let mut cfg = AppConfig::default();
+        cfg.library.write_genre_tags_to_files = true;
+        let json = serde_json::to_string(&cfg).expect("serialize");
+        let parsed: AppConfig = serde_json::from_str(&json).expect("deserialize");
+        assert!(parsed.library.write_genre_tags_to_files);
     }
 }

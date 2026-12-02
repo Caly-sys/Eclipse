@@ -200,7 +200,7 @@ fn strip_unbracketed_noise(s: &str) -> String {
     }
 
     let mut result = if let Some(pos) = earliest_feat {
-        let prefix = &s[..pos];
+        let prefix = &lower[..pos];
         if !prefix.trim().is_empty() {
             prefix.to_string()
         } else {
@@ -250,7 +250,7 @@ pub fn primary_artist(artist: &str) -> String {
     }
 
     if let Some(pos) = earliest {
-        let first = &artist[..pos];
+        let first = &lower[..pos];
         if !first.trim().is_empty() {
             return normalize_string(first);
         }
@@ -559,6 +559,7 @@ mod tests {
             favorite: false,
             has_art: false,
             folder: "C:/music".to_string(),
+            added_at: 0.0,
         }
     }
 
@@ -791,5 +792,12 @@ mod tests {
         assert!(!matched[1].is_available_locally());
         assert_eq!(matched[1].local_track_id, None);
         assert_eq!(matched[1].local_path, None);
+    }
+
+    #[test]
+    fn test_unicode_case_expansion_no_slice_panic() {
+        // Turkish capital 'İ' expands from 2 bytes to 3 bytes under to_lowercase().
+        assert_eq!(primary_artist("İstanbul feat. Artist"), "istanbul");
+        assert_eq!(normalize_string("İstanbul feat. Guest"), "istanbul");
     }
 }

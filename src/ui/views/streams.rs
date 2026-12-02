@@ -408,7 +408,7 @@ fn render_imported_header(
                 let fmt_btn_text = format!("Format: {}", current_format.label());
                 let fmt_btn = dark_pill_button(ui, &fmt_btn_text, Some(Icon::Download))
                     .on_hover_text(format!(
-                        "Download audio format: {}\nClick to cycle (FLAC -> MP3 -> OPUS -> M4A -> WAV)\nRight-click for format menu",
+                        "Download audio format: {}\nClick to cycle (M4A -> MP3)\nRight-click for format menu",
                         current_format.label()
                     ));
 
@@ -1130,7 +1130,7 @@ pub fn render_youtube_view(
 
                             ui.label(
                                 RichText::new(
-                                    "Search music and play official embedded streams via YouTube Data API v3 and Windows WebView2.",
+                                    "Search music with YouTube Data API v3 and play cached streams through Eclipse's built-in audio engine.",
                                 )
                                 .size(12.5)
                                 .color(theme.text_secondary),
@@ -1274,9 +1274,9 @@ pub fn render_youtube_view(
                                     row_ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
                                         ui.add_space(8.0);
                                         if dark_pill_button(ui, "Play", Some(Icon::Play)).clicked() {
-                                            player.switch_to_stream("youtube", Some(track.clone()));
+                                            let req_id = player.switch_to_stream("youtube", Some(track.clone()));
                                             player.is_buffering_stream = true;
-                                            stream_controller.play_stream_track(track.clone());
+                                            stream_controller.play_stream_track_with_id(req_id, track.clone());
                                         }
                                         ui.add_space(8.0);
                                         ui.label(RichText::new(track.formatted_duration()).size(11.5).color(theme.text_muted));
@@ -1287,9 +1287,9 @@ pub fn render_youtube_view(
                                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                                 }
                                 if row_resp.clicked() {
-                                    player.switch_to_stream("youtube", Some(track.clone()));
+                                    let req_id = player.switch_to_stream("youtube", Some(track.clone()));
                                     player.is_buffering_stream = true;
-                                    stream_controller.play_stream_track(track.clone());
+                                    stream_controller.play_stream_track_with_id(req_id, track.clone());
                                 }
                             }
                         });

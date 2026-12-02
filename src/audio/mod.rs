@@ -28,14 +28,20 @@ pub struct PlayerController {
     pub repeat: RepeatMode,
     pub playback_source: PlaybackSource,
     pub active_stream_track: Option<StreamTrack>,
-    pub pending_stream_play: Option<StreamTrack>,
+    pub pending_stream_play: Option<(u64, StreamTrack)>,
     pub is_buffering_stream: bool,
+    pub stream_req_id: u64,
     pub lyrics: Option<Lyrics>,
     pub is_loading_lyrics: bool,
     pub is_searching_lyrics: bool,
     pub manual_search_results: Option<Vec<LrclibRecord>>,
     pub manual_search_error: Option<String>,
     pub lyrics_req_id: u64,
+    pub auto_fetch_lyrics: bool,
+    pub save_lrc_locally: bool,
+    pub synced_autoscroll: bool,
+    pub lyrics_font_size: f32,
+    pub show_spectrum: bool,
     lyrics_rx: Receiver<(u64, Option<Lyrics>)>,
     lyrics_tx: Sender<(u64, Option<Lyrics>)>,
     manual_search_rx: Receiver<Result<Vec<LrclibRecord>, String>>,
@@ -76,12 +82,18 @@ impl PlayerController {
             active_stream_track: None,
             pending_stream_play: None,
             is_buffering_stream: false,
+            stream_req_id: 0,
             lyrics: None,
             is_loading_lyrics: false,
             is_searching_lyrics: false,
             manual_search_results: None,
             manual_search_error: None,
             lyrics_req_id: 0,
+            auto_fetch_lyrics: cfg.lyrics.auto_fetch_lrclib,
+            save_lrc_locally: cfg.lyrics.save_lrc_locally,
+            synced_autoscroll: cfg.lyrics.synced_autoscroll,
+            lyrics_font_size: cfg.lyrics.lyrics_font_size,
+            show_spectrum: cfg.appearance.show_spectrum_default,
             lyrics_rx: rx,
             lyrics_tx: tx,
             manual_search_rx: ms_rx,
@@ -123,26 +135,49 @@ impl PlayerController {
         );
     }
 
+    pub fn apply_lyrics_settings(&mut self, settings: &crate::config::LyricsSettings) {
+        self.auto_fetch_lyrics = settings.auto_fetch_lrclib;
+        self.save_lrc_locally = settings.save_lrc_locally;
+        self.synced_autoscroll = settings.synced_autoscroll;
+        self.lyrics_font_size = settings.lyrics_font_size;
+    }
+
     pub fn play_pause(&mut self) {
-        if self.playback_source.is_local() || self.engine.is_playing() || self.engine.is_paused() {
+        if self.playback_source.is_local()
+            || self.engine.current_path().is_some()
+            || self.engine.is_playing()
+            || self.engine.is_paused()
+        {
             self.engine.toggle_play_pause();
         }
     }
 
     pub fn toggle_playback(&mut self) {
-        if self.playback_source.is_local() || self.engine.is_playing() || self.engine.is_paused() {
+        if self.playback_source.is_local()
+            || self.engine.current_path().is_some()
+            || self.engine.is_playing()
+            || self.engine.is_paused()
+        {
             self.engine.toggle_play_pause();
         }
     }
 
     pub fn pause(&mut self) {
-        if self.playback_source.is_local() || self.engine.is_playing() || self.engine.is_paused() {
+        if self.playback_source.is_local()
+            || self.engine.current_path().is_some()
+            || self.engine.is_playing()
+            || self.engine.is_paused()
+        {
             self.engine.pause();
         }
     }
 
     pub fn play(&mut self) {
-        if self.playback_source.is_local() || self.engine.is_playing() || self.engine.is_paused() {
+        if self.playback_source.is_local()
+            || self.engine.current_path().is_some()
+            || self.engine.is_playing()
+            || self.engine.is_paused()
+        {
             self.engine.play();
         }
     }
@@ -155,22 +190,46 @@ impl PlayerController {
         self.playback_source.provider_id()
     }
 
-    pub fn switch_to_stream(&mut self, provider_id: &str, track: Option<StreamTrack>) {
+    pub fn next_stream_req_id(&mut self) -> u64 {
+        self.stream_req_id = self.stream_req_id.wrapping_add(1);
+        self.stream_req_id
+    }
+
+    pub fn switch_to_stream(&mut self, provider_id: &str, track: Option<StreamTrack>) -> u64 {
+        let req_id = self.next_stream_req_id();
         self.engine.pause();
         self.playback_source = PlaybackSource::Stream(provider_id.to_string());
         if let Some(ref t) = track {
             self.load_lyrics_for_stream(&t.artist, &t.title, &t.album, t.duration_secs);
         }
         self.active_stream_track = track;
+        req_id
+    }
+
+    /// Apply stream metadata once a matching `StreamPlaybackReady` event arrives
+    /// without bumping `stream_req_id` or pausing the engine.
+    pub fn mark_stream_ready(&mut self, provider_id: &str, track: StreamTrack) {
+        self.is_buffering_stream = false;
+        self.playback_source = PlaybackSource::Stream(provider_id.to_string());
+        let track_changed = self
+            .active_stream_track
+            .as_ref()
+            .is_none_or(|t| t.id != track.id);
+        if track_changed {
+            self.load_lyrics_for_stream(&track.artist, &track.title, &track.album, track.duration_secs);
+        }
+        self.active_stream_track = Some(track);
     }
 
     pub fn switch_to_local(&mut self) {
+        let _ = self.next_stream_req_id();
         self.playback_source = PlaybackSource::Local;
         self.active_stream_track = None;
+        self.pending_stream_play = None;
         self.is_buffering_stream = false;
     }
 
-    pub fn take_pending_stream_play(&mut self) -> Option<StreamTrack> {
+    pub fn take_pending_stream_play(&mut self) -> Option<(u64, StreamTrack)> {
         self.pending_stream_play.take()
     }
 
@@ -189,15 +248,26 @@ impl PlayerController {
         duration_secs: f64,
     ) {
         self.lyrics = None;
-        self.is_loading_lyrics = true;
         self.lyrics_req_id = self.lyrics_req_id.wrapping_add(1);
         let req_id = self.lyrics_req_id;
 
-        let tx = self.lyrics_tx.clone();
         let track_path = std::path::PathBuf::from(format!("stream_{}_{}.lrc", artist, title));
+        if let Some(local) = Lyrics::load_with_cache(&track_path) {
+            self.lyrics = Some(local);
+            self.is_loading_lyrics = false;
+            return;
+        }
+        if !self.auto_fetch_lyrics {
+            self.is_loading_lyrics = false;
+            return;
+        }
+
+        self.is_loading_lyrics = true;
+        let tx = self.lyrics_tx.clone();
         let a = artist.to_string();
         let t = title.to_string();
         let alb = album.to_string();
+        let save_local = self.save_lrc_locally;
 
         crate::lyrics::lrclib::fetch_track_lyrics_async(
             track_path,
@@ -205,6 +275,7 @@ impl PlayerController {
             t,
             alb,
             duration_secs,
+            save_local,
             move |res| {
                 let _ = tx.send((req_id, res));
             },
@@ -221,9 +292,7 @@ impl PlayerController {
         tracks: Vec<Track>,
         start_index: usize,
     ) {
-        self.playback_source = PlaybackSource::Local;
-        self.active_stream_track = None;
-        self.is_buffering_stream = false;
+        self.switch_to_local();
         self.user_queue.clear();
         self.history.clear();
         self.active_playlist_id = playlist_id;
@@ -349,6 +418,24 @@ impl PlayerController {
         self.play_index_internal(index, true);
     }
 
+    fn apply_local_track_setup(&mut self, track: &Track) {
+        self.switch_to_local();
+
+        let path = Path::new(&track.path);
+        let (rg_track, rg_album) = engine::read_replaygain_from_file(path);
+        let mode = self.engine.volume_leveling_mode().to_string();
+        let target_lufs = self.engine.smart_target_lufs();
+        self.engine.set_volume_leveling(
+            &mode,
+            target_lufs,
+            None,
+            rg_track,
+            rg_album,
+        );
+
+        self.load_lyrics_for_track(track);
+    }
+
     fn play_index_internal(&mut self, index: usize, sync_queue_pos: bool) {
         if index >= self.queue.len() {
             return;
@@ -368,33 +455,17 @@ impl PlayerController {
         if track.is_stream() {
             self.engine.stop();
             if let Some(stream_track) = track.to_stream_track() {
-                self.switch_to_stream("spotify", Some(stream_track.clone()));
-                self.pending_stream_play = Some(stream_track);
+                let req_id = self.switch_to_stream("spotify", Some(stream_track.clone()));
+                self.pending_stream_play = Some((req_id, stream_track));
                 self.is_buffering_stream = true;
             }
         } else {
-            self.playback_source = PlaybackSource::Local;
-            self.active_stream_track = None;
-            self.pending_stream_play = None;
-            self.is_buffering_stream = false;
+            self.apply_local_track_setup(&track);
 
             let path = Path::new(&track.path);
-            let (rg_track, rg_album) = engine::read_replaygain_from_file(path);
-            let mode = self.engine.volume_leveling_mode().to_string();
-            let target_lufs = self.engine.smart_target_lufs();
-            self.engine.set_volume_leveling(
-                &mode,
-                target_lufs,
-                None,
-                rg_track,
-                rg_album,
-            );
-
             if let Err(e) = self.engine.play_file(path, track.duration_secs) {
                 eprintln!("Playback error: {}", e);
             }
-
-            self.load_lyrics_for_track(&track);
         }
     }
 
@@ -413,12 +484,18 @@ impl PlayerController {
             return;
         }
 
+        if !self.auto_fetch_lyrics {
+            self.is_loading_lyrics = false;
+            return;
+        }
+
         // Steps B & C: Fetch online with fallback and cache
         let tx = self.lyrics_tx.clone();
         let artist = track.artist.clone();
         let title = track.title.clone();
         let album = track.album.clone();
         let duration = track.duration_secs;
+        let save_local = self.save_lrc_locally;
 
         crate::lyrics::lrclib::fetch_track_lyrics_async(
             track_path,
@@ -426,6 +503,7 @@ impl PlayerController {
             title,
             album,
             duration,
+            save_local,
             move |res| {
                 let _ = tx.send((req_id, res));
             },
@@ -458,7 +536,11 @@ impl PlayerController {
         self.is_loading_lyrics = false;
         if let Some(track) = self.current_track() {
             let track_path = Path::new(&track.path);
-            let lyrics = crate::lyrics::lrclib::apply_and_cache_record(track_path, record);
+            let lyrics = crate::lyrics::lrclib::apply_and_cache_record(
+                track_path,
+                record,
+                self.save_lrc_locally,
+            );
             self.lyrics = Some(lyrics);
         } else {
             self.lyrics = Some(record.to_lyrics());
@@ -764,6 +846,20 @@ impl PlayerController {
         upcoming
     }
 
+    /// Returns true if gapless pre-queuing is eligible for the current playback state.
+    pub fn should_prequeue_gapless(&self) -> bool {
+        if self.repeat == RepeatMode::One
+            || !self.engine.is_gapless()
+            || self.engine.crossfade_sec() > 0.0
+            || self.engine.has_prequeued()
+        {
+            return false;
+        }
+        self.peek_next_index()
+            .and_then(|idx| self.queue.get(idx))
+            .is_some_and(|t| !t.is_stream())
+    }
+
     pub fn update(&mut self) {
         // Poll background lyrics (safely discard stale responses from fast skips)
         while let Ok((req_id, res)) = self.lyrics_rx.try_recv() {
@@ -791,10 +887,8 @@ impl PlayerController {
         // Advance crossfade transition if active
         self.engine.update_crossfade();
 
-        // Gapless pre-queueing when approaching EOF
-        if self.engine.is_gapless()
-            && self.engine.crossfade_sec() == 0.0
-            && !self.engine.has_prequeued()
+        // Gapless pre-queueing when approaching EOF (never when Repeat One is active)
+        if self.should_prequeue_gapless()
             && self.engine.is_approaching_eof(Duration::from_millis(1500))
         {
             if let Some(next_idx) = self.peek_next_index() {
@@ -808,8 +902,22 @@ impl PlayerController {
         let pos_secs = self.engine.position().as_secs_f64();
         self.visualizer.update(is_playing, pos_secs);
 
+        // If Repeat One was toggled after a track was already prequeued, restart current track at EOF
+        if self.repeat == RepeatMode::One
+            && self.engine.has_prequeued()
+            && self.engine.has_track_reached_end()
+        {
+            if let Some(curr) = self.current_index {
+                self.play_index(curr);
+                return;
+            }
+        }
+
         // Gapless seamless transition check
-        if self.engine.has_prequeued() && self.engine.has_track_reached_end() {
+        if self.repeat != RepeatMode::One
+            && self.engine.has_prequeued()
+            && self.engine.has_track_reached_end()
+        {
             if let Some(next_idx) = self.peek_next_index() {
                 if let Some(next_track) = self.queue.get(next_idx).cloned() {
                     let next_path = Path::new(&next_track.path);
@@ -834,10 +942,28 @@ impl PlayerController {
                             self.queue_pos = pos;
                         }
                     }
-                    self.load_lyrics_for_track(&next_track);
+                    // Shared track setup: resets streaming state, updates ReplayGain, loads lyrics
+                    self.apply_local_track_setup(&next_track);
                     return;
                 }
             }
+        }
+
+        // Natural-end crossfade trigger (coordinates with Gapless off / Repeat One)
+        let cf_sec = self.engine.crossfade_sec();
+        if self.repeat != RepeatMode::One
+            && cf_sec > 0.0
+            && self.engine.is_playing()
+            && !self.engine.is_crossfading()
+            && self.current_track().is_some_and(|t| t.duration_secs > f64::from(cf_sec) + 1.0)
+            && self
+                .peek_next_index()
+                .and_then(|idx| self.queue.get(idx))
+                .is_some_and(|t| !t.is_stream())
+            && self.engine.is_approaching_eof(Duration::from_secs_f32(cf_sec))
+        {
+            self.next();
+            return;
         }
 
         // Check if track ended (EOF)
@@ -899,6 +1025,110 @@ impl PlayerController {
     /// Clear the entire user queue.
     pub fn clear_user_queue(&mut self) {
         self.user_queue.clear();
+    }
+
+    /// Remove all tracks matching `should_remove` from the queue while keeping
+    /// `current_index`, `shuffle_order`, `user_queue`, `history`, and `queue_pos` consistent.
+    /// Stops or advances playback if the active track was removed.
+    pub fn remove_tracks_where<F: Fn(&Track) -> bool>(&mut self, should_remove: F) -> bool {
+        let mut new_index_map: Vec<Option<usize>> = Vec::with_capacity(self.queue.len());
+        let mut next_idx = 0usize;
+        let mut any_removed = false;
+
+        for track in &self.queue {
+            if should_remove(track) {
+                new_index_map.push(None);
+                any_removed = true;
+            } else {
+                new_index_map.push(Some(next_idx));
+                next_idx += 1;
+            }
+        }
+
+        if !any_removed {
+            return false;
+        }
+
+        // Check whether the active track is removed BEFORE mutating the queue
+        let removed_active = self
+            .current_index
+            .is_some_and(|i| new_index_map.get(i).copied().flatten().is_none());
+
+        // Filter queue entries
+        let mut map_iter = new_index_map.iter();
+        self.queue.retain(|_| map_iter.next().is_some_and(|m| m.is_some()));
+
+        // Remap Tier 1 user queue and history
+        self.user_queue = self
+            .user_queue
+            .iter()
+            .filter_map(|&i| new_index_map.get(i).copied().flatten())
+            .collect();
+        self.history = self
+            .history
+            .iter()
+            .filter_map(|&i| new_index_map.get(i).copied().flatten())
+            .collect();
+
+        // Remap Tier 2 shuffle/linear order and preserve relative cursor position
+        let surviving_before_pos = self
+            .shuffle_order
+            .iter()
+            .take(self.queue_pos)
+            .filter(|&&i| new_index_map.get(i).copied().flatten().is_some())
+            .count();
+
+        self.shuffle_order = self
+            .shuffle_order
+            .iter()
+            .filter_map(|&i| new_index_map.get(i).copied().flatten())
+            .collect();
+        self.shuffled_indices = self.shuffle_order.clone();
+
+        if !removed_active {
+            self.current_index = self
+                .current_index
+                .and_then(|i| new_index_map.get(i).copied().flatten());
+            if let Some(curr) = self.current_index {
+                self.queue_pos = self
+                    .shuffle_order
+                    .iter()
+                    .position(|&x| x == curr)
+                    .unwrap_or_else(|| {
+                        surviving_before_pos.min(self.shuffle_order.len().saturating_sub(1))
+                    });
+            } else {
+                self.queue_pos = 0;
+            }
+        } else {
+            self.engine.stop();
+            self.switch_to_local();
+
+            if self.queue.is_empty() {
+                self.current_index = None;
+                self.queue_pos = 0;
+            } else if let Some(next_user_idx) = self.user_queue.pop_front() {
+                self.queue_pos = surviving_before_pos.min(self.shuffle_order.len().saturating_sub(1));
+                self.play_index_internal(next_user_idx, false);
+            } else if surviving_before_pos < self.shuffle_order.len() {
+                self.queue_pos = surviving_before_pos;
+                let next_play = self.shuffle_order[self.queue_pos];
+                self.play_index_internal(next_play, false);
+            } else if self.repeat == RepeatMode::All && !self.shuffle_order.is_empty() {
+                self.queue_pos = 0;
+                let next_play = self.shuffle_order[0];
+                self.play_index_internal(next_play, false);
+            } else {
+                self.current_index = None;
+                self.queue_pos = 0;
+            }
+        }
+
+        true
+    }
+
+    pub fn remove_track_by_id(&mut self, track_id: i64) -> bool {
+        self.remove_tracks_where(|t| t.id == track_id)
     }
 
     /// Returns a snapshot of the current queue state for UI display.
@@ -971,6 +1201,7 @@ mod tests {
             favorite: false,
             has_art: false,
             folder: "C:/music".to_string(),
+            added_at: 0.0,
         }
     }
 
@@ -1294,7 +1525,8 @@ mod tests {
         assert!(player.pending_stream_play.is_some());
         let pending = player.take_pending_stream_play();
         assert!(pending.is_some());
-        let p = pending.unwrap();
+        let (req_id, p) = pending.unwrap();
+        assert!(req_id > 0);
         assert_eq!(p.id, "4cOdK2wGLETKBW3PvgPWqT");
         assert_eq!(p.title, "Spotify Stream Song");
         assert!(player.pending_stream_play.is_none());
@@ -1888,5 +2120,113 @@ mod tests {
         player.user_queue.push_back(50);
         let peeked_invalid_idx = player.peek_upcoming_tracks(5);
         assert!(peeked_invalid_idx.is_empty());
+    }
+
+    #[test]
+    fn test_repeat_one_blocks_gapless_prequeue() {
+        let mut cfg = AppConfig::default();
+        cfg.audio.gapless_playback = true;
+        cfg.audio.crossfade_sec = 0.0;
+        let mut player = PlayerController::new(&cfg);
+
+        let tracks = vec![dummy_track(1, "Track 1"), dummy_track(2, "Track 2")];
+        player.load_queue(tracks, 0);
+
+        player.repeat = RepeatMode::Off;
+        assert!(player.should_prequeue_gapless());
+
+        player.repeat = RepeatMode::All;
+        assert!(player.should_prequeue_gapless());
+
+        player.repeat = RepeatMode::One;
+        assert!(!player.should_prequeue_gapless());
+    }
+
+    #[test]
+    fn test_local_track_setup_resets_stream_state() {
+        let cfg = AppConfig::default();
+        let mut player = PlayerController::new(&cfg);
+
+        let stream_track = StreamTrack::new(
+            "stream_1",
+            "Stream Song",
+            "Stream Artist",
+            "Stream Album",
+            180.0,
+            None,
+            "spotify:track:stream_1",
+            "spotify",
+        );
+        player.switch_to_stream("spotify", Some(stream_track));
+        player.is_buffering_stream = true;
+        assert!(player.is_stream_active());
+
+        let local = dummy_track(10, "Local Song");
+        player.apply_local_track_setup(&local);
+
+        assert!(player.playback_source.is_local());
+        assert!(!player.is_stream_active());
+        assert!(player.active_stream_track.is_none());
+        assert!(!player.is_buffering_stream);
+        assert!(player.pending_stream_play.is_none());
+    }
+
+    #[test]
+    fn test_remove_track_before_at_and_after_current_index() {
+        let cfg = AppConfig::default();
+
+        // 1. Remove track BEFORE current_index (linear)
+        let mut player = PlayerController::new(&cfg);
+        player.shuffle = false;
+        let tracks = vec![
+            dummy_track(10, "T0"),
+            dummy_track(20, "T1"),
+            dummy_track(30, "T2"),
+            dummy_track(40, "T3"),
+        ];
+        player.load_queue(tracks.clone(), 2); // current = index 2 (id 30)
+        player.user_queue = VecDeque::from(vec![3, 0]);
+        player.history = vec![0, 1];
+
+        assert!(player.remove_track_by_id(10)); // removes index 0
+        assert_eq!(player.queue.len(), 3);
+        assert_eq!(player.current_index, Some(1)); // shifted 2 -> 1 (still id 30)
+        assert_eq!(player.current_track().unwrap().id, 30);
+        assert_eq!(player.queue_pos, 1);
+        assert_eq!(player.shuffle_order, vec![0, 1, 2]);
+        assert_eq!(player.user_queue, VecDeque::from(vec![2]));
+        assert_eq!(player.history, vec![0]);
+
+        // 2. Remove track AFTER current_index (shuffled)
+        let mut player2 = PlayerController::new(&cfg);
+        player2.load_queue(tracks.clone(), 1); // current = index 1 (id 20)
+        player2.shuffle = true;
+        player2.shuffle_order = vec![1, 3, 0, 2];
+        player2.queue_pos = 0;
+        player2.user_queue = VecDeque::from(vec![2, 3]);
+
+        assert!(player2.remove_track_by_id(40)); // removes index 3
+        assert_eq!(player2.current_index, Some(1));
+        assert_eq!(player2.current_track().unwrap().id, 20);
+        assert_eq!(player2.shuffle_order, vec![1, 0, 2]);
+        assert_eq!(player2.queue_pos, 0);
+        assert_eq!(player2.user_queue, VecDeque::from(vec![2]));
+
+        // 3. Remove AT current_index -> advances cleanly to next track
+        let mut player3 = PlayerController::new(&cfg);
+        player3.shuffle = false;
+        player3.load_queue(tracks, 1); // current = index 1 (id 20)
+        assert!(player3.remove_track_by_id(20));
+        assert_eq!(player3.queue.len(), 3);
+        assert_eq!(player3.current_index, Some(1)); // old index 2 (id 30) shifted to 1
+        assert_eq!(player3.current_track().unwrap().id, 30);
+        assert_eq!(player3.queue_pos, 1);
+
+        // Removing the last remaining current track stops playback cleanly
+        assert!(player3.remove_track_by_id(30));
+        assert_eq!(player3.current_track().unwrap().id, 40);
+        assert!(player3.remove_track_by_id(40));
+        // Only index 0 (id 10) remains after queue_pos; with Repeat Off, stops cleanly
+        assert_eq!(player3.current_index, None);
     }
 }

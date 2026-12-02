@@ -751,6 +751,8 @@ fn render_synced_lyrics_card(
                     }
                 });
             } else if lyrics.is_synced {
+                let autoscroll = player.synced_autoscroll;
+                let font_size = player.lyrics_font_size;
                 if let Some(target) = render_synced_lyrics_list(
                     ui,
                     "synced_lyrics_scroll",
@@ -758,11 +760,14 @@ fn render_synced_lyrics_card(
                     pos_ms,
                     palette,
                     show_romaji,
+                    autoscroll,
+                    font_size,
                 ) {
                     seek_to(player, None, target);
                 }
             } else {
                 // Plain (unsynced) lyrics
+                let plain_size = (player.lyrics_font_size * 0.85).max(12.0);
                 ScrollArea::vertical()
                     .id_salt("synced_lyrics_scroll")
                     .auto_shrink([false, false])
@@ -776,8 +781,8 @@ fn render_synced_lyrics_card(
                                 ui.label(
                                     RichText::new(&line.text)
                                         .color(palette.text_primary)
-                                        .size(14.5)
-                                        .line_height(Some(22.0)),
+                                        .size(plain_size)
+                                        .line_height(Some((plain_size * 1.5).round())),
                                 );
                             }
                         }
@@ -846,6 +851,10 @@ fn render_audio_analyzer_card(
 
                 ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
                     render_audio_analyzer_badge(ui, track, palette);
+                    ui.add_space(6.0);
+                    if segmented_tab_button(ui, "Spectrum", player.show_spectrum, palette).clicked() {
+                        player.show_spectrum = !player.show_spectrum;
+                    }
                 });
             });
         }
@@ -967,10 +976,10 @@ fn render_audio_analyzer_card(
             });
         });
 
-        ui.add_space(8.0);
-
-        // 5. 20Hz - 20kHz Responsive Audio Spectrum Visualizer
-        let spec_card = egui::Frame::none()
+        // 5. 20Hz - 20kHz Responsive Audio Spectrum Visualizer (respects show_spectrum_default & header toggle)
+        if player.show_spectrum {
+            ui.add_space(8.0);
+            let spec_card = egui::Frame::none()
             .fill(palette.bg_center)
             .rounding(Rounding::same(8.0))
             .stroke(Stroke::NONE)
@@ -1060,6 +1069,7 @@ fn render_audio_analyzer_card(
                 }
             });
         });
+        }
     });
 
     Some(resp.response.rect)
@@ -1305,6 +1315,7 @@ pub fn apply_edge_alpha(c: Color32, edge_alpha: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), new_a)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_synced_lyrics_list(
     ui: &mut Ui,
     scroll_id: &str,
@@ -1312,7 +1323,10 @@ pub fn render_synced_lyrics_list(
     pos_ms: u64,
     palette: &BentoPalette,
     show_romaji: bool,
+    synced_autoscroll: bool,
+    lyrics_font_size: f32,
 ) -> Option<f64> {
+    let font_scale = (lyrics_font_size / 18.0).clamp(0.75, 1.6);
     // Zero per-frame conversions: memoize display lines in ui.data
     let cache_id = egui::Id::new("now_playing_cached_display_lyrics");
     let cache_hash_id = egui::Id::new("now_playing_cached_display_lyrics_hash");
@@ -1475,37 +1489,37 @@ pub fn render_synced_lyrics_list(
                     let has_romaji_line = show_romaji && line.romaji.is_some();
                     let (main_size, base_main_color, romaji_size, base_romaji_color) = if is_current {
                         (
-                            20.5_f32,
+                            20.5_f32 * font_scale,
                             Color32::WHITE,
-                            12.5_f32,
+                            12.5_f32 * font_scale,
                             Color32::from_white_alpha(190),
                         )
                     } else if is_past {
                         (
-                            15.0_f32,
+                            15.0_f32 * font_scale,
                             Color32::from_white_alpha(85),
-                            11.5_f32,
+                            11.5_f32 * font_scale,
                             Color32::from_white_alpha(55),
                         )
                     } else if dist <= 2 {
                         (
-                            15.0_f32,
+                            15.0_f32 * font_scale,
                             Color32::from_white_alpha(155),
-                            11.5_f32,
+                            11.5_f32 * font_scale,
                             Color32::from_white_alpha(95),
                         )
                     } else if dist == 3 {
                         (
-                            14.5_f32,
+                            14.5_f32 * font_scale,
                             Color32::from_white_alpha(90),
-                            11.0_f32,
+                            11.0_f32 * font_scale,
                             Color32::from_white_alpha(60),
                         )
                     } else {
                         (
-                            14.0_f32,
+                            14.0_f32 * font_scale,
                             Color32::from_white_alpha(70),
-                            10.5_f32,
+                            10.5_f32 * font_scale,
                             Color32::from_white_alpha(45),
                         )
                     };
@@ -1649,7 +1663,9 @@ pub fn render_synced_lyrics_list(
         scroll_state.manual_scroll_until = now_secs + 3.0;
     }
 
-    if now_secs >= scroll_state.manual_scroll_until {
+    if !synced_autoscroll {
+        scroll_state.current_y = actual_offset_y;
+    } else if now_secs >= scroll_state.manual_scroll_until {
         if track_changed || (scroll_state.target_y - scroll_state.current_y).abs() > viewport_h * 1.5 {
             scroll_state.current_y = scroll_state.target_y;
         } else {
@@ -2264,6 +2280,8 @@ fn render_stream_lyrics_card(
             if lyrics.lines.is_empty() {
                 render_stream_lyrics_empty_state(ui, palette, &mut is_search_open);
             } else if lyrics.is_synced {
+                let autoscroll = player.synced_autoscroll;
+                let font_size = player.lyrics_font_size;
                 if let Some(target) = render_synced_lyrics_list(
                     ui,
                     "stream_synced_lyrics_scroll",
@@ -2271,11 +2289,14 @@ fn render_stream_lyrics_card(
                     pos_ms,
                     palette,
                     show_romaji,
+                    autoscroll,
+                    font_size,
                 ) {
                     seek_to(player, stream_controller, target);
                 }
             } else {
                 // Plain lyrics
+                let plain_size = (player.lyrics_font_size * 0.85).max(12.0);
                 ScrollArea::vertical()
                     .id_salt("stream_plain_lyrics_scroll")
                     .auto_shrink([false, false])
@@ -2289,8 +2310,8 @@ fn render_stream_lyrics_card(
                                 ui.label(
                                     RichText::new(&line.text)
                                         .color(palette.text_primary)
-                                        .size(14.5)
-                                        .line_height(Some(22.0)),
+                                        .size(plain_size)
+                                        .line_height(Some((plain_size * 1.5).round())),
                                 );
                             }
                         }
@@ -2592,6 +2613,7 @@ mod tests {
                     album_artist: "".into(),
                     play_count: 7,
                     file_size: 8192,
+                    added_at: 0.0,
                 };
                 player.load_queue(vec![track], 0);
 
@@ -2639,6 +2661,7 @@ mod tests {
                         album_artist: "".into(),
                         play_count: 5,
                         file_size: 1024,
+                        added_at: 0.0,
                     };
                     player.load_queue(vec![track], 0);
 
@@ -2678,6 +2701,7 @@ mod tests {
                     album_artist: "".into(),
                     play_count: 3,
                     file_size: 40960,
+                    added_at: 0.0,
                 };
                 player.load_queue(vec![track], 0);
 
@@ -2771,6 +2795,7 @@ mod tests {
                     album_artist: "".into(),
                     play_count: 5,
                     file_size: 20480,
+                    added_at: 0.0,
                 };
                 player.load_queue(vec![track], 0);
 
@@ -3027,6 +3052,8 @@ mod tests {
                     12000,
                     &palette,
                     true,
+                    true,
+                    18.0,
                 );
                 assert!(clicked.is_none());
             });

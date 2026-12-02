@@ -108,13 +108,36 @@ pub fn load_from_cache(track_path: &Path) -> Option<String> {
     None
 }
 
-pub fn apply_and_cache_record(track_path: &Path, record: &LrclibRecord) -> Lyrics {
-    if let Some(ref synced) = record.synced_lyrics {
-        save_to_cache(track_path, synced);
+pub fn sidecar_lrc_path(track_path: &Path) -> Option<PathBuf> {
+    if track_path.is_file() {
+        Some(track_path.with_extension("lrc"))
+    } else {
+        None
+    }
+}
+
+pub fn apply_and_cache_record(
+    track_path: &Path,
+    record: &LrclibRecord,
+    save_lrc_locally: bool,
+) -> Lyrics {
+    let content = if let Some(ref synced) = record.synced_lyrics {
+        Some(synced.as_str())
     } else if let Some(ref plain) = record.plain_lyrics {
-        save_to_cache(track_path, plain);
+        Some(plain.as_str())
     } else if record.instrumental {
-        save_to_cache(track_path, "[00:00.00] Instrumental\n");
+        Some("[00:00.00] Instrumental\n")
+    } else {
+        None
+    };
+
+    if let Some(text) = content {
+        save_to_cache(track_path, text);
+        if save_lrc_locally && !text.trim().is_empty() {
+            if let Some(sidecar) = sidecar_lrc_path(track_path) {
+                let _ = std::fs::write(sidecar, text);
+            }
+        }
     }
     record.to_lyrics()
 }
@@ -306,9 +329,10 @@ pub fn fetch_online_with_fallback_and_cache(
     title: &str,
     album: &str,
     duration_secs: f64,
+    save_lrc_locally: bool,
 ) -> Option<Lyrics> {
     let record = fetch_online_record(artist, title, album, duration_secs)?;
-    Some(apply_and_cache_record(track_path, &record))
+    Some(apply_and_cache_record(track_path, &record, save_lrc_locally))
 }
 
 pub fn fetch_track_lyrics_async<F>(
@@ -317,6 +341,7 @@ pub fn fetch_track_lyrics_async<F>(
     title: String,
     album: String,
     duration_secs: f64,
+    save_lrc_locally: bool,
     callback: F,
 ) -> std::thread::JoinHandle<()>
 where
@@ -336,6 +361,7 @@ where
             &title,
             &album,
             duration_secs,
+            save_lrc_locally,
         );
         callback(res);
     })
@@ -538,5 +564,37 @@ mod tests {
         assert_eq!(urlencoding("Aimyon"), "Aimyon");
         assert_eq!(urlencoding("Track & Title"), "Track%20%26%20Title");
         assert_eq!(urlencoding("Hello World"), "Hello%20World");
+    }
+
+    #[test]
+    fn test_apply_and_cache_record_respects_save_lrc_locally() {
+        let dir = crate::config::TestTempDir::new("lrclib_sidecar");
+        let track_path = dir.path().join("track.flac");
+        std::fs::write(&track_path, b"dummy").expect("create track file");
+        let sidecar = track_path.with_extension("lrc");
+
+        let rec = LrclibRecord {
+            id: 42,
+            name: None,
+            track_name: "Track".to_string(),
+            artist_name: "Artist".to_string(),
+            album_name: None,
+            duration: Some(120.0),
+            instrumental: false,
+            plain_lyrics: None,
+            synced_lyrics: Some("[00:01.00] Line one".to_string()),
+        };
+
+        // Disabled -> no sidecar created
+        let _ = apply_and_cache_record(&track_path, &rec, false);
+        assert!(!sidecar.exists(), "sidecar .lrc should not be created when save_lrc_locally is false");
+
+        // Enabled -> sidecar .lrc created next to audio file
+        let _ = apply_and_cache_record(&track_path, &rec, true);
+        assert!(sidecar.is_file(), "sidecar .lrc should be created when save_lrc_locally is true");
+        assert_eq!(
+            std::fs::read_to_string(&sidecar).unwrap(),
+            "[00:01.00] Line one"
+        );
     }
 }

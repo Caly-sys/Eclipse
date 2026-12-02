@@ -604,18 +604,18 @@ mod tests {
     #[test]
     fn test_download_format_switching_and_badges() {
         let mut controller = StreamController::default();
-        assert_eq!(controller.selected_download_format, DownloadFormat::Flac);
+        assert_eq!(controller.selected_download_format, DownloadFormat::M4a);
 
         controller.set_download_format(DownloadFormat::Mp3);
         assert_eq!(controller.selected_download_format, DownloadFormat::Mp3);
 
-        controller.set_download_format(DownloadFormat::Opus);
-        assert_eq!(controller.selected_download_format, DownloadFormat::Opus);
+        controller.set_download_format(DownloadFormat::M4a);
+        assert_eq!(controller.selected_download_format, DownloadFormat::M4a);
 
         // Verify format badges on jobs
-        let mut job = DownloadJob::new("job_flac", sample_track("tr_1", "Lossless Song"));
-        job.format = DownloadFormat::Flac;
-        assert_eq!(job.format.label(), "FLAC");
+        let mut job = DownloadJob::new("job_m4a", sample_track("tr_1", "AAC Song"));
+        job.format = DownloadFormat::M4a;
+        assert_eq!(job.format.label(), "M4A");
 
         let mut job_mp3 = DownloadJob::new("job_mp3", sample_track("tr_2", "Compressed Song"));
         job_mp3.format = DownloadFormat::Mp3;

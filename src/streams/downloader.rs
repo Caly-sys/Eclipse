@@ -11,7 +11,7 @@ use lofty::file::{AudioFile, TaggedFileExt};
 use lofty::picture::{MimeType, Picture, PictureType};
 use lofty::probe::Probe;
 use lofty::tag::{Accessor, Tag, TagExt};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -50,15 +50,20 @@ pub fn sanitize_filename(name: &str) -> String {
     }
 }
 
-/// Retrieve the default download directory for audio files.
-pub fn get_default_download_dir() -> PathBuf {
-    // 1. Try first music folder configured in app config
-    if let Some(folder) = crate::config::default_music_folders().first() {
-        let p = PathBuf::from(folder);
+/// Retrieve the download directory for downloaded audio files using configured library folders.
+pub fn get_download_dir_for_folders(music_folders: &[String]) -> PathBuf {
+    // 1. Try first configured music folder that exists
+    for folder in music_folders {
+        let trimmed = folder.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let p = PathBuf::from(trimmed);
         if p.exists() {
             let downloads = p.join("Downloads");
-            let _ = fs::create_dir_all(&downloads);
-            return downloads;
+            if fs::create_dir_all(&downloads).is_ok() {
+                return downloads;
+            }
         }
     }
 
@@ -70,8 +75,9 @@ pub fn get_default_download_dir() -> PathBuf {
         let music = home.join("Music");
         if music.exists() {
             let music_downloads = music.join("Downloads");
-            let _ = fs::create_dir_all(&music_downloads);
-            return music_downloads;
+            if fs::create_dir_all(&music_downloads).is_ok() {
+                return music_downloads;
+            }
         }
         let downloads = home.join("Downloads");
         if downloads.exists() {
@@ -83,6 +89,12 @@ pub fn get_default_download_dir() -> PathBuf {
     let fallback = crate::config::app_data_dir().join("downloads");
     let _ = fs::create_dir_all(&fallback);
     fallback
+}
+
+/// Retrieve the default download directory for audio files.
+pub fn get_default_download_dir() -> PathBuf {
+    let folders = crate::config::AppConfig::load().music_folders;
+    get_download_dir_for_folders(&folders)
 }
 
 /// Locate yt-dlp executable on the system PATH or common installation directories.
@@ -423,13 +435,12 @@ pub fn get_stream_cache_dir() -> PathBuf {
     dir
 }
 
-/// Check if an audio stream file is already cached and valid (> 1024 bytes).
+/// Check if an audio stream file is already cached and valid (> 1024 bytes) in `cache_dir`.
 /// If valid, touches the file to update its accessed/modified timestamp for LRU,
 /// and returns Some((spotify_id, cache_path)). Otherwise returns None.
-pub fn get_cached_stream_path(track: &StreamTrack) -> Option<(String, PathBuf)> {
+pub fn get_cached_stream_path_in_dir(cache_dir: &Path, track: &StreamTrack) -> Option<(String, PathBuf)> {
     let spotify_id = extract_stream_track_id(track);
     let safe_id = sanitize_filename(&spotify_id);
-    let cache_dir = get_stream_cache_dir();
     let cache_path = cache_dir.join(format!("eclipse_stream_{safe_id}.mp3"));
 
     if cache_path.is_file() {
@@ -444,6 +455,11 @@ pub fn get_cached_stream_path(track: &StreamTrack) -> Option<(String, PathBuf)> 
         }
     }
     None
+}
+
+/// Check if an audio stream file is already cached and valid (> 1024 bytes).
+pub fn get_cached_stream_path(track: &StreamTrack) -> Option<(String, PathBuf)> {
+    get_cached_stream_path_in_dir(&get_stream_cache_dir(), track)
 }
 
 /// Prune a specific cache directory using LRU (least recently used) eviction.
@@ -557,17 +573,20 @@ pub fn clear_stream_cache() -> Result<u64, String> {
     clear_stream_cache_dir(&get_stream_cache_dir())
 }
 
-/// Resolve and cache audio stream for a streaming track into a symphonia-compatible .mp3 file.
+/// Resolve and cache audio stream for a streaming track into `cache_dir`.
 /// Returns (spotify_id, cache_path) on success.
-pub fn cache_stream_track(track: &StreamTrack) -> Result<(String, PathBuf), String> {
+pub fn cache_stream_track_in_dir(
+    cache_dir: &Path,
+    db_path: Option<&Path>,
+    track: &StreamTrack,
+) -> Result<(String, PathBuf), String> {
     // 1. Instant cache lookup
-    if let Some((spotify_id, cache_path)) = get_cached_stream_path(track) {
+    if let Some((spotify_id, cache_path)) = get_cached_stream_path_in_dir(cache_dir, track) {
         return Ok((spotify_id, cache_path));
     }
 
     let spotify_id = extract_stream_track_id(track);
-    let cache_dir = get_stream_cache_dir();
-    fs::create_dir_all(&cache_dir)
+    fs::create_dir_all(cache_dir)
         .map_err(|e| format!("Failed to create stream cache directory: {e}"))?;
 
     let safe_id = sanitize_filename(&spotify_id);
@@ -577,8 +596,11 @@ pub fn cache_stream_track(track: &StreamTrack) -> Result<(String, PathBuf), Stri
     let video_id = if track.provider.eq_ignore_ascii_case("youtube") && !track.id.is_empty() && track.id.len() == 11 {
         track.id.clone()
     } else {
-        let db = Database::open()
-            .map_err(|e| format!("Failed to open library database: {e}"))?;
+        let db = match db_path {
+            Some(p) => Database::open_at(p),
+            None => Database::open(),
+        }
+        .map_err(|e| format!("Failed to open library database: {e}"))?;
         let api_key = CredentialStore::get_youtube_api_key().ok().flatten();
         let matched = crate::streams::playback::resolve_or_cached_match(&db, api_key.as_deref(), track)
             .map_err(|e| format!("Failed to match stream track: {e}"))?;
@@ -590,48 +612,28 @@ pub fn cache_stream_track(track: &StreamTrack) -> Result<(String, PathBuf), Stri
     let saved_path = download_audio_with_ytdlp(&video_id, &cache_path, DownloadFormat::Mp3, &cancel_flag)?;
 
     // 4. Prune cache to maintain size limit (MAX_STREAM_CACHE_BYTES)
-    let _ = prune_stream_cache(MAX_STREAM_CACHE_BYTES);
+    let _ = prune_stream_cache_dir(cache_dir, MAX_STREAM_CACHE_BYTES);
 
     Ok((spotify_id, saved_path))
 }
 
+/// Resolve and cache audio stream for a streaming track into a symphonia-compatible .mp3 file.
+/// Returns (spotify_id, cache_path) on success.
+pub fn cache_stream_track(track: &StreamTrack) -> Result<(String, PathBuf), String> {
+    cache_stream_track_in_dir(&get_stream_cache_dir(), None, track)
+}
+
 /// Probe audio tags and properties for true sample rate, bit depth, and bitrate.
-pub fn probe_track_audio_specs(path: &Path, format: DownloadFormat) -> (u32, u16, u32) {
+/// Returns `(0, 0, 0)` (or `0` for unknown fields) instead of fabricating bit depth or bitrate.
+pub fn probe_track_audio_specs(path: &Path, _format: DownloadFormat) -> (u32, u16, u32) {
     if let Ok(tagged_file) = Probe::open(path).and_then(|p| p.read()) {
         let props = tagged_file.properties();
         let sample_rate = props.sample_rate().unwrap_or(0);
         let bitrate_kbps = props.audio_bitrate().or_else(|| props.overall_bitrate()).unwrap_or(0);
-        let explicit_bit_depth = props.bit_depth().map(|b| b as u16);
-
-        let is_lossless = matches!(format, DownloadFormat::Flac | DownloadFormat::Wav);
-        let bit_depth = match explicit_bit_depth {
-            Some(bd) if bd > 0 => bd,
-            _ => {
-                let is_hires = sample_rate >= 88200 || (is_lossless && (sample_rate >= 48000 || bitrate_kbps > 1500));
-                if is_hires {
-                    24
-                } else {
-                    16
-                }
-            }
-        };
-
-        let resolved_sr = if sample_rate > 0 {
-            sample_rate
-        } else if is_lossless {
-            48000
-        } else {
-            44100
-        };
-
-        (resolved_sr, bit_depth, bitrate_kbps)
+        let bit_depth = props.bit_depth().map(|b| b as u16).unwrap_or(0);
+        (sample_rate, bit_depth, bitrate_kbps)
     } else {
-        let is_lossless = matches!(format, DownloadFormat::Flac | DownloadFormat::Wav);
-        if is_lossless {
-            (48000, 24, 1536)
-        } else {
-            (44100, 16, 320)
-        }
+        (0, 0, 0)
     }
 }
 
@@ -786,6 +788,18 @@ pub fn index_downloaded_track(
     track: &StreamTrack,
     format: DownloadFormat,
 ) -> Result<(i64, u32, u16), String> {
+    index_downloaded_track_with_genre_opt(db, path, track, format, false)
+}
+
+/// Index a newly downloaded audio file, writing genre tags into the audio file only when
+/// `write_genre_tags` is explicitly `true`.
+pub fn index_downloaded_track_with_genre_opt(
+    db: &Database,
+    path: &Path,
+    track: &StreamTrack,
+    format: DownloadFormat,
+    write_genre_tags: bool,
+) -> Result<(i64, u32, u16), String> {
     let (probed_sample_rate, probed_bit_depth, probed_bitrate) = probe_track_audio_specs(path, format);
 
     let mut inspected = crate::library::scanner::inspect_audio_file(path).unwrap_or_else(|| Track {
@@ -817,18 +831,13 @@ pub fn index_downloaded_track(
         inspected.bitrate_kbps = probed_bitrate;
     }
 
-    // Ensure database record contains exact values so HI-RES / 24-BIT 48 KHZ is immediately available
-    if probed_bit_depth >= 24 && matches!(format, DownloadFormat::Flac | DownloadFormat::Wav) {
-        if inspected.bitrate_kbps <= 320 {
-            inspected.bitrate_kbps = 1536;
-        }
-        if inspected.sample_rate == 0 {
-            inspected.sample_rate = 48000;
-        }
-    }
-
     let local_path_str = path.to_string_lossy().to_string();
     let format_str = format.label();
+    let now = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
+    inspected.added_at = now;
 
     // If local_path does not exist yet in tracks, but a streaming row matches this track,
     // upgrade the existing streaming row in tracks directly so row ID and playlist links are preserved.
@@ -851,8 +860,8 @@ pub fn index_downloaded_track(
                     if let Ok(Some(row)) = rows.next() {
                         if let Ok(old_id) = row.get::<_, i64>(0) {
                             let _ = conn.execute(
-                                "UPDATE tracks SET path = ?1, format = ?2, source = 'local' WHERE id = ?3",
-                                rusqlite::params![local_path_str, format_str, old_id],
+                                "UPDATE tracks SET path = ?1, codec = ?2, source = 'local', added = ?3 WHERE id = ?4",
+                                rusqlite::params![local_path_str, format_str, now, old_id],
                             );
                             break;
                         }
@@ -870,7 +879,9 @@ pub fn index_downloaded_track(
             let trimmed = genre.trim();
             if !trimmed.is_empty() {
                 inspected.genre = trimmed.to_string();
-                let _ = crate::library::genre_fetcher::embed_genre_in_file(path, trimmed);
+                if write_genre_tags {
+                    let _ = crate::library::genre_fetcher::embed_genre_in_file(path, trimmed);
+                }
             }
         }
     }
@@ -878,6 +889,7 @@ pub fn index_downloaded_track(
     let track_id = db
         .insert_track(&inspected)
         .map_err(|e| format!("Failed to insert track into SQLite library: {e}"))?;
+    let _ = db.set_track_added_at(track_id, now);
 
     if !inspected.genre.is_empty() {
         let _ = db.update_track_genre(track_id, &inspected.genre);
@@ -1031,25 +1043,33 @@ pub const MAX_CONCURRENT_DOWNLOADS: usize = 2;
 
 struct DownloadManagerInner {
     pending_queue: VecDeque<String>,
-    running_jobs: HashSet<String>,
+    running_jobs: HashMap<String, u64>,
+    next_gen: u64,
     jobs: HashMap<String, DownloadJob>,
     cancellations: HashMap<String, Arc<AtomicBool>>,
+    data_dir: Option<PathBuf>,
+    music_folders: Vec<String>,
+    write_genre_tags: bool,
 }
 
 impl DownloadManagerInner {
-    fn new() -> Self {
+    fn new(data_dir: Option<PathBuf>) -> Self {
         Self {
             pending_queue: VecDeque::new(),
-            running_jobs: HashSet::new(),
+            running_jobs: HashMap::new(),
+            next_gen: 0,
             jobs: HashMap::new(),
             cancellations: HashMap::new(),
+            data_dir,
+            music_folders: Vec::new(),
+            write_genre_tags: false,
         }
     }
 
     /// Extract up to (MAX_CONCURRENT_DOWNLOADS - running_jobs.len()) tasks from the pending queue.
     fn pop_next_tasks_to_start(
         &mut self,
-    ) -> Vec<(String, StreamTrack, DownloadFormat, Arc<AtomicBool>)> {
+    ) -> Vec<(String, u64, StreamTrack, DownloadFormat, Arc<AtomicBool>)> {
         let mut tasks = Vec::new();
         while self.running_jobs.len() < MAX_CONCURRENT_DOWNLOADS {
             let Some(job_id) = self.pending_queue.pop_front() else {
@@ -1070,8 +1090,10 @@ impl DownloadManagerInner {
                 continue;
             }
 
-            self.running_jobs.insert(job_id.clone());
-            tasks.push((job_id, job.track.clone(), job.format, cancel_flag));
+            self.next_gen = self.next_gen.wrapping_add(1).max(1);
+            let job_gen = self.next_gen;
+            self.running_jobs.insert(job_id.clone(), job_gen);
+            tasks.push((job_id, job_gen, job.track.clone(), job.format, cancel_flag));
         }
         tasks
     }
@@ -1088,11 +1110,45 @@ fn lock_inner(inner: &Mutex<DownloadManagerInner>) -> std::sync::MutexGuard<'_, 
     }
 }
 
+fn is_current_generation(inner: &Arc<Mutex<DownloadManagerInner>>, job_id: &str, job_gen: u64) -> bool {
+    lock_inner(inner).running_jobs.get(job_id).copied() == Some(job_gen)
+}
+
+fn fail_job_if_current(
+    inner: &Arc<Mutex<DownloadManagerInner>>,
+    tx: &Sender<StreamEvent>,
+    guard: &mut WorkerGuard,
+    job_id: &str,
+    job_gen: u64,
+    error: String,
+) {
+    guard.completed = true;
+    let is_current = {
+        let mut lock = lock_inner(inner);
+        if lock.running_jobs.get(job_id).copied() == Some(job_gen) {
+            if let Some(job) = lock.jobs.get_mut(job_id) {
+                job.status = DownloadStatus::Failed(error.clone());
+                job.error = Some(error.clone());
+            }
+            true
+        } else {
+            false
+        }
+    };
+    if is_current {
+        let _ = tx.send(StreamEvent::DownloadFailed {
+            job_id: job_id.to_string(),
+            error,
+        });
+    }
+}
+
 /// RAII Drop guard ensuring running_jobs slot is always released and next pending job is started.
 struct WorkerGuard {
     inner: Arc<Mutex<DownloadManagerInner>>,
     event_tx: Sender<StreamEvent>,
     job_id: String,
+    job_gen: u64,
     completed: bool,
 }
 
@@ -1100,27 +1156,31 @@ impl Drop for WorkerGuard {
     fn drop(&mut self) {
         let next_tasks = {
             let mut lock = lock_inner(&self.inner);
-            lock.running_jobs.remove(&self.job_id);
-            lock.cancellations.remove(&self.job_id);
-            if !self.completed {
-                if let Some(job) = lock.jobs.get_mut(&self.job_id) {
-                    if job.is_active() {
-                        let err = "Download worker terminated unexpectedly".to_string();
-                        job.status = DownloadStatus::Failed(err.clone());
-                        job.error = Some(err.clone());
-                        let _ = self.event_tx.send(StreamEvent::DownloadFailed {
-                            job_id: self.job_id.clone(),
-                            error: err,
-                        });
+            let is_current_gen = lock.running_jobs.get(&self.job_id).copied() == Some(self.job_gen);
+            if is_current_gen {
+                lock.running_jobs.remove(&self.job_id);
+                lock.cancellations.remove(&self.job_id);
+                if !self.completed {
+                    if let Some(job) = lock.jobs.get_mut(&self.job_id) {
+                        if job.is_active() {
+                            let err = "Download worker terminated unexpectedly".to_string();
+                            job.status = DownloadStatus::Failed(err.clone());
+                            job.error = Some(err.clone());
+                            let _ = self.event_tx.send(StreamEvent::DownloadFailed {
+                                job_id: self.job_id.clone(),
+                                error: err,
+                            });
+                        }
                     }
                 }
             }
             lock.pop_next_tasks_to_start()
         };
 
-        for (jid, trk, fmt, flag) in next_tasks {
+        for (jid, jgen, trk, fmt, flag) in next_tasks {
             spawn_download_worker(
                 jid,
+                jgen,
                 trk,
                 fmt,
                 flag,
@@ -1133,6 +1193,7 @@ impl Drop for WorkerGuard {
 
 fn spawn_download_worker(
     job_id: String,
+    job_gen: u64,
     track: StreamTrack,
     format: DownloadFormat,
     cancel_flag: Arc<AtomicBool>,
@@ -1146,11 +1207,15 @@ fn spawn_download_worker(
                 inner: inner.clone(),
                 event_tx: tx.clone(),
                 job_id: job_id.clone(),
+                job_gen,
                 completed: false,
             };
 
             let update_job_status = |status: DownloadStatus| {
                 let mut lock = lock_inner(&inner);
+                if lock.running_jobs.get(&job_id).copied() != Some(job_gen) {
+                    return;
+                }
                 if let Some(job) = lock.jobs.get_mut(&job_id) {
                     job.status = status.clone();
                     let _ = tx.send(StreamEvent::DownloadUpdated(job.clone()));
@@ -1158,18 +1223,33 @@ fn spawn_download_worker(
             };
 
             // Check cancellation
-            if cancel_flag.load(Ordering::Relaxed) {
+            if cancel_flag.load(Ordering::Relaxed) || !is_current_generation(&inner, &job_id, job_gen) {
                 guard.completed = true;
-                let _ = tx.send(StreamEvent::DownloadFailed {
-                    job_id,
-                    error: "Download cancelled".to_string(),
-                });
+                if is_current_generation(&inner, &job_id, job_gen) {
+                    let _ = tx.send(StreamEvent::DownloadFailed {
+                        job_id,
+                        error: "Download cancelled".to_string(),
+                    });
+                }
                 return;
             }
 
+            let (data_dir, music_folders, write_genre_tags) = {
+                let lock = lock_inner(&inner);
+                (
+                    lock.data_dir.clone(),
+                    lock.music_folders.clone(),
+                    lock.write_genre_tags,
+                )
+            };
+            let open_db = || match data_dir {
+                Some(ref dir) => Database::open_at(&dir.join("library.db")),
+                None => Database::open(),
+            };
+
             // Stage 1: Resolving audio source
             update_job_status(DownloadStatus::Resolving);
-            let db_opt = Database::open().ok();
+            let db_opt = open_db().ok();
             let matched = match &db_opt {
                 Some(db) => resolve_track_for_download(db, &track),
                 None => resolve_youtube_match_keyless(&track.artist, &track.title),
@@ -1178,35 +1258,30 @@ fn spawn_download_worker(
             let matched_video = match matched {
                 Ok(m) => m,
                 Err(e) => {
-                    guard.completed = true;
-                    {
-                        let mut lock = lock_inner(&inner);
-                        if let Some(job) = lock.jobs.get_mut(&job_id) {
-                            job.status = DownloadStatus::Failed(e.clone());
-                            job.error = Some(e.clone());
-                        }
-                    }
-                    let _ = tx.send(StreamEvent::DownloadFailed {
-                        job_id,
-                        error: e,
-                    });
+                    fail_job_if_current(&inner, &tx, &mut guard, &job_id, job_gen, e);
                     return;
                 }
             };
 
             // Check cancellation
-            if cancel_flag.load(Ordering::Relaxed) {
+            if cancel_flag.load(Ordering::Relaxed) || !is_current_generation(&inner, &job_id, job_gen) {
                 guard.completed = true;
-                let _ = tx.send(StreamEvent::DownloadFailed {
-                    job_id,
-                    error: "Download cancelled".to_string(),
-                });
+                if is_current_generation(&inner, &job_id, job_gen) {
+                    let _ = tx.send(StreamEvent::DownloadFailed {
+                        job_id,
+                        error: "Download cancelled".to_string(),
+                    });
+                }
                 return;
             }
 
             // Stage 2: Downloading audio file
             update_job_status(DownloadStatus::Downloading(0.0));
-            let download_dir = get_default_download_dir();
+            let download_dir = if music_folders.is_empty() {
+                get_default_download_dir()
+            } else {
+                get_download_dir_for_folders(&music_folders)
+            };
             let filename = format!(
                 "{} - {}.{}",
                 sanitize_filename(&track.artist),
@@ -1225,18 +1300,7 @@ fn spawn_download_worker(
             let final_path = match download_res {
                 Ok(p) => p,
                 Err(e) => {
-                    guard.completed = true;
-                    {
-                        let mut lock = lock_inner(&inner);
-                        if let Some(job) = lock.jobs.get_mut(&job_id) {
-                            job.status = DownloadStatus::Failed(e.clone());
-                            job.error = Some(e.clone());
-                        }
-                    }
-                    let _ = tx.send(StreamEvent::DownloadFailed {
-                        job_id,
-                        error: e,
-                    });
+                    fail_job_if_current(&inner, &tx, &mut guard, &job_id, job_gen, e);
                     return;
                 }
             };
@@ -1244,13 +1308,15 @@ fn spawn_download_worker(
             update_job_status(DownloadStatus::Downloading(1.0));
 
             // Check cancellation
-            if cancel_flag.load(Ordering::Relaxed) {
+            if cancel_flag.load(Ordering::Relaxed) || !is_current_generation(&inner, &job_id, job_gen) {
                 guard.completed = true;
                 let _ = fs::remove_file(&final_path);
-                let _ = tx.send(StreamEvent::DownloadFailed {
-                    job_id,
-                    error: "Download cancelled".to_string(),
-                });
+                if is_current_generation(&inner, &job_id, job_gen) {
+                    let _ = tx.send(StreamEvent::DownloadFailed {
+                        job_id,
+                        error: "Download cancelled".to_string(),
+                    });
+                }
                 return;
             }
 
@@ -1283,29 +1349,49 @@ fn spawn_download_worker(
             }
 
             // Stage 4: Indexing into SQLite tracks table & Auto-linking to playlists
-            let (local_track_id, sample_rate, bit_depth) = match Database::open() {
-                Ok(db) => index_downloaded_track(&db, &final_path, &track, format)
-                    .unwrap_or((0, 44100, 16)),
-                Err(_) => (0, 44100, 16),
+            let index_res = open_db()
+                .map_err(|e| format!("Failed to open library database after download: {e}"))
+                .and_then(|db| {
+                    index_downloaded_track_with_genre_opt(
+                        &db,
+                        &final_path,
+                        &track,
+                        format,
+                        write_genre_tags,
+                    )
+                });
+            let (local_track_id, sample_rate, bit_depth) = match index_res {
+                Ok(vals) => vals,
+                Err(err) => {
+                    fail_job_if_current(&inner, &tx, &mut guard, &job_id, job_gen, err);
+                    return;
+                }
             };
 
             // Stage 5: Completed
             guard.completed = true;
-            {
+            let is_current = {
                 let mut lock = lock_inner(&inner);
-                if let Some(job) = lock.jobs.get_mut(&job_id) {
-                    job.status = DownloadStatus::Completed(final_path.clone());
-                    job.track.set_local_match(local_track_id, final_path.to_string_lossy());
+                if lock.running_jobs.get(&job_id).copied() == Some(job_gen) {
+                    if let Some(job) = lock.jobs.get_mut(&job_id) {
+                        job.status = DownloadStatus::Completed(final_path.clone());
+                        job.track.set_local_match(local_track_id, final_path.to_string_lossy());
+                    }
+                    true
+                } else {
+                    false
                 }
-            }
+            };
 
-            let _ = tx.send(StreamEvent::DownloadCompleted {
-                job_id,
-                path: final_path,
-                local_track_id,
-                sample_rate,
-                bit_depth,
-            });
+            if is_current {
+                let _ = tx.send(StreamEvent::DownloadCompleted {
+                    job_id,
+                    path: final_path,
+                    local_track_id,
+                    sample_rate,
+                    bit_depth,
+                });
+            }
         })
         .ok();
 }
@@ -1318,10 +1404,22 @@ pub struct DownloadManager {
 
 impl DownloadManager {
     pub fn new(event_tx: Sender<StreamEvent>) -> Self {
+        Self::new_with_data_dir(event_tx, None)
+    }
+
+    pub fn new_with_data_dir(event_tx: Sender<StreamEvent>, data_dir: Option<PathBuf>) -> Self {
         Self {
             event_tx,
-            inner: Arc::new(Mutex::new(DownloadManagerInner::new())),
+            inner: Arc::new(Mutex::new(DownloadManagerInner::new(data_dir))),
         }
+    }
+
+    pub fn set_music_folders(&self, folders: Vec<String>) {
+        lock_inner(&self.inner).music_folders = folders;
+    }
+
+    pub fn set_write_genre_tags(&self, enabled: bool) {
+        lock_inner(&self.inner).write_genre_tags = enabled;
     }
 
     /// Submit a track to be resolved, downloaded, tagged, and indexed with bounded concurrency.
@@ -1339,7 +1437,7 @@ impl DownloadManager {
             let mut lock = lock_inner(&self.inner);
             lock.cancellations.insert(job_id.clone(), cancel_flag);
             lock.jobs.insert(job_id.clone(), initial_job.clone());
-            if !lock.running_jobs.contains(&job_id) && !lock.pending_queue.contains(&job_id) {
+            if !lock.running_jobs.contains_key(&job_id) && !lock.pending_queue.contains(&job_id) {
                 lock.pending_queue.push_back(job_id);
             }
             lock.pop_next_tasks_to_start()
@@ -1347,9 +1445,10 @@ impl DownloadManager {
 
         let _ = self.event_tx.send(StreamEvent::DownloadUpdated(initial_job));
 
-        for (jid, trk, fmt, flag) in next_tasks {
+        for (jid, jgen, trk, fmt, flag) in next_tasks {
             spawn_download_worker(
                 jid,
+                jgen,
                 trk,
                 fmt,
                 flag,
@@ -1375,7 +1474,7 @@ impl DownloadManager {
                 };
 
                 // Skip if currently running or already in pending queue
-                if lock.running_jobs.contains(&job_id) || lock.pending_queue.contains(&job_id) {
+                if lock.running_jobs.contains_key(&job_id) || lock.pending_queue.contains(&job_id) {
                     continue;
                 }
 
@@ -1394,9 +1493,10 @@ impl DownloadManager {
             let _ = self.event_tx.send(StreamEvent::DownloadUpdated(ev));
         }
 
-        for (jid, trk, fmt, flag) in next_tasks {
+        for (jid, jgen, trk, fmt, flag) in next_tasks {
             spawn_download_worker(
                 jid,
+                jgen,
                 trk,
                 fmt,
                 flag,
@@ -1408,7 +1508,7 @@ impl DownloadManager {
         queued_count
     }
 
-    /// Submit a track for background download with default FLAC format.
+    /// Submit a track for background download with the default audio format.
     pub fn start_download_default(&self, track: StreamTrack) {
         self.start_download(track, DownloadFormat::default());
     }
@@ -1418,9 +1518,12 @@ impl DownloadManager {
         let mut event_to_send = None;
         let next_tasks = {
             let mut lock = lock_inner(&self.inner);
-            if let Some(flag) = lock.cancellations.get(id) {
+            if let Some(flag) = lock.cancellations.remove(id) {
                 flag.store(true, Ordering::Relaxed);
             }
+            // Release running slot immediately so an instant retry can start without waiting
+            // for the old worker thread to unwind; generation guards prevent stale updates.
+            lock.running_jobs.remove(id);
             lock.pending_queue.retain(|jid| jid != id);
             if let Some(job) = lock.jobs.get_mut(id) {
                 if job.is_active() {
@@ -1440,9 +1543,10 @@ impl DownloadManager {
             error: "Download cancelled".to_string(),
         });
 
-        for (jid, trk, fmt, flag) in next_tasks {
+        for (jid, jgen, trk, fmt, flag) in next_tasks {
             spawn_download_worker(
                 jid,
+                jgen,
                 trk,
                 fmt,
                 flag,
@@ -1457,9 +1561,10 @@ impl DownloadManager {
         let mut cancelled_jobs = Vec::new();
         {
             let mut lock = lock_inner(&self.inner);
-            for flag in lock.cancellations.values() {
+            for (_, flag) in lock.cancellations.drain() {
                 flag.store(true, Ordering::Relaxed);
             }
+            lock.running_jobs.clear();
             lock.pending_queue.clear();
             for job in lock.jobs.values_mut() {
                 if job.is_active() {
@@ -1541,7 +1646,7 @@ mod tests {
 
     #[test]
     fn test_lock_inner_recovers_from_poisoned_mutex() {
-        let inner = Arc::new(Mutex::new(DownloadManagerInner::new()));
+        let inner = Arc::new(Mutex::new(DownloadManagerInner::new(None)));
 
         // Intentionally poison the mutex in a spawned thread
         let inner_clone = inner.clone();
@@ -1625,8 +1730,8 @@ mod tests {
         let dummy_path = PathBuf::from("C:\\music\\Downloads\\M83 - Midnight City.mp3");
         let (id, sr, bd) = index_downloaded_track(&db, &dummy_path, &track, DownloadFormat::Mp3).expect("insert downloaded track");
         assert!(id > 0);
-        assert_eq!(sr, 44100);
-        assert_eq!(bd, 16);
+        assert_eq!(sr, 0);
+        assert_eq!(bd, 0);
 
         let retrieved = db.get_track_by_id(id).expect("query track").expect("track exists");
         assert_eq!(retrieved.title, "Midnight City");
@@ -1634,19 +1739,21 @@ mod tests {
         assert_eq!(retrieved.album, "Hurry Up, We're Dreaming");
         assert_eq!(retrieved.duration_secs, 243.0);
         assert_eq!(retrieved.format, "MP3");
+        assert!(!retrieved.is_hires());
+        assert!(!retrieved.is_lossless());
 
-        // Verify indexing FLAC format sets 24-bit / 48 kHz / HI-RES
-        let flac_path = PathBuf::from("C:\\music\\Downloads\\M83 - Midnight City.flac");
-        let (flac_id, flac_sr, flac_bd) = index_downloaded_track(&db, &flac_path, &track, DownloadFormat::Flac).expect("insert flac track");
-        assert!(flac_id > 0);
-        assert_eq!(flac_sr, 48000);
-        assert_eq!(flac_bd, 24);
-        let flac_row = db.get_track_by_id(flac_id).unwrap().unwrap();
-        assert_eq!(flac_row.format, "FLAC");
-        assert!(flac_row.is_hires());
-        assert_eq!(flac_row.quality_badge_text(), "HI-RES");
+        // Verify indexing M4A format preserves honest format label without fabricating lossless specs
+        let m4a_path = PathBuf::from("C:\\music\\Downloads\\M83 - Midnight City.m4a");
+        let (m4a_id, m4a_sr, m4a_bd) = index_downloaded_track(&db, &m4a_path, &track, DownloadFormat::M4a).expect("insert m4a track");
+        assert!(m4a_id > 0);
+        assert_eq!(m4a_sr, 0);
+        assert_eq!(m4a_bd, 0);
+        let m4a_row = db.get_track_by_id(m4a_id).unwrap().unwrap();
+        assert_eq!(m4a_row.format, "M4A");
+        assert!(!m4a_row.is_hires());
+        assert_eq!(m4a_row.quality_badge_text(), "AUDIO");
 
-        // Verify indexing across all formats sets format = format.label()
+        // Verify indexing across all supported formats sets format = format.label()
         for fmt in DownloadFormat::ALL {
             let path = PathBuf::from(format!("C:\\music\\Downloads\\test.{}", fmt.ext()));
             let (track_id, _, _) = index_downloaded_track(&db, &path, &track, fmt).expect("insert format track");
@@ -1722,8 +1829,9 @@ mod tests {
 
     #[test]
     fn test_stream_cache_dir_and_reuse() {
-        let cache_dir = get_stream_cache_dir();
-        assert!(cache_dir.is_dir());
+        let temp_dir = crate::config::TestTempDir::new("stream_cache_reuse");
+        let cache_dir = temp_dir.path().join("stream_cache");
+        fs::create_dir_all(&cache_dir).expect("create isolated cache dir");
 
         let spotify_id = "test_stream_cache_id_999";
         let cache_file = cache_dir.join(format!("eclipse_stream_{spotify_id}.mp3"));
@@ -1742,49 +1850,50 @@ mod tests {
             "spotify",
         );
 
-        let (returned_id, returned_path) = cache_stream_track(&track).expect("cache_stream_track reuse");
+        let (returned_id, returned_path) =
+            cache_stream_track_in_dir(&cache_dir, None, &track).expect("cache_stream_track reuse");
         assert_eq!(returned_id, spotify_id);
         assert_eq!(returned_path, cache_file);
         assert!(returned_path.is_file());
-
-        let _ = fs::remove_file(&cache_file);
     }
 
     #[test]
-    fn test_probe_track_audio_specs_and_hires_inference() {
+    fn test_probe_track_audio_specs_does_not_fabricate_unknowns() {
         let db = Database::open_in_memory().expect("open memory db");
-        let dummy_flac = PathBuf::from("C:\\music\\Downloads\\hires_sample.flac");
-        let (sr, bd, br) = probe_track_audio_specs(&dummy_flac, DownloadFormat::Flac);
-        assert_eq!(sr, 48000);
-        assert_eq!(bd, 24);
-        assert!(br > 0);
+        let dummy_m4a = PathBuf::from("C:\\music\\Downloads\\sample.m4a");
+        let (sr, bd, br) = probe_track_audio_specs(&dummy_m4a, DownloadFormat::M4a);
+        assert_eq!(sr, 0);
+        assert_eq!(bd, 0);
+        assert_eq!(br, 0);
 
         let dummy_mp3 = PathBuf::from("C:\\music\\Downloads\\std_sample.mp3");
-        let (sr_mp3, bd_mp3, _) = probe_track_audio_specs(&dummy_mp3, DownloadFormat::Mp3);
-        assert_eq!(sr_mp3, 44100);
-        assert_eq!(bd_mp3, 16);
+        let (sr_mp3, bd_mp3, br_mp3) = probe_track_audio_specs(&dummy_mp3, DownloadFormat::Mp3);
+        assert_eq!(sr_mp3, 0);
+        assert_eq!(bd_mp3, 0);
+        assert_eq!(br_mp3, 0);
 
         let track = StreamTrack::new(
-            "hires_dl_track",
-            "Hi-Res Track",
-            "Audiophile Artist",
-            "Master Album",
+            "m4a_dl_track",
+            "Sample Track",
+            "Sample Artist",
+            "Sample Album",
             200.0,
             None,
-            "spotify:track:hires_dl_track",
+            "spotify:track:m4a_dl_track",
             "spotify",
         );
 
         let (track_id, track_sr, track_bd) =
-            index_downloaded_track(&db, &dummy_flac, &track, DownloadFormat::Flac).expect("index flac");
+            index_downloaded_track(&db, &dummy_m4a, &track, DownloadFormat::M4a).expect("index m4a");
         assert!(track_id > 0);
-        assert_eq!(track_sr, 48000);
-        assert_eq!(track_bd, 24);
+        assert_eq!(track_sr, 0);
+        assert_eq!(track_bd, 0);
 
         let row = db.get_track_by_id(track_id).unwrap().unwrap();
-        assert_eq!(row.format, "FLAC");
-        assert!(row.is_hires());
-        assert_eq!(row.quality_badge_text(), "HI-RES");
+        assert_eq!(row.format, "M4A");
+        assert_eq!(row.bitrate_kbps, 0);
+        assert!(!row.is_hires());
+        assert_eq!(row.quality_badge_text(), "AUDIO");
     }
 
     #[test]
@@ -1815,18 +1924,18 @@ mod tests {
         assert!(initial_pl_tracks[0].is_stream());
 
         // 2. Perform indexing of newly downloaded track
-        let downloaded_local_path = PathBuf::from("C:\\music\\Downloads\\Daft Punk - Get Lucky.flac");
+        let downloaded_local_path = PathBuf::from("C:\\music\\Downloads\\Daft Punk - Get Lucky.m4a");
         let (local_id, sr, bd) = index_downloaded_track(
             &db,
             &downloaded_local_path,
             &track,
-            DownloadFormat::Flac,
+            DownloadFormat::M4a,
         )
         .expect("index downloaded track");
 
         assert!(local_id > 0);
-        assert_eq!(sr, 48000);
-        assert_eq!(bd, 24);
+        assert_eq!(sr, 0);
+        assert_eq!(bd, 0);
 
         // 3. Verify that the playlist track has been automatically upgraded from STREAM to LOCAL
         let upgraded_pl_tracks = db.get_playlist_tracks(pl_id).expect("query playlist tracks after dl");
@@ -1835,7 +1944,7 @@ mod tests {
             upgraded_pl_tracks[0].path,
             downloaded_local_path.to_string_lossy()
         );
-        assert_eq!(upgraded_pl_tracks[0].format, "FLAC");
+        assert_eq!(upgraded_pl_tracks[0].format, "M4A");
         assert!(!upgraded_pl_tracks[0].is_stream(), "Playlist track must be converted from STREAM to LOCAL");
     }
 
@@ -1862,7 +1971,7 @@ mod tests {
             .collect();
 
         // Start batch
-        let queued = manager.start_download_batch(tracks, DownloadFormat::Flac);
+        let queued = manager.start_download_batch(tracks, DownloadFormat::M4a);
         assert_eq!(queued, 5);
 
         // Verify that running workers count does not exceed MAX_CONCURRENT_DOWNLOADS (2)
@@ -1887,10 +1996,11 @@ mod tests {
 
     #[test]
     fn test_get_cached_stream_path_and_timestamp_update() {
-        let cache_dir = get_stream_cache_dir();
+        let temp_dir = crate::config::TestTempDir::new("cached_lookup_spec");
+        let cache_dir = temp_dir.path().join("stream_cache");
+        fs::create_dir_all(&cache_dir).expect("create isolated cache dir");
         let spotify_id = "test_lookup_spec_123";
         let cache_file = cache_dir.join(format!("eclipse_stream_{spotify_id}.mp3"));
-        let _ = fs::remove_file(&cache_file);
 
         let track = StreamTrack::new(
             spotify_id,
@@ -1904,12 +2014,12 @@ mod tests {
         );
 
         // 1. Missing cache file -> returns None
-        assert!(get_cached_stream_path(&track).is_none());
+        assert!(get_cached_stream_path_in_dir(&cache_dir, &track).is_none());
 
         // 2. Cache file too small (<= 1024 bytes) -> returns None
         let small_data = vec![0u8; 512];
         fs::write(&cache_file, &small_data).expect("write small dummy file");
-        assert!(get_cached_stream_path(&track).is_none());
+        assert!(get_cached_stream_path_in_dir(&cache_dir, &track).is_none());
 
         // 3. Cache file valid (> 1024 bytes) -> returns Some and updates timestamp
         let valid_data = vec![0u8; 2048];
@@ -1921,7 +2031,7 @@ mod tests {
             let _ = f.set_modified(past_time);
         }
 
-        let res = get_cached_stream_path(&track);
+        let res = get_cached_stream_path_in_dir(&cache_dir, &track);
         assert!(res.is_some());
         let (ret_id, ret_path) = res.unwrap();
         assert_eq!(ret_id, spotify_id);
@@ -1933,8 +2043,6 @@ mod tests {
                 assert!(mtime > past_time);
             }
         }
-
-        let _ = fs::remove_file(&cache_file);
     }
 
     #[test]
@@ -2025,5 +2133,126 @@ mod tests {
         let escaped = sanitized.replace('%', "%%");
         assert!(escaped.contains("%%"));
         assert_eq!(escaped, "100%% Pure & 50%% Off");
+    }
+
+    #[test]
+    fn test_get_download_dir_for_folders_uses_configured_folder() {
+        let temp = crate::config::TestTempDir::new("dl_configured_folder");
+        let music_dir = temp.path().join("MyMusic");
+        fs::create_dir_all(&music_dir).unwrap();
+
+        let resolved = get_download_dir_for_folders(&[music_dir.to_string_lossy().to_string()]);
+        assert_eq!(resolved, music_dir.join("Downloads"));
+        assert!(resolved.is_dir());
+    }
+
+    #[test]
+    fn test_retry_after_cancel_releases_slot_and_ignores_stale_worker() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let temp = crate::config::TestTempDir::new("dl_retry_after_cancel");
+        let manager = DownloadManager::new_with_data_dir(tx, Some(temp.path().to_path_buf()));
+
+        let track = StreamTrack::new(
+            "retry_cancel_track",
+            "Track",
+            "Artist",
+            "Album",
+            180.0,
+            None,
+            "spotify:track:retry_cancel_track",
+            "spotify",
+        );
+
+        let stale_flag = Arc::new(AtomicBool::new(false));
+        {
+            let mut lock = lock_inner(&manager.inner);
+            lock.next_gen = 1;
+            lock.running_jobs.insert(track.id.clone(), 1);
+            lock.cancellations.insert(track.id.clone(), stale_flag.clone());
+            let mut job = DownloadJob::with_format(track.id.clone(), track.clone(), DownloadFormat::M4a);
+            job.status = DownloadStatus::Downloading(0.4);
+            lock.jobs.insert(track.id.clone(), job);
+        }
+
+        manager.cancel_download(&track.id);
+        assert!(stale_flag.load(Ordering::Relaxed));
+        assert_eq!(manager.running_count(), 0);
+
+        // Put back one queued/running transition check: simulate immediate retry before old worker drops
+        manager.retry_download(&track.id);
+        let new_gen = {
+            let lock = lock_inner(&manager.inner);
+            assert_eq!(
+                lock.pending_queue.len(),
+                0,
+                "retried job must not remain stuck queued after cancellation"
+            );
+            lock.running_jobs.get(&track.id).copied()
+        };
+        assert!(new_gen.is_some_and(|g| g > 1));
+
+        // Dropping an unwind guard from the cancelled generation (gen 1) must not evict gen 2
+        {
+            let _stale_guard = WorkerGuard {
+                inner: manager.inner.clone(),
+                event_tx: manager.event_tx.clone(),
+                job_id: track.id.clone(),
+                job_gen: 1,
+                completed: true,
+            };
+        }
+        assert_eq!(
+            lock_inner(&manager.inner).running_jobs.get(&track.id).copied(),
+            new_gen
+        );
+    }
+
+    #[test]
+    fn test_indexed_download_sets_added_at_and_appears_first_in_recently_added() {
+        let db = Database::open_in_memory().expect("open memory db");
+
+        // Older scanned local track added 5 days ago
+        let now = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
+        let old_track = Track {
+            path: "C:\\music\\Library\\Old Song.flac".to_string(),
+            title: "Old Song".to_string(),
+            artist: "Old Artist".to_string(),
+            format: "FLAC".to_string(),
+            added_at: now - 5.0 * 86_400.0,
+            ..Default::default()
+        };
+        let old_id = db.insert_track(&old_track).unwrap();
+
+        // Older imported stream track added 2 days ago (will be upgraded by download)
+        let stream_track = StreamTrack::new(
+            "dl_recent_1",
+            "Fresh Download",
+            "New Artist",
+            "New Album",
+            210.0,
+            None,
+            "spotify:track:dl_recent_1",
+            "spotify",
+        );
+        let stream_id = crate::streams::matcher::insert_or_get_stream_track(&db, &stream_track).unwrap();
+        db.set_track_added_at(stream_id, now - 2.0 * 86_400.0).unwrap();
+
+        // Index newly downloaded file
+        let dl_path = PathBuf::from("C:\\music\\Downloads\\New Artist - Fresh Download.m4a");
+        let (dl_id, _, _) =
+            index_downloaded_track(&db, &dl_path, &stream_track, DownloadFormat::M4a)
+                .expect("index downloaded track");
+        assert_eq!(dl_id, stream_id, "existing stream row should be upgraded in place");
+
+        let recent = db.get_recently_added(50).expect("query recently added");
+        assert_eq!(recent.len(), 2);
+        assert_eq!(recent[0].id, dl_id, "newly downloaded track must rank #1");
+        assert_eq!(recent[1].id, old_id);
+        assert!(recent[0].added_at >= now - 5.0);
+        assert_eq!(recent[0].relative_added_str(), "today");
+        assert_eq!(recent[1].relative_added_str(), "5 d");
     }
 }

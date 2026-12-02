@@ -961,9 +961,11 @@ fn render_right_lyrics_column(
                 track_hash,
                 fs_lyrics,
                 show_romaji,
+                player.synced_autoscroll,
+                player.lyrics_font_size,
             )
         } else {
-            render_plain_lyrics(ui, lyrics, theme, panel_rect);
+            render_plain_lyrics(ui, lyrics, theme, panel_rect, player.lyrics_font_size);
             None
         }
     } else {
@@ -987,7 +989,10 @@ fn render_synced_lyrics(
     track_hash: u64,
     fs_lyrics: Option<&crate::ui::fullscreen_lyrics::FullscreenLyrics>,
     show_romaji: bool,
+    synced_autoscroll: bool,
+    lyrics_font_size: f32,
 ) -> Option<u64> {
+    let font_scale = (lyrics_font_size / 18.0).clamp(0.75, 1.6);
     let viewport_h = ui.available_height().max(1.0);
     let scroll_state_id = Id::new("fullscreen_lyrics_scroll_state");
     let mut scroll_state: LyricsScrollState = ui
@@ -1035,7 +1040,7 @@ fn render_synced_lyrics(
                     let wrap_width = (avail_w - 40.0).max(100.0);
 
                     let mut main_rich = RichText::new(display_text)
-                        .size(style.font_size)
+                        .size(style.font_size * font_scale)
                         .color(style.color);
                     if style.is_strong {
                         main_rich = main_rich.strong();
@@ -1070,7 +1075,7 @@ fn render_synced_lyrics(
                             }
                         }
                     };
-                    let romaji_size = if is_active { 15.0 } else { 12.5 };
+                    let romaji_size = if is_active { 15.0 } else { 12.5 } * font_scale;
                     let romaji_rich = RichText::new(romaji_str)
                         .size(romaji_size)
                         .color(romaji_color);
@@ -1112,7 +1117,7 @@ fn render_synced_lyrics(
                     (resp, true)
                 } else {
                     let mut rich = RichText::new(display_text)
-                        .size(style.font_size)
+                        .size(style.font_size * font_scale)
                         .color(style.color);
                     if style.is_strong {
                         rich = rich.strong();
@@ -1206,7 +1211,9 @@ fn render_synced_lyrics(
         scroll_state.manual_scroll_until = now_secs + 2.5;
     }
 
-    if now_secs >= scroll_state.manual_scroll_until {
+    if !synced_autoscroll {
+        scroll_state.current_y = actual_offset_y;
+    } else if now_secs >= scroll_state.manual_scroll_until {
         if track_changed || (scroll_state.target_y - scroll_state.current_y).abs() > viewport_h * 1.5 {
             scroll_state.current_y = scroll_state.target_y;
         } else {
@@ -1233,14 +1240,16 @@ fn render_plain_lyrics(
     lyrics: &Lyrics,
     theme: &Theme,
     panel_rect: Rect,
+    lyrics_font_size: f32,
 ) {
+    let font_size = (lyrics_font_size * 0.95).max(13.0);
     ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |s_ui| {
             s_ui.add_space(32.0);
             for line in &lyrics.lines {
                 let rich = RichText::new(&line.text)
-                    .size(17.0)
+                    .size(font_size)
                     .color(theme.text_secondary);
                 s_ui.label(rich);
                 s_ui.add_space(8.0);

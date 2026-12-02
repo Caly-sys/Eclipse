@@ -40,7 +40,6 @@ use crate::audio::PlayerController;
 use crate::config::AppConfig;
 use crate::library::db::Database;
 use crate::library::model::{Playlist, Track};
-use crate::library::scanner::scan_directories;
 use crate::ui::icons::{render_icon, Icon};
 use crate::ui::sidebar::NavTab;
 use crate::ui::theme::Theme;
@@ -61,6 +60,7 @@ pub struct EclipseApp {
     pub tracks: Vec<Track>,
     pub playlists: Vec<Playlist>,
     pub recent_history: Vec<Track>,
+    pub recently_added: Vec<Track>,
     pub current_tab: NavTab,
     pub nav_history: Vec<NavTab>,
     pub nav_history_idx: usize,
@@ -97,6 +97,17 @@ pub struct EclipseApp {
     pub is_exiting: bool,
     ipc_rx: Receiver<()>,
     pub last_prefetch_signature: Option<String>,
+    pub db_error_banner: Option<String>,
+    pub consecutive_stream_failures: u32,
+}
+
+const MAX_CONSECUTIVE_STREAM_FAILURES: u32 = 3;
+
+/// Returns `true` when playback should auto-skip to the next track after a stream failure.
+/// Increments `consecutive_failures` and stops skipping once the failure limit is reached.
+pub(crate) fn should_skip_failed_stream(consecutive_failures: &mut u32, has_next_track: bool) -> bool {
+    *consecutive_failures = consecutive_failures.saturating_add(1);
+    has_next_track && *consecutive_failures < MAX_CONSECUTIVE_STREAM_FAILURES
 }
 
 pub type UmbraApp = EclipseApp;
@@ -108,31 +119,22 @@ impl EclipseApp {
 
         let cfg = AppConfig::load();
         let theme = Theme::from_name(&cfg.theme, Some(cfg.accent_color));
-        let db = match Database::open() {
-            Ok(db) => db,
+        let (db, db_error_banner) = match Database::open() {
+            Ok(db) => (db, None),
             Err(e) => {
                 eprintln!("[WARN] Failed to open Eclipse SQLite database: {}. Falling back to in-memory database.", e);
+                let msg = format!(
+                    "Could not open library database ({e}). Running in temporary memory mode — library changes will not be saved."
+                );
                 match Database::open_in_memory() {
-                    Ok(mem_db) => mem_db,
+                    Ok(mem_db) => (mem_db, Some(msg)),
                     Err(mem_err) => {
                         eprintln!("[ERROR] Failed to open in-memory database: {}", mem_err);
-                        match Database::open_in_memory() {
-                            Ok(retry) => retry,
-                            Err(_) => std::process::exit(1),
-                        }
+                        std::process::exit(1);
                     }
                 }
             }
         };
-
-        // Clean up any stray test playlists that may have been created during automated testing
-        if let Ok(pls) = db.get_playlists() {
-            for pl in pls {
-                if pl.name == "My Test Pl" {
-                    let _ = db.delete_playlist(pl.id);
-                }
-            }
-        }
 
         let mut player = PlayerController::new(&cfg);
         player.apply_audio_settings(&cfg.audio);
@@ -163,17 +165,11 @@ impl EclipseApp {
         }
 
         let mut stream_controller = crate::streams::controller::StreamController::default();
-        if let Some(fmt) = crate::streams::DownloadFormat::from_ext(&cfg.streaming.preferred_download_format)
-            .or_else(|| match cfg.streaming.preferred_download_format.to_uppercase().as_str() {
-                "FLAC" => Some(crate::streams::DownloadFormat::Flac),
-                "MP3" => Some(crate::streams::DownloadFormat::Mp3),
-                "OPUS" => Some(crate::streams::DownloadFormat::Opus),
-                "M4A" => Some(crate::streams::DownloadFormat::M4a),
-                "WAV" => Some(crate::streams::DownloadFormat::Wav),
-                _ => None,
-            }) {
-            stream_controller.set_download_format(fmt);
-        }
+        let fmt = crate::streams::DownloadFormat::from_ext(&cfg.streaming.preferred_download_format)
+            .unwrap_or(crate::streams::DownloadFormat::M4a);
+        stream_controller.set_download_format(fmt);
+        stream_controller.set_music_folders(cfg.music_folders.clone());
+        stream_controller.set_write_genre_tags(cfg.library.write_genre_tags_to_files);
 
         let music_roots: Vec<std::path::PathBuf> = cfg.music_folders.iter().map(std::path::PathBuf::from).collect();
         let library_watcher = if !cfg.music_folders.is_empty() {
@@ -182,8 +178,10 @@ impl EclipseApp {
             None
         };
 
-        // Prune missing local tracks on startup
+        // Relocate moved tracks and prune missing tracks on startup
+        let _ = db.relocate_missing_tracks(&music_roots);
         let _ = db.prune_missing_local_tracks(&music_roots);
+        let compact_sidebar = cfg.appearance.compact_sidebar;
 
         let mut app = Self {
             cfg,
@@ -193,6 +191,7 @@ impl EclipseApp {
             tracks: Vec::new(),
             playlists: Vec::new(),
             recent_history: Vec::new(),
+            recently_added: Vec::new(),
             current_tab: NavTab::Home,
             nav_history: vec![NavTab::Home],
             nav_history_idx: 0,
@@ -200,7 +199,7 @@ impl EclipseApp {
             focus_search: false,
             show_queue: false,
             show_downloads: false,
-            sidebar_collapsed: false,
+            sidebar_collapsed: compact_sidebar,
             right_inspector_open: true,
             right_inspector_tab: InspectorTab::Queue,
             songs_state: SongsViewState::default(),
@@ -229,6 +228,8 @@ impl EclipseApp {
             is_exiting: false,
             ipc_rx,
             last_prefetch_signature: None,
+            db_error_banner,
+            consecutive_stream_failures: 0,
         };
 
         app.reload_data();
@@ -287,9 +288,9 @@ impl EclipseApp {
             }
         }
 
-        // If library is empty on startup, scan watched folders
-        if app.tracks.is_empty() {
-            app.trigger_scan();
+        // If Scan on startup is enabled, run an incremental diff scan even on non-empty libraries
+        if (app.cfg.scan_on_startup || app.cfg.library.scan_on_startup) && !app.cfg.music_folders.is_empty() {
+            app.trigger_incremental_scan();
         }
 
         app
@@ -339,21 +340,63 @@ impl EclipseApp {
         if let Ok(history) = self.db.get_recent_history(10) {
             self.recent_history = history;
         }
+        if let Ok(recent) = self.db.get_recently_added(50) {
+            self.recently_added = recent;
+        }
+    }
+
+    pub fn sync_watcher_and_downloader_folders(&mut self) {
+        self.cfg.library.music_folders = self.cfg.music_folders.clone();
+        self.stream_controller.set_music_folders(self.cfg.music_folders.clone());
+        let music_roots: Vec<std::path::PathBuf> = self
+            .cfg
+            .music_folders
+            .iter()
+            .map(std::path::PathBuf::from)
+            .collect();
+        if let Some(ref watcher) = self.library_watcher {
+            watcher.update_roots(music_roots);
+        } else if !music_roots.is_empty() {
+            self.library_watcher = Some(crate::library::LibraryWatcher::new(&music_roots));
+        }
     }
 
     pub fn trigger_scan(&mut self) {
+        self.start_background_scan(false);
+    }
+
+    pub fn trigger_incremental_scan(&mut self) {
+        self.start_background_scan(true);
+    }
+
+    fn start_background_scan(&mut self, incremental: bool) {
         if self.is_scanning {
             return;
         }
         self.is_scanning = true;
-        self.set_status("Scanning music folders...");
+        self.set_status(if incremental {
+            "Checking music folders for changes..."
+        } else {
+            "Scanning music folders..."
+        });
+
+        let known_paths = if incremental {
+            self.db.get_local_track_paths_and_sizes().ok()
+        } else {
+            None
+        };
+        let opts = crate::library::scanner::ScanOptions {
+            ignore_short_clips: self.cfg.library.ignore_short_clips,
+            known_paths,
+            write_genre_tags: self.cfg.library.write_genre_tags_to_files,
+        };
 
         let tx = self.scan_tx.clone();
         let folders = self.cfg.music_folders.clone();
         let db = self.db.clone();
 
         thread::spawn(move || {
-            let res = scan_directories(&folders, &db);
+            let res = crate::library::scanner::scan_directories_with_options(&folders, &db, opts);
             let _ = tx.send(res);
         });
     }
@@ -370,7 +413,7 @@ impl EclipseApp {
             let track_id = track.id;
             let _ = self.db.delete_track(track_id);
             self.tracks.retain(|t| t.id != track_id);
-            self.player.queue.retain(|t| t.id != track_id);
+            self.player.remove_track_by_id(track_id);
             self.reload_data();
             self.set_status("Track removed (file missing on disk)");
             true
@@ -584,10 +627,7 @@ impl EclipseApp {
             let title = track.display_title().to_string();
             let _ = self.db.delete_track(track_id);
             self.tracks.retain(|t| t.id != track_id);
-            self.player.queue.retain(|t| t.id != track_id);
-            if self.player.current_track().is_some_and(|t| t.id == track_id) {
-                self.player.next();
-            }
+            self.player.remove_track_by_id(track_id);
             self.reload_data();
             self.set_status(&format!("Removed '{}' from library", title));
             self.pending_delete_track = None;
@@ -597,14 +637,13 @@ impl EclipseApp {
             // Release file handle if currently playing
             if self.player.current_track().is_some_and(|t| t.id == track_id) {
                 self.player.engine.stop();
-                self.player.next();
             }
 
             match crate::ui::file_ops::move_to_recycle_bin(std::path::Path::new(&track.path)) {
                 Ok(()) => {
                     let _ = self.db.delete_track(track_id);
                     self.tracks.retain(|t| t.id != track_id);
-                    self.player.queue.retain(|t| t.id != track_id);
+                    self.player.remove_track_by_id(track_id);
                     self.reload_data();
                     self.set_status(&format!("Moved '{}' to Recycle Bin", title));
                 }
@@ -844,17 +883,21 @@ impl App for EclipseApp {
         );
         apply_bento_visuals(ctx, &palette);
 
-        // Live filesystem change monitoring & automatic missing track pruning
+        // Live filesystem change monitoring: prune missing and incrementally index new/modified files
         if let Some(ref watcher) = self.library_watcher {
             if watcher.try_recv_change() {
                 let music_roots: Vec<std::path::PathBuf> = self.cfg.music_folders.iter().map(std::path::PathBuf::from).collect();
+                let _ = self.db.relocate_missing_tracks(&music_roots);
                 if let Ok(pruned) = self.db.prune_missing_local_tracks(&music_roots) {
                     if !pruned.is_empty() {
                         self.tracks.retain(|t| !pruned.contains(&t.id));
-                        self.player.queue.retain(|t| !pruned.contains(&t.id));
+                        self.player.remove_tracks_where(|t| pruned.contains(&t.id));
                         self.reload_data();
                         self.set_status(&format!("Library synchronized: {} missing tracks pruned", pruned.len()));
                     }
+                }
+                if !self.is_scanning && !self.cfg.music_folders.is_empty() {
+                    self.trigger_incremental_scan();
                 }
             }
         }
@@ -877,6 +920,7 @@ impl App for EclipseApp {
 
         // High frame rate during playback for smooth spectrum visualizer, synced lyrics, and PiP overlay
         let is_stream_playing = self.stream_controller.active_state.as_ref().map(|s| s.is_playing).unwrap_or(false);
+        let has_active_downloads = self.stream_controller.download_jobs.iter().any(|j| j.is_active());
         if self.player.engine.is_playing()
             || (self.player.playback_source.is_stream() && is_stream_playing)
             || self.player.is_buffering_stream
@@ -888,11 +932,13 @@ impl App for EclipseApp {
                 && (self.player.engine.is_playing() || is_stream_playing))
         {
             ctx.request_repaint();
+        } else if has_active_downloads {
+            ctx.request_repaint_after(Duration::from_millis(200));
         }
 
         self.player.update();
-        if let Some(stream_track) = self.player.take_pending_stream_play() {
-            self.stream_controller.play_stream_track(stream_track);
+        if let Some((req_id, stream_track)) = self.player.take_pending_stream_play() {
+            self.stream_controller.play_stream_track_with_id(req_id, stream_track);
         }
         self.art_manager.update(ctx);
 
@@ -900,19 +946,46 @@ impl App for EclipseApp {
         for event in stream_events {
             match event {
                 crate::streams::controller::StreamEvent::StreamPlaybackReady {
+                    req_id,
                     spotify_id: _,
                     cache_path,
                     track,
                 } => {
-                    self.player.is_buffering_stream = false;
-                    if let Some(curr_idx) = self.player.current_index {
-                        if let Some(curr_track) = self.player.queue.get_mut(curr_idx) {
-                            curr_track.path = cache_path.to_string_lossy().to_string();
-                        }
+                    if req_id != 0 && req_id != self.player.stream_req_id {
+                        continue;
                     }
-                    self.player.switch_to_stream("spotify", Some(track.clone()));
+                    self.player.is_buffering_stream = false;
+                    self.consecutive_stream_failures = 0;
+                    let prov = if track.provider.trim().is_empty() {
+                        "spotify"
+                    } else {
+                        track.provider.as_str()
+                    };
+                    self.player.mark_stream_ready(prov, track.clone());
                     let _ = self.player.engine.play_file(&cache_path, track.duration_secs);
                     self.set_status(&format!("Streaming '{}' via {}", track.display_title(), track.provider));
+                }
+                crate::streams::controller::StreamEvent::StreamPlaybackFailed {
+                    req_id,
+                    spotify_id: _,
+                    message,
+                } => {
+                    if req_id != 0 && req_id != self.player.stream_req_id {
+                        continue;
+                    }
+                    self.player.is_buffering_stream = false;
+                    let has_next = self.player.peek_next_index().is_some();
+                    if should_skip_failed_stream(&mut self.consecutive_stream_failures, has_next) {
+                        self.set_status(&format!("Stream failed ({}), skipping to next...", message));
+                        self.player.next();
+                    } else if self.consecutive_stream_failures >= MAX_CONSECUTIVE_STREAM_FAILURES {
+                        self.set_status(&format!(
+                            "Stream playback stopped after {} consecutive failures: {}",
+                            self.consecutive_stream_failures, message
+                        ));
+                    } else {
+                        self.set_status(&format!("Stream playback failed: {}", message));
+                    }
                 }
                 crate::streams::controller::StreamEvent::DownloadCompleted {
                     job_id: _,
@@ -922,19 +995,26 @@ impl App for EclipseApp {
                     bit_depth,
                 } => {
                     let path_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("track");
-                    let spec_str = if sample_rate > 0 {
+                    let spec_str = if sample_rate > 0 && bit_depth > 0 {
                         format!(" ({} kHz / {}-bit)", sample_rate / 1000, bit_depth)
+                    } else if sample_rate > 0 {
+                        format!(" ({} kHz)", sample_rate / 1000)
                     } else {
                         String::new()
                     };
                     self.set_status(&format!("Downloaded '{}'{}", path_name, spec_str));
                     self.reload_data();
+                    ctx.request_repaint();
                 }
                 crate::streams::controller::StreamEvent::TrackStarted { provider_id, track } => {
+                    self.consecutive_stream_failures = 0;
                     self.player.switch_to_stream(&provider_id, Some(track.clone()));
                     self.set_status(&format!("Playing '{}' via {}", track.display_title(), provider_id));
                 }
                 crate::streams::controller::StreamEvent::PlaybackStateUpdated { provider_id, state } => {
+                    if state.is_playing {
+                        self.consecutive_stream_failures = 0;
+                    }
                     if state.is_playing && self.player.playback_source.is_local() {
                         if let Some(ref t) = state.current_track {
                             self.player.switch_to_stream(&provider_id, Some(t.clone()));
@@ -1094,7 +1174,11 @@ impl App for EclipseApp {
                         ctx.request_repaint();
                     }
                     tray::TrayAction::TogglePlay => {
-                        if self.player.playback_source.is_stream() {
+                        if self.player.engine.current_path().is_some()
+                            || !self.player.playback_source.is_stream()
+                        {
+                            self.player.toggle_playback();
+                        } else {
                             let prov_id = self.player.stream_provider_id().unwrap_or("spotify");
                             let is_playing = self.stream_controller.active_state.as_ref().map(|s| s.is_playing).unwrap_or(false);
                             if is_playing {
@@ -1102,8 +1186,6 @@ impl App for EclipseApp {
                             } else {
                                 self.stream_controller.resume(prov_id);
                             }
-                        } else {
-                            self.player.toggle_playback();
                         }
                     }
                     tray::TrayAction::Next => {
@@ -1154,6 +1236,9 @@ impl App for EclipseApp {
         // Check if background scanning finished
         if let Ok((total, updated)) = self.scan_rx.try_recv() {
             self.is_scanning = false;
+            let music_roots: Vec<std::path::PathBuf> = self.cfg.music_folders.iter().map(std::path::PathBuf::from).collect();
+            let _ = self.db.relocate_missing_tracks(&music_roots);
+            let _ = self.db.prune_missing_local_tracks(&music_roots);
             self.reload_data();
             self.set_status(&format!("Scan finished: {} files found, {} updated", total, updated));
         }
@@ -1254,6 +1339,30 @@ impl App for EclipseApp {
             );
             ui.painter().rect_filled(top_seam, Rounding::ZERO, SEAM_DARK);
 
+            if let Some(err_msg) = self.db_error_banner.clone() {
+                ui.add_space(4.0);
+                egui::Frame::none()
+                    .inner_margin(egui::Margin::symmetric(14.0, 0.0))
+                    .show(ui, |ui| {
+                        let err_frame = egui::Frame::none()
+                            .fill(Color32::from_rgba_unmultiplied(239, 68, 68, 32))
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(239, 68, 68, 120)))
+                            .rounding(Rounding::same(8.0_f32))
+                            .inner_margin(egui::Margin::symmetric(12.0_f32, 6.0_f32));
+                        err_frame.show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                render_icon(ui, Icon::Info, 14.0, Color32::from_rgb(252, 165, 165));
+                                ui.label(RichText::new(&err_msg).color(Color32::from_rgb(254, 226, 226)).size(12.0));
+                                ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui.small_button("Dismiss").clicked() {
+                                        self.db_error_banner = None;
+                                    }
+                                });
+                            });
+                        });
+                    });
+            }
+
             // Toast / Status Message bar
             if let Some((ref msg, time)) = self.status_msg {
                 if !msg.contains("playing in background") && time.elapsed().as_secs() < 4 {
@@ -1306,8 +1415,8 @@ impl App for EclipseApp {
                                         &self.theme,
                                         self.tracks.len(),
                                         self.playlists.len(),
-                                        self.cfg.streaming.show_spotify,
-                                        self.cfg.streaming.show_youtube_music,
+                                        self.cfg.streaming.enable_streaming && self.cfg.streaming.show_spotify,
+                                        self.cfg.streaming.enable_streaming && self.cfg.streaming.show_youtube_music,
                                     );
                                 },
                             );
@@ -1315,6 +1424,8 @@ impl App for EclipseApp {
 
                                 if sidebar_action.toggle_collapse {
                                     self.sidebar_collapsed = !self.sidebar_collapsed;
+                                    self.cfg.appearance.compact_sidebar = self.sidebar_collapsed;
+                                    let _ = self.cfg.save();
                                 }
                                 if let Some(tab) = sidebar_action.new_tab {
                                     self.navigate_to(tab);
@@ -1363,6 +1474,7 @@ impl App for EclipseApp {
                                     render_home(
                                         ui,
                                         &self.tracks,
+                                        &self.recently_added,
                                         &self.recent_history,
                                         &mut self.player,
                                         &self.theme,
@@ -1425,6 +1537,7 @@ impl App for EclipseApp {
                                         &self.theme,
                                         &self.db,
                                         &mut on_refresh_library,
+                                        self.cfg.library.write_genre_tags_to_files,
                                     );
                                 }
                                 NavTab::Folders => {
@@ -1478,17 +1591,13 @@ impl App for EclipseApp {
                                     );
                                 }
                                 NavTab::RecentlyAdded => {
-                                    let list = self.db.get_smart_recently_added(50).unwrap_or_else(|_| {
-                                        let mut s = self.tracks.clone();
-                                        s.sort_by_key(|a| std::cmp::Reverse(a.id));
-                                        s
-                                    });
+                                    let list = &self.recently_added;
                                     render_songs_view(
                                         ui,
                                         "Recently Added",
                                         "Fresh additions to your music library",
                                         Icon::Sparkle,
-                                        &list,
+                                        list,
                                         &self.search_query,
                                         &mut self.songs_state,
                                         &mut self.player,
@@ -1614,6 +1723,10 @@ impl App for EclipseApp {
                                     );
                                 }
                                 NavTab::Settings => {
+                                    let old_compact = self.cfg.appearance.compact_sidebar;
+                                    let old_spectrum = self.cfg.appearance.show_spectrum_default;
+                                    let old_folders = self.cfg.music_folders.clone();
+                                    let old_write_genre = self.cfg.library.write_genre_tags_to_files;
                                     render_settings(
                                         ui,
                                         &mut self.cfg,
@@ -1624,7 +1737,26 @@ impl App for EclipseApp {
                                         Some(&self.db),
                                         Some(&mut on_refresh_library),
                                     );
+                                    if self.cfg.appearance.compact_sidebar != old_compact {
+                                        self.sidebar_collapsed = self.cfg.appearance.compact_sidebar;
+                                    }
+                                    if self.cfg.appearance.show_spectrum_default != old_spectrum {
+                                        self.player.show_spectrum = self.cfg.appearance.show_spectrum_default;
+                                    }
+                                    if self.cfg.music_folders != old_folders {
+                                        self.sync_watcher_and_downloader_folders();
+                                    }
+                                    if self.cfg.library.write_genre_tags_to_files != old_write_genre {
+                                        self.stream_controller
+                                            .set_write_genre_tags(self.cfg.library.write_genre_tags_to_files);
+                                    }
+                                    if !self.cfg.streaming.enable_streaming
+                                        && matches!(self.current_tab, NavTab::Spotify | NavTab::YouTubeMusic)
+                                    {
+                                        self.current_tab = NavTab::Home;
+                                    }
                                     self.player.apply_audio_settings(&self.cfg.audio);
+                                    self.player.apply_lyrics_settings(&self.cfg.lyrics);
                                 }
                                 NavTab::Spotify => {
                                     render_spotify_view(
@@ -1771,6 +1903,9 @@ impl App for EclipseApp {
 
         // Handle dispatched events
         if on_scan || on_rescan {
+            let music_roots: Vec<std::path::PathBuf> = self.cfg.music_folders.iter().map(std::path::PathBuf::from).collect();
+            let _ = self.db.relocate_missing_tracks(&music_roots);
+            let _ = self.db.prune_missing_local_tracks(&music_roots);
             self.trigger_scan();
         }
 
@@ -1780,6 +1915,10 @@ impl App for EclipseApp {
                 if !self.cfg.music_folders.contains(&s) {
                     self.cfg.music_folders.push(s);
                     let _ = self.cfg.save();
+                    self.sync_watcher_and_downloader_folders();
+                    let music_roots: Vec<std::path::PathBuf> = self.cfg.music_folders.iter().map(std::path::PathBuf::from).collect();
+                    let _ = self.db.relocate_missing_tracks(&music_roots);
+                    let _ = self.db.prune_missing_local_tracks(&music_roots);
                     self.trigger_scan();
                 }
             }
@@ -1792,17 +1931,16 @@ impl App for EclipseApp {
 
         if on_refresh_library {
             self.reload_data();
-            self.player.queue.retain(|t| !t.is_stream());
-            if self.player.playback_source.is_stream() {
-                self.player.engine.stop();
-                self.player.switch_to_local();
-            }
+            self.player.remove_tracks_where(|t| t.is_stream());
         }
 
         if let Some(track_id) = on_toggle_fav {
             if let Ok(new_fav) = self.db.toggle_favorite(track_id) {
                 // Update in memory tracks
                 if let Some(t) = self.tracks.iter_mut().find(|t| t.id == track_id) {
+                    t.favorite = new_fav;
+                }
+                if let Some(t) = self.recently_added.iter_mut().find(|t| t.id == track_id) {
                     t.favorite = new_fav;
                 }
                 if self.player.current_track().is_some() {
@@ -1816,6 +1954,7 @@ impl App for EclipseApp {
         }
 
         if let Some(track) = on_play_track {
+            self.consecutive_stream_failures = 0;
             if !self.check_ghost_track(&track) {
                 if let Some(pos) = self.player.queue.iter().position(|t| t.id == track.id) {
                     self.player.play_index(pos);
@@ -2056,13 +2195,7 @@ mod tests {
     use super::*;
 
     fn open_test_db() -> Database {
-        match Database::open_in_memory() {
-            Ok(db) => db,
-            Err(_) => match Database::open() {
-                Ok(db) => db,
-                Err(_) => std::process::exit(1),
-            },
-        }
+        Database::open_in_memory().expect("open in-memory test db")
     }
 
     #[test]
@@ -2141,6 +2274,7 @@ mod tests {
             tracks: Vec::new(),
             playlists: Vec::new(),
             recent_history: Vec::new(),
+            recently_added: Vec::new(),
             current_tab: NavTab::Home,
             nav_history: vec![NavTab::Home],
             nav_history_idx: 0,
@@ -2177,6 +2311,8 @@ mod tests {
             is_exiting: false,
             ipc_rx,
             last_prefetch_signature: None,
+            db_error_banner: None,
+            consecutive_stream_failures: 0,
         };
 
         // Create a temporary valid WAV file so engine.play() successfully initializes playback
@@ -2251,6 +2387,7 @@ mod tests {
             tracks: Vec::new(),
             playlists: Vec::new(),
             recent_history: Vec::new(),
+            recently_added: Vec::new(),
             current_tab: NavTab::Home,
             nav_history: vec![NavTab::Home],
             nav_history_idx: 0,
@@ -2287,6 +2424,8 @@ mod tests {
             is_exiting: false,
             ipc_rx,
             last_prefetch_signature: None,
+            db_error_banner: None,
+            consecutive_stream_failures: 0,
         };
 
         // 1. Initial state: window visible, not hidden in background, allow_exit false
@@ -2337,6 +2476,7 @@ mod tests {
             tracks: Vec::new(),
             playlists: Vec::new(),
             recent_history: Vec::new(),
+            recently_added: Vec::new(),
             current_tab: NavTab::Home,
             nav_history: vec![NavTab::Home],
             nav_history_idx: 0,
@@ -2373,6 +2513,8 @@ mod tests {
             is_exiting: false,
             ipc_rx,
             last_prefetch_signature: None,
+            db_error_banner: None,
+            consecutive_stream_failures: 0,
         };
 
         assert!(!app.is_cinematic_fullscreen);
@@ -2392,6 +2534,7 @@ mod tests {
             tracks: Vec::new(),
             playlists: Vec::new(),
             recent_history: Vec::new(),
+            recently_added: Vec::new(),
             current_tab: NavTab::Home,
             nav_history: vec![NavTab::Home],
             nav_history_idx: 0,
@@ -2428,6 +2571,8 @@ mod tests {
             is_exiting: false,
             ipc_rx,
             last_prefetch_signature: None,
+            db_error_banner: None,
+            consecutive_stream_failures: 0,
         };
 
         // 1. Initial state is non-fullscreen
@@ -2456,6 +2601,7 @@ mod tests {
             tracks: Vec::new(),
             playlists: Vec::new(),
             recent_history: Vec::new(),
+            recently_added: Vec::new(),
             current_tab: NavTab::Home,
             nav_history: vec![NavTab::Home],
             nav_history_idx: 0,
@@ -2492,6 +2638,8 @@ mod tests {
             is_exiting: false,
             ipc_rx,
             last_prefetch_signature: None,
+            db_error_banner: None,
+            consecutive_stream_failures: 0,
         };
 
         // 1. Initial state is None
@@ -2717,6 +2865,7 @@ mod tests {
             favorite: false,
             has_art: false,
             folder: "C:/music".to_string(),
+            added_at: 0.0,
         }
     }
 
@@ -2743,6 +2892,7 @@ mod tests {
             tracks: vec![track.clone()],
             playlists: Vec::new(),
             recent_history: Vec::new(),
+            recently_added: Vec::new(),
             current_tab: NavTab::Home,
             nav_history: vec![NavTab::Home],
             nav_history_idx: 0,
@@ -2779,6 +2929,8 @@ mod tests {
             is_exiting: false,
             ipc_rx,
             last_prefetch_signature: None,
+            db_error_banner: None,
+            consecutive_stream_failures: 0,
         };
         app.player.queue = vec![track.clone()];
 
@@ -2810,6 +2962,7 @@ mod tests {
             tracks: vec![track.clone()],
             playlists: Vec::new(),
             recent_history: Vec::new(),
+            recently_added: Vec::new(),
             current_tab: NavTab::Home,
             nav_history: vec![NavTab::Home],
             nav_history_idx: 0,
@@ -2846,6 +2999,8 @@ mod tests {
             is_exiting: false,
             ipc_rx,
             last_prefetch_signature: None,
+            db_error_banner: None,
+            consecutive_stream_failures: 0,
         };
 
         let ctx = egui::Context::default();
@@ -2884,6 +3039,7 @@ mod tests {
             tracks: vec![track.clone()],
             playlists: Vec::new(),
             recent_history: Vec::new(),
+            recently_added: Vec::new(),
             current_tab: NavTab::Home,
             nav_history: vec![NavTab::Home],
             nav_history_idx: 0,
@@ -2920,6 +3076,8 @@ mod tests {
             is_exiting: false,
             ipc_rx,
             last_prefetch_signature: None,
+            db_error_banner: None,
+            consecutive_stream_failures: 0,
         };
 
         let ctx = egui::Context::default();
@@ -2958,5 +3116,22 @@ mod tests {
         });
 
         assert!(app.pending_delete_track.is_none(), "Clicking on dark backdrop scrim must dismiss delete modal");
+    }
+
+    #[test]
+    fn test_consecutive_stream_failure_skip_cap() {
+        let mut failures = 0u32;
+        assert!(should_skip_failed_stream(&mut failures, true));
+        assert_eq!(failures, 1);
+        assert!(should_skip_failed_stream(&mut failures, true));
+        assert_eq!(failures, 2);
+        // Reaches MAX_CONSECUTIVE_STREAM_FAILURES (3): stop auto-skipping.
+        assert!(!should_skip_failed_stream(&mut failures, true));
+        assert_eq!(failures, 3);
+
+        // No next track -> never skip even on first failure.
+        let mut single_track_failures = 0u32;
+        assert!(!should_skip_failed_stream(&mut single_track_failures, false));
+        assert_eq!(single_track_failures, 1);
     }
 }

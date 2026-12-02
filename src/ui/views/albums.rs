@@ -302,6 +302,7 @@ mod tests {
                         album_artist: "".into(),
                         play_count: 5,
                         file_size: 1024,
+                        added_at: 0.0,
                     },
                 ];
 

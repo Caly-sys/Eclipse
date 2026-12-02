@@ -721,6 +721,14 @@ impl AudioEngine {
         self.is_paused
     }
 
+    pub fn is_fading_out(&self) -> bool {
+        matches!(self.fade_transition, Some(FadeTransition::FadingOut { .. }))
+    }
+
+    pub fn is_crossfading(&self) -> bool {
+        self.crossfade_sink.is_some()
+    }
+
     pub fn is_finished(&self) -> bool {
         if let Some(ref sink) = self.sink {
             sink.empty() && self.crossfade_sink.is_none()

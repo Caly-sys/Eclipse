@@ -125,10 +125,14 @@ pub fn enrich_video_candidates(
     for chunk in video_ids.chunks(50) {
         let ids_param = chunk.join(",");
         let url = format!(
-            "{YOUTUBE_API_BASE}/videos?part=snippet,contentDetails&id={ids_param}&key={api_key}"
+            "{YOUTUBE_API_BASE}/videos?part=snippet,contentDetails&id={ids_param}"
         );
 
-        if let Ok(resp) = ureq::get(&url).timeout(Duration::from_secs(10)).call() {
+        if let Ok(resp) = ureq::get(&url)
+            .set("X-goog-api-key", api_key)
+            .timeout(Duration::from_secs(10))
+            .call()
+        {
             if let Ok(video_resp) = resp.into_json::<YouTubeVideoListResponse>() {
                 if let Some(items) = video_resp.items {
                     for item in items {
@@ -173,10 +177,14 @@ pub fn search_youtube_alternatives(
     let encoded_query =
         url::form_urlencoded::byte_serialize(trimmed_q.as_bytes()).collect::<String>();
     let url = format!(
-        "{YOUTUBE_API_BASE}/search?part=snippet&type=video&videoCategoryId=10&maxResults={limit}&q={encoded_query}&key={trimmed_key}"
+        "{YOUTUBE_API_BASE}/search?part=snippet&type=video&videoCategoryId=10&maxResults={limit}&q={encoded_query}"
     );
 
-    let resp = match ureq::get(&url).timeout(Duration::from_secs(10)).call() {
+    let resp = match ureq::get(&url)
+        .set("X-goog-api-key", trimmed_key)
+        .timeout(Duration::from_secs(10))
+        .call()
+    {
         Ok(r) => r,
         Err(ureq::Error::Status(code, resp)) => {
             let body = resp.into_string().unwrap_or_default();

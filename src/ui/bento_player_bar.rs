@@ -629,7 +629,7 @@ fn render_dock_seekbar(
 fn render_zone3_controls(
     ui: &mut Ui,
     player: &mut PlayerController,
-    stream_controller: Option<&StreamController>,
+    _stream_controller: Option<&StreamController>,
     palette: &BentoPalette,
     is_inspector_open: bool,
     slider_w: Option<f32>,
@@ -707,7 +707,7 @@ fn render_zone3_controls(
     // 5. Slim Volume Slider (rendered if slider_w is Some, hidden below 820.0px)
     let vol = player.engine.volume();
     if let Some(desired_w) = slider_w {
-        render_dock_volume_slider(ui, vol, desired_w, player, stream_controller, palette);
+        render_dock_volume_slider(ui, vol, desired_w, player, palette);
     }
 
     // 6. Volume Mute Icon Button (always 100% visible)
@@ -734,17 +734,10 @@ fn render_zone3_controls(
         if scroll_y != 0.0 {
             let step = if scroll_y > 0.0 { 0.05 } else { -0.05 };
             let new_vol = (vol + step).clamp(0.0, 1.0);
-            if player.playback_source.is_stream() {
-                if let Some(sc) = stream_controller {
-                    let prov_id = player.stream_provider_id().unwrap_or("spotify");
-                    sc.set_volume(prov_id, new_vol);
-                }
-            } else {
-                if player.engine.is_muted() && new_vol > 0.0 {
-                    player.engine.set_muted(false);
-                }
-                player.engine.set_volume(new_vol);
+            if player.engine.is_muted() && new_vol > 0.0 {
+                player.engine.set_muted(false);
             }
+            player.engine.set_volume(new_vol);
         }
     }
     let vol_btn_color = if is_muted {
@@ -757,18 +750,7 @@ fn render_zone3_controls(
     paint_icon(ui.painter(), vol_icon, Rect::from_center_size(mute_rect.center(), vec2(15.0, 15.0)), vol_btn_color);
     let mute_resp = mute_resp.on_hover_text("Mute / Unmute (M)");
     if mute_resp.clicked() {
-        if player.playback_source.is_stream() {
-            let prov_id = player.stream_provider_id().unwrap_or("spotify");
-            if let Some(sc) = stream_controller {
-                if vol > 0.001 {
-                    sc.set_volume(prov_id, 0.0);
-                } else {
-                    sc.set_volume(prov_id, 1.0);
-                }
-            }
-        } else {
-            player.engine.toggle_mute();
-        }
+        player.engine.toggle_mute();
     }
 }
 
@@ -778,7 +760,6 @@ fn render_dock_volume_slider(
     vol: f32,
     desired_w: f32,
     player: &mut PlayerController,
-    stream_controller: Option<&StreamController>,
     palette: &BentoPalette,
 ) {
     let (rect, resp) = ui.allocate_exact_size(vec2(desired_w, 16.0), egui::Sense::click_and_drag());
@@ -795,17 +776,10 @@ fn render_dock_volume_slider(
         if scroll_y != 0.0 {
             let step = if scroll_y > 0.0 { 0.05 } else { -0.05 };
             let new_vol = (vol + step).clamp(0.0, 1.0);
-            if player.playback_source.is_stream() {
-                if let Some(sc) = stream_controller {
-                    let prov_id = player.stream_provider_id().unwrap_or("spotify");
-                    sc.set_volume(prov_id, new_vol);
-                }
-            } else {
-                if player.engine.is_muted() && new_vol > 0.0 {
-                    player.engine.set_muted(false);
-                }
-                player.engine.set_volume(new_vol);
+            if player.engine.is_muted() && new_vol > 0.0 {
+                player.engine.set_muted(false);
             }
+            player.engine.set_volume(new_vol);
         }
     }
 
@@ -816,17 +790,10 @@ fn render_dock_volume_slider(
     let effective_vol = if is_dragged || resp.clicked() {
         if let Some(pos) = resp.interact_pointer_pos() {
             let ratio = ((pos.x - bar_rect.min.x) / bar_rect.width()).clamp(0.0, 1.0);
-            if player.playback_source.is_stream() {
-                if let Some(sc) = stream_controller {
-                    let prov_id = player.stream_provider_id().unwrap_or("spotify");
-                    sc.set_volume(prov_id, ratio);
-                }
-            } else {
-                if player.engine.is_muted() && ratio > 0.0 {
-                    player.engine.set_muted(false);
-                }
-                player.engine.set_volume(ratio);
+            if player.engine.is_muted() && ratio > 0.0 {
+                player.engine.set_muted(false);
             }
+            player.engine.set_volume(ratio);
             ratio
         } else {
             vol
