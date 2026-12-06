@@ -1,4 +1,7 @@
 /target
+/releases
+/publish
+/dist
 *.exe
 *.old
 *.pdb

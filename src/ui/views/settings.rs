@@ -304,6 +304,7 @@ pub fn render_settings(
     on_theme_changed: &mut bool,
     db: Option<&crate::library::db::Database>,
     on_refresh_library: Option<&mut bool>,
+    updater: Option<&mut crate::updater::UpdaterController>,
 ) {
     let old_cfg = cfg.clone();
     let palette = theme.bento_palette();
@@ -391,7 +392,7 @@ pub fn render_settings(
             // 3. Tab Contents
             match current_tab {
                 SettingsTab::Appearance => {
-                    render_appearance_tab(ui, cfg, theme, on_theme_changed);
+                    render_appearance_tab(ui, cfg, theme, on_theme_changed, updater);
                 }
                 SettingsTab::Audio => {
                     render_audio_tab(ui, cfg, theme);
@@ -425,6 +426,7 @@ fn render_appearance_tab(
     cfg: &mut AppConfig,
     theme: &Theme,
     on_theme_changed: &mut bool,
+    updater: Option<&mut crate::updater::UpdaterController>,
 ) {
     section_header(ui, "PALETTE & GLASS", theme);
 
@@ -564,6 +566,84 @@ fn render_appearance_tab(
             pill_toggle_switch(ui, &mut cfg.appearance.show_spectrum_default, theme);
         },
     );
+
+    section_header(ui, "UPDATES", theme);
+
+    setting_row_card(
+        ui,
+        theme,
+        "Check for updates on startup",
+        "Silently check GitHub Releases for new Eclipse versions when launching.",
+        |ui| {
+            pill_toggle_switch(ui, &mut cfg.check_for_updates_on_startup, theme);
+        },
+    );
+
+    if let Some(upd) = updater {
+        let mode_label = upd.mode.label();
+        let status_line = match &upd.state {
+            crate::updater::UpdateState::Idle => {
+                format!("Current version: v{}", crate::updater::CURRENT_VERSION)
+            }
+            crate::updater::UpdateState::Checking => {
+                format!("v{} — Checking for updates...", crate::updater::CURRENT_VERSION)
+            }
+            crate::updater::UpdateState::UpToDate => {
+                format!("v{} — Up to date", crate::updater::CURRENT_VERSION)
+            }
+            crate::updater::UpdateState::UpdateAvailable { version, .. } => {
+                format!("v{} — Update v{version} available", crate::updater::CURRENT_VERSION)
+            }
+            crate::updater::UpdateState::Downloading { version, progress_pct } => {
+                format!("Downloading v{version} ({progress_pct}%)...")
+            }
+            crate::updater::UpdateState::Verifying { version } => {
+                format!("Verifying v{version} checksum...")
+            }
+            crate::updater::UpdateState::ReadyToRestart { version, .. } => {
+                format!("Update v{version} ready to install")
+            }
+            crate::updater::UpdateState::Error(err) => {
+                format!("v{} — {err}", crate::updater::CURRENT_VERSION)
+            }
+        };
+        let is_checking = matches!(upd.state, crate::updater::UpdateState::Checking);
+        let has_actionable_update = matches!(
+            upd.state,
+            crate::updater::UpdateState::UpdateAvailable { .. }
+                | crate::updater::UpdateState::Downloading { .. }
+                | crate::updater::UpdateState::Verifying { .. }
+                | crate::updater::UpdateState::ReadyToRestart { .. }
+        );
+        setting_row_card(ui, theme, "Software updates", &status_line, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
+                let btn_label = if has_actionable_update {
+                    "View Update"
+                } else if is_checking {
+                    "Checking..."
+                } else {
+                    "Check for Updates"
+                };
+                if ui
+                    .add_enabled_ui(!is_checking, |ui| {
+                        dark_pill_button(ui, btn_label, Some(Icon::Refresh))
+                    })
+                    .inner
+                    .clicked()
+                {
+                    if has_actionable_update {
+                        upd.show_modal = true;
+                        upd.modal_opened_frame = Some(ui.ctx().cumulative_pass_nr());
+                    } else {
+                        upd.check_for_updates(Some(ui.ctx().clone()), false);
+                    }
+                }
+                let palette = theme.bento_palette();
+                pill_badge(ui, mode_label, palette.bg_sidebar, palette.text_secondary);
+            });
+        });
+    }
 
     // 6. Quit Application
     setting_row_card(
@@ -1328,6 +1408,7 @@ mod tests {
                     &mut on_theme_changed,
                     None,
                     None,
+                    None,
                 );
             });
         });
@@ -1355,6 +1436,7 @@ mod tests {
                         &mut on_rescan,
                         &mut on_add_folder,
                         &mut on_theme_changed,
+                        None,
                         None,
                         None,
                     );

@@ -2,7 +2,7 @@
 
 **Music, in the dark.** A local-first music player for Windows, written in Rust, with a dark purple interface built on [egui](https://github.com/emilk/egui).
 
-[![Release](https://img.shields.io/badge/release-v1.2.7-7c3aed?style=flat-square)](https://github.com/Caly-sys/Eclipse/releases/tag/v1.2.7)
+[![Release](https://img.shields.io/badge/release-v1.2.8-7c3aed?style=flat-square)](https://github.com/Caly-sys/Eclipse/releases/tag/v1.2.8)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-3b82f6?style=flat-square)](https://github.com/Caly-sys/Eclipse/releases)
 [![Rust](https://img.shields.io/badge/rust-1.88%2B-ea580c?style=flat-square)](https://www.rust-lang.org)
 [![License](https://img.shields.io/badge/license-MIT-10b981?style=flat-square)](LICENSE)
@@ -38,6 +38,9 @@
 - Stream unmatched tracks via local audio cache, or download them as M4A or MP3
 - Search YouTube Music with your own API key
 
+### Updates
+- Built-in dual-mode auto-updater: Velopack delta updates when installed, or SHA-256-verified self-updates when run standalone
+
 ## Screenshots
 
 | Now Playing | Fullscreen |
@@ -52,20 +55,14 @@
 
 ## Install
 
-1. Download `eclipse.exe` or the zip from [Releases](https://github.com/Caly-sys/Eclipse/releases).
-2. Put it in any folder and run it. There is no installer.
+Choose either distribution from [Releases](https://github.com/Caly-sys/Eclipse/releases):
+
+- **Installer (recommended):** Download and run `Eclipse-win-Setup.exe` for desktop/Start Menu integration and automatic delta updates via Velopack.
+- **Standalone (portable):** Download `Eclipse-windows-x86_64-standalone.exe`, place it in any writable folder, and run it. Built-in self-updates verify the download against `SHA256SUMS.txt` before swapping the executable.
 
 The binary isn't code-signed, so Windows SmartScreen may warn you on first launch. Choose **More info**, then **Run anyway**.
 
-<details>
-<summary>SHA-256 checksums for v1.2.7</summary>
-
-| File | SHA-256 |
-|---|---|
-| `eclipse.exe` | `297F681AF8F80A2EA87EE22F5E30412943F8E4C20988B1455D259D4D7DA91CF2` |
-| `eclipse-v1.2.7-windows-x64.zip` | `C4DA0CD7DCC22FDABFF93C77F79E07018FF0E6A6D1B803F8D9A1FE132BB1B1B5` |
-
-</details>
+Verify standalone downloads against the `SHA256SUMS.txt` checksum manifest attached to each GitHub Release.
 
 ### Optional: streaming and downloads
 
@@ -145,6 +142,7 @@ Eclipse has no telemetry. It connects to these services for the features shown:
 | iTunes Search and Deezer | Missing genres and cover art |
 | Spotify | Imported link details and cover art |
 | YouTube and Google APIs | Search, matching, streaming and downloads |
+| GitHub Releases | Update checks and downloads |
 
 ## Build from source
 
@@ -167,6 +165,7 @@ src/
 ├── library/     SQLite database, scanner, folder watcher, metadata lookup
 ├── lyrics/      LRC parser and LRCLIB client
 ├── streams/     Spotify import, YouTube matching, downloads
+├── updater.rs   Dual-mode auto-updater (Velopack + standalone)
 └── ui/          egui views, themes, mini-player, tray
 ```
 

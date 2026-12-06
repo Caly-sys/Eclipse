@@ -19,6 +19,8 @@ pub fn render_titlebar(
     on_close: &mut bool,
     active_downloads: usize,
     show_downloads: &mut bool,
+    update_badge: Option<&str>,
+    on_open_update: &mut bool,
 ) {
     let titlebar_height = 36.0;
     let titlebar_rect = {
@@ -272,13 +274,49 @@ pub fn render_titlebar(
             if dl_resp.clicked() {
                 *show_downloads = !*show_downloads;
             }
+
+            if let Some(badge_text) = update_badge {
+                ui.add_space(6.0);
+                let font_id = egui::FontId::proportional(11.5);
+                let galley = ui
+                    .painter()
+                    .layout_no_wrap(badge_text.to_string(), font_id, theme.accent);
+                let pill_w = (galley.size().x + 36.0).max(96.0);
+                let (upd_rect, upd_resp) = ui.allocate_exact_size(vec2(pill_w, 24.0), egui::Sense::click());
+                let upd_bg = if upd_resp.hovered() {
+                    BG_CARD_HOVER
+                } else {
+                    ACCENT_SOFT
+                };
+                ui.painter().rect_filled(upd_rect, Rounding::same(8.0), upd_bg);
+
+                let upd_icon_rect = Rect::from_center_size(
+                    egui::pos2(upd_rect.min.x + 14.0, upd_rect.center().y),
+                    vec2(12.0, 12.0),
+                );
+                paint_icon(ui.painter(), Icon::Download, upd_icon_rect, theme.accent);
+
+                let text_pos = egui::pos2(
+                    upd_rect.min.x + 26.0,
+                    upd_rect.center().y - galley.size().y / 2.0,
+                );
+                ui.painter().galley(text_pos, galley, theme.accent);
+
+                if upd_resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if upd_resp.clicked() {
+                    *on_open_update = true;
+                }
+            }
         });
     });
 
     // Center Column: Centered Pill Search Bar (max-width: 380px)
     let search_max_w = 380.0_f32;
     let available_w = titlebar_rect.width();
-    let search_w = search_max_w.min((available_w - 550.0).max(150.0));
+    let badge_reserve = if update_badge.is_some() { 130.0 } else { 0.0 };
+    let search_w = search_max_w.min((available_w - 550.0 - badge_reserve).max(140.0));
     let search_rect = Rect::from_center_size(
         egui::pos2(titlebar_rect.center().x, titlebar_rect.center().y),
         vec2(search_w, 28.0),
@@ -353,6 +391,7 @@ mod tests {
                 let mut on_close = false;
 
                 let mut show_downloads = false;
+                let mut on_open_update = false;
 
                 render_titlebar(
                     ui,
@@ -367,6 +406,8 @@ mod tests {
                     &mut on_close,
                     0,
                     &mut show_downloads,
+                    Some("Update v1.2.8"),
+                    &mut on_open_update,
                 );
             });
         });

@@ -287,6 +287,7 @@ pub struct AppConfig {
     pub lyrics_offset_ms: i64,
     pub glass_opacity: f32,
     pub scan_on_startup: bool,
+    pub check_for_updates_on_startup: bool,
     pub resume_session: bool,
     pub last_played_track_id: Option<i64>,
     pub last_played_position_secs: f64,
@@ -342,6 +343,7 @@ impl Default for AppConfig {
             lyrics_offset_ms: 0,
             glass_opacity,
             scan_on_startup,
+            check_for_updates_on_startup: true,
             resume_session: true,
             last_played_track_id: None,
             last_played_position_secs: 0.0,
@@ -663,6 +665,7 @@ mod tests {
         assert_eq!(cfg.lyrics_offset_ms, 0);
         assert!((cfg.glass_opacity - 0.85).abs() < 1e-6);
         assert!(cfg.scan_on_startup);
+        assert!(cfg.check_for_updates_on_startup);
         assert!(cfg.resume_session);
 
         // Sub-structs
@@ -849,6 +852,7 @@ mod tests {
         assert!(!decoded.queue_is_shuffled);
         assert_eq!(decoded.queue_pos, 0);
         assert!(decoded.user_queue.is_empty());
+        assert!(decoded.check_for_updates_on_startup);
     }
 
     #[test]

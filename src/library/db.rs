@@ -169,6 +169,11 @@ impl Database {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    pub fn checkpoint(&self) {
+        let conn = self.lock_conn();
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    }
+
     pub fn upsert_tracks_batch(&self, tracks: &[Track]) -> Result<usize> {
         if tracks.is_empty() {
             return Ok(0);

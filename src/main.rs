@@ -6,15 +6,27 @@ pub mod library;
 pub mod lyrics;
 pub mod streams;
 pub mod ui;
+pub mod updater;
 
 use eframe::egui::vec2;
 use std::sync::Arc;
 use ui::EclipseApp;
 
 fn main() -> eframe::Result<()> {
+    #[cfg(windows)]
+    velopack::VelopackApp::build().run();
+
     // 0. Single-instance IPC check: If another instance of Eclipse is already running,
     // tell it to show itself and bring its window to the front, then exit this process immediately.
-    if let Ok(mut stream) = std::net::TcpStream::connect("127.0.0.1:49281") {
+    let is_restarted = std::env::args().any(|a| a == "--restarted");
+    if is_restarted {
+        for _ in 0..40 {
+            if std::net::TcpStream::connect("127.0.0.1:49281").is_err() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    } else if let Ok(mut stream) = std::net::TcpStream::connect("127.0.0.1:49281") {
         use std::io::Write;
         let _ = stream.write_all(b"SHOW\n");
         let _ = stream.flush();

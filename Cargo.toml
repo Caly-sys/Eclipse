@@ -1,6 +1,6 @@
 [package]
 name = "eclipse"
-version = "1.2.7"
+version = "1.2.8"
 edition = "2021"
 description = "Eclipse — music, in the dark. A local-first lossless music player rewritten in Rust."
 authors = ["sadult", "Hype AMD"]
@@ -26,6 +26,8 @@ keyring = { version = "3.1", features = ["windows-native"] }
 webbrowser = "1.0"
 url = "2.5"
 sha2 = "0.10"
+semver = "1.0"
+self-replace = "1.5"
 base64 = "0.22"
 wry = "0.47"
 tao = "0.30"
@@ -34,6 +36,7 @@ lindera = { version = "6.2", features = ["embed-ipadic"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.52", features = ["Win32_UI_WindowsAndMessaging", "Win32_Foundation"] }
+velopack = "1.2.161"
 
 [target.'cfg(windows)'.build-dependencies]
 winres = "0.1"

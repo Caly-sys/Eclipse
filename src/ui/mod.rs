@@ -87,6 +87,7 @@ pub struct EclipseApp {
     last_active_track_id: Option<i64>,
     pub track_context_menu: Option<TrackContextMenuState>,
     pub pending_delete_track: Option<crate::library::model::Track>,
+    pub pending_delete_opened_frame: Option<u64>,
     pub library_watcher: Option<crate::library::LibraryWatcher>,
     pub tray_manager: Option<tray::TrayManager>,
     pub is_window_visible: bool,
@@ -99,6 +100,7 @@ pub struct EclipseApp {
     pub last_prefetch_signature: Option<String>,
     pub db_error_banner: Option<String>,
     pub consecutive_stream_failures: u32,
+    pub updater: crate::updater::UpdaterController,
 }
 
 const MAX_CONSECUTIVE_STREAM_FAILURES: u32 = 3;
@@ -183,6 +185,11 @@ impl EclipseApp {
         let _ = db.prune_missing_local_tracks(&music_roots);
         let compact_sidebar = cfg.appearance.compact_sidebar;
 
+        let mut updater = crate::updater::UpdaterController::new();
+        if cfg.check_for_updates_on_startup {
+            updater.check_for_updates(Some(cc.egui_ctx.clone()), true);
+        }
+
         let mut app = Self {
             cfg,
             theme,
@@ -218,6 +225,7 @@ impl EclipseApp {
             last_active_track_id: None,
             track_context_menu: None,
             pending_delete_track: None,
+            pending_delete_opened_frame: None,
             library_watcher,
             tray_manager,
             is_window_visible: true,
@@ -230,6 +238,7 @@ impl EclipseApp {
             last_prefetch_signature: None,
             db_error_banner,
             consecutive_stream_failures: 0,
+            updater,
         };
 
         app.reload_data();
@@ -405,16 +414,25 @@ impl EclipseApp {
         self.status_msg = Some((msg.to_string(), Instant::now()));
     }
 
+    fn remove_track_from_state(&mut self, track_id: i64) {
+        let _ = self.db.delete_track(track_id);
+        self.tracks.retain(|t| t.id != track_id);
+        self.player.remove_track_by_id(track_id);
+        if self.songs_state.selected_track_id == Some(track_id) {
+            self.songs_state.selected_track_id = None;
+        }
+        if self.playlists_state.selected_track_id == Some(track_id) {
+            self.playlists_state.selected_track_id = None;
+        }
+        self.reload_data();
+    }
+
     /// Checks if the given track is a local file that has been deleted from disk.
     /// If missing, transactionally removes it from database, local state, and queue,
     /// emits a notification toast, and returns true.
     pub fn check_ghost_track(&mut self, track: &Track) -> bool {
         if !track.is_stream() && !std::path::Path::new(&track.path).exists() {
-            let track_id = track.id;
-            let _ = self.db.delete_track(track_id);
-            self.tracks.retain(|t| t.id != track_id);
-            self.player.remove_track_by_id(track_id);
-            self.reload_data();
+            self.remove_track_from_state(track.id);
             self.set_status("Track removed (file missing on disk)");
             true
         } else {
@@ -427,15 +445,22 @@ impl EclipseApp {
     /// render sequentially inside one full-screen `Area` so the dialog is never dimmed or covered.
     pub fn render_delete_confirmation_modal(&mut self, ctx: &egui::Context) {
         let Some(track) = self.pending_delete_track.clone() else {
+            self.pending_delete_opened_frame = None;
             return;
         };
+
+        // Ignore dismissal inputs on the same frame the modal was opened (e.g. the context-menu click).
+        let allow_dismiss = self
+            .pending_delete_opened_frame
+            .map_or(true, |opened_frame| ctx.cumulative_pass_nr() > opened_frame);
 
         let screen_rect = ctx.screen_rect();
         let palette = self.theme.bento_palette();
 
         // Pressing Escape cancels immediately
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if allow_dismiss && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.pending_delete_track = None;
+            self.pending_delete_opened_frame = None;
             return;
         }
 
@@ -610,27 +635,29 @@ impl EclipseApp {
                 });
 
                 // Clicking anywhere on the backdrop outside the card cancels
-                let backdrop_clicked = bg_resp.clicked() || ctx.input(|i| i.pointer.any_click());
-                if backdrop_clicked {
-                    let clicked_outside = ctx.input(|i| i.pointer.interact_pos().or(i.pointer.latest_pos()))
-                        .is_some_and(|pos| !card_content_rect.contains(pos));
-                    if clicked_outside {
-                        close_modal = true;
+                if allow_dismiss {
+                    let backdrop_clicked = bg_resp.clicked() || ctx.input(|i| i.pointer.any_click());
+                    if backdrop_clicked {
+                        let clicked_outside = ctx.input(|i| i.pointer.interact_pos().or(i.pointer.latest_pos()))
+                            .is_some_and(|pos| !card_content_rect.contains(pos));
+                        if clicked_outside {
+                            close_modal = true;
+                        }
                     }
                 }
             });
 
         if close_modal {
             self.pending_delete_track = None;
+            self.pending_delete_opened_frame = None;
         } else if action_remove_library {
             let track_id = track.id;
             let title = track.display_title().to_string();
-            let _ = self.db.delete_track(track_id);
-            self.tracks.retain(|t| t.id != track_id);
-            self.player.remove_track_by_id(track_id);
-            self.reload_data();
+            self.remove_track_from_state(track_id);
             self.set_status(&format!("Removed '{}' from library", title));
             self.pending_delete_track = None;
+            self.pending_delete_opened_frame = None;
+            ctx.request_repaint();
         } else if action_recycle_bin {
             let track_id = track.id;
             let title = track.display_title().to_string();
@@ -641,17 +668,450 @@ impl EclipseApp {
 
             match crate::ui::file_ops::move_to_recycle_bin(std::path::Path::new(&track.path)) {
                 Ok(()) => {
-                    let _ = self.db.delete_track(track_id);
-                    self.tracks.retain(|t| t.id != track_id);
-                    self.player.remove_track_by_id(track_id);
-                    self.reload_data();
+                    self.remove_track_from_state(track_id);
                     self.set_status(&format!("Moved '{}' to Recycle Bin", title));
+                    ctx.request_repaint();
                 }
                 Err(e) => {
                     self.set_status(&format!("Recycle Bin error: {}", e));
                 }
             }
             self.pending_delete_track = None;
+            self.pending_delete_opened_frame = None;
+        }
+    }
+
+    /// Renders the software update modal on `Order::Foreground` inside a single full-screen `Area`.
+    pub fn render_update_modal(&mut self, ctx: &egui::Context) {
+        use crate::updater::{format_bytes, UpdateState, CURRENT_VERSION};
+
+        if !self.updater.show_modal {
+            self.updater.modal_opened_frame = None;
+            return;
+        }
+
+        let allow_dismiss = self
+            .updater
+            .modal_opened_frame
+            .is_none_or(|opened_frame| ctx.cumulative_pass_nr() > opened_frame);
+
+        let screen_rect = ctx.screen_rect();
+        let palette = self.theme.bento_palette();
+
+        if allow_dismiss && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.updater.show_modal = false;
+            self.updater.modal_opened_frame = None;
+            return;
+        }
+
+        let state_snapshot = self.updater.state.clone();
+        let mode_label = self.updater.mode.label();
+        let mut close_modal = false;
+        let mut start_download = false;
+        let mut install_and_restart = false;
+        let mut open_release_page = false;
+        let mut retry_check = false;
+
+        egui::Area::new(egui::Id::new("software_update_modal_area"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen_rect.min)
+            .interactable(true)
+            .show(ctx, |ui| {
+                let bg_resp = ui.allocate_rect(screen_rect, egui::Sense::click());
+                ui.painter().rect_filled(screen_rect, Rounding::ZERO, Color32::from_black_alpha(155));
+
+                let card_w = 460.0_f32.min(screen_rect.width() - 32.0).max(300.0_f32);
+                let card_x = screen_rect.min.x + (screen_rect.width() - card_w) * 0.5_f32;
+                let card_y = screen_rect.min.y + ((screen_rect.height() - 320.0_f32) * 0.38_f32).max(16.0_f32);
+                let card_rect = Rect::from_min_size(pos2(card_x, card_y), vec2(card_w, screen_rect.height() - card_y));
+
+                let card_bg = Color32::from_rgb(palette.bg_card.r(), palette.bg_card.g(), palette.bg_card.b());
+                let border_stroke = Stroke::new(1.0_f32, Color32::from_white_alpha(28));
+                let card_shadow = egui::epaint::Shadow {
+                    offset: vec2(0.0, 10.0),
+                    blur: 24.0,
+                    spread: 0.0,
+                    color: Color32::from_black_alpha(140),
+                };
+                let card_frame = egui::Frame::none()
+                    .fill(card_bg)
+                    .stroke(border_stroke)
+                    .rounding(Rounding::same(12.0_f32))
+                    .shadow(card_shadow)
+                    .inner_margin(egui::Margin::symmetric(24.0_f32, 20.0_f32));
+
+                let mut card_content_rect = Rect::ZERO;
+
+                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(card_rect), |card_ui| {
+                    let frame_resp = card_frame.show(card_ui, |ui| {
+                        ui.set_width(card_w - 48.0_f32);
+                        ui.spacing_mut().item_spacing = vec2(0.0, 12.0);
+
+                        // Header row
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(10.0, 0.0);
+                            render_icon(ui, Icon::Download, 20.0_f32, palette.accent);
+                            ui.label(
+                                RichText::new("Software Update")
+                                    .size(16.0_f32)
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            );
+                            ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                                crate::ui::components::pill_badge(
+                                    ui,
+                                    mode_label,
+                                    palette.bg_sidebar,
+                                    palette.text_secondary,
+                                );
+                            });
+                        });
+
+                        match &state_snapshot {
+                            UpdateState::UpdateAvailable {
+                                version,
+                                notes,
+                                size_bytes,
+                                can_self_replace,
+                                ..
+                            } => {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!("v{CURRENT_VERSION} -> v{version}"))
+                                            .size(13.5_f32)
+                                            .strong()
+                                            .color(palette.accent),
+                                    );
+                                    if let Some(bytes) = size_bytes {
+                                        ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                                            ui.label(
+                                                RichText::new(format_bytes(*bytes))
+                                                    .size(12.0_f32)
+                                                    .color(palette.text_muted),
+                                            );
+                                        });
+                                    }
+                                });
+
+                                let preview_bg = Color32::from_rgb(palette.bg_bar.r(), palette.bg_bar.g(), palette.bg_bar.b());
+                                egui::Frame::none()
+                                    .fill(preview_bg)
+                                    .stroke(Stroke::new(1.0_f32, palette.seam))
+                                    .rounding(Rounding::same(8.0_f32))
+                                    .inner_margin(egui::Margin::same(12.0_f32))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        egui::ScrollArea::vertical()
+                                            .id_salt("update_notes_scroll")
+                                            .max_height(150.0)
+                                            .show(ui, |ui| {
+                                                let body = if notes.trim().is_empty() {
+                                                    "No release notes provided."
+                                                } else {
+                                                    notes.trim()
+                                                };
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(body)
+                                                            .size(12.0_f32)
+                                                            .color(palette.text_secondary),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                            });
+                                    });
+
+                                if !can_self_replace {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(
+                                                "This folder is read-only (e.g., Program Files). Open the release page to download manually.",
+                                            )
+                                            .size(12.0_f32)
+                                            .color(Color32::from_rgb(251, 191, 36)),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    let later_btn = egui::Button::new(
+                                        RichText::new("Later")
+                                            .size(12.5_f32)
+                                            .color(palette.text_primary),
+                                    )
+                                    .fill(Color32::TRANSPARENT)
+                                    .stroke(Stroke::new(1.0_f32, palette.seam))
+                                    .rounding(Rounding::same(8.0_f32))
+                                    .min_size(vec2(72.0_f32, 32.0_f32));
+                                    if ui.add(later_btn).clicked() {
+                                        close_modal = true;
+                                    }
+
+                                    ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                                        let primary_label = if *can_self_replace {
+                                            "Download Update"
+                                        } else {
+                                            "Open Release Page"
+                                        };
+                                        let primary_btn = egui::Button::new(
+                                            RichText::new(primary_label)
+                                                .size(12.5_f32)
+                                                .strong()
+                                                .color(Color32::from_rgb(16, 18, 22)),
+                                        )
+                                        .fill(palette.accent)
+                                        .stroke(Stroke::NONE)
+                                        .rounding(Rounding::same(8.0_f32))
+                                        .min_size(vec2(140.0_f32, 32.0_f32));
+                                        if ui.add(primary_btn).clicked() {
+                                            if *can_self_replace {
+                                                start_download = true;
+                                            } else {
+                                                open_release_page = true;
+                                            }
+                                        }
+                                    });
+                                });
+                            }
+                            UpdateState::Downloading { version, progress_pct } => {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!("Downloading Eclipse v{version}..."))
+                                            .size(13.0_f32)
+                                            .color(palette.text_primary),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                                        ui.label(
+                                            RichText::new(format!("{progress_pct}%"))
+                                                .size(12.5_f32)
+                                                .monospace()
+                                                .color(palette.accent),
+                                        );
+                                    });
+                                });
+
+                                let bar_w = ui.available_width();
+                                let (bar_rect, _) = ui.allocate_exact_size(vec2(bar_w, 8.0_f32), egui::Sense::hover());
+                                let track_bg = Color32::from_rgb(palette.bg_bar.r(), palette.bg_bar.g(), palette.bg_bar.b());
+                                ui.painter().rect_filled(bar_rect, Rounding::same(4.0_f32), track_bg);
+                                let fill_w = bar_rect.width() * ((*progress_pct as f32) / 100.0_f32);
+                                if fill_w > 0.0 {
+                                    let fill_rect = Rect::from_min_size(bar_rect.min, vec2(fill_w, bar_rect.height()));
+                                    ui.painter().rect_filled(fill_rect, Rounding::same(4.0_f32), palette.accent);
+                                }
+
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    let hide_btn = egui::Button::new(
+                                        RichText::new("Later")
+                                            .size(12.5_f32)
+                                            .color(palette.text_primary),
+                                    )
+                                    .fill(Color32::TRANSPARENT)
+                                    .stroke(Stroke::new(1.0_f32, palette.seam))
+                                    .rounding(Rounding::same(8.0_f32))
+                                    .min_size(vec2(72.0_f32, 32.0_f32));
+                                    if ui.add(hide_btn).clicked() {
+                                        close_modal = true;
+                                    }
+                                });
+                            }
+                            UpdateState::Verifying { version } => {
+                                ui.label(
+                                    RichText::new(format!("Verifying SHA-256 checksum for v{version}..."))
+                                        .size(13.0_f32)
+                                        .color(palette.text_secondary),
+                                );
+                            }
+                            UpdateState::ReadyToRestart { version, mode } => {
+                                ui.label(
+                                    RichText::new(format!("Eclipse v{version} is verified and ready to install."))
+                                        .size(13.5_f32)
+                                        .strong()
+                                        .color(palette.text_primary),
+                                );
+                                let detail = match mode {
+                                    crate::updater::InstallMode::Velopack => {
+                                        "Eclipse will close, apply the update package, and relaunch automatically."
+                                    }
+                                    crate::updater::InstallMode::Standalone => {
+                                        "Eclipse will replace its executable and relaunch automatically."
+                                    }
+                                };
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(detail)
+                                            .size(12.0_f32)
+                                            .color(palette.text_secondary),
+                                    )
+                                    .wrap(),
+                                );
+
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    let later_btn = egui::Button::new(
+                                        RichText::new("Later")
+                                            .size(12.5_f32)
+                                            .color(palette.text_primary),
+                                    )
+                                    .fill(Color32::TRANSPARENT)
+                                    .stroke(Stroke::new(1.0_f32, palette.seam))
+                                    .rounding(Rounding::same(8.0_f32))
+                                    .min_size(vec2(72.0_f32, 32.0_f32));
+                                    if ui.add(later_btn).clicked() {
+                                        close_modal = true;
+                                    }
+
+                                    ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                                        let restart_btn = egui::Button::new(
+                                            RichText::new("Install & Restart")
+                                                .size(12.5_f32)
+                                                .strong()
+                                                .color(Color32::from_rgb(16, 18, 22)),
+                                        )
+                                        .fill(palette.accent)
+                                        .stroke(Stroke::NONE)
+                                        .rounding(Rounding::same(8.0_f32))
+                                        .min_size(vec2(140.0_f32, 32.0_f32));
+                                        if ui.add(restart_btn).clicked() {
+                                            install_and_restart = true;
+                                        }
+                                    });
+                                });
+                            }
+                            UpdateState::Error(err) => {
+                                egui::Frame::none()
+                                    .fill(Color32::from_rgba_unmultiplied(239, 68, 68, 28))
+                                    .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(239, 68, 68, 110)))
+                                    .rounding(Rounding::same(8.0_f32))
+                                    .inner_margin(egui::Margin::same(12.0_f32))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(err)
+                                                    .size(12.0_f32)
+                                                    .color(Color32::from_rgb(254, 202, 202)),
+                                            )
+                                            .wrap(),
+                                        );
+                                    });
+
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    let close_btn = egui::Button::new(
+                                        RichText::new("Close")
+                                            .size(12.5_f32)
+                                            .color(palette.text_primary),
+                                    )
+                                    .fill(Color32::TRANSPARENT)
+                                    .stroke(Stroke::new(1.0_f32, palette.seam))
+                                    .rounding(Rounding::same(8.0_f32))
+                                    .min_size(vec2(72.0_f32, 32.0_f32));
+                                    if ui.add(close_btn).clicked() {
+                                        close_modal = true;
+                                    }
+
+                                    ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                                        let retry_btn = egui::Button::new(
+                                            RichText::new("Retry")
+                                                .size(12.5_f32)
+                                                .strong()
+                                                .color(Color32::from_rgb(16, 18, 22)),
+                                        )
+                                        .fill(palette.accent)
+                                        .stroke(Stroke::NONE)
+                                        .rounding(Rounding::same(8.0_f32))
+                                        .min_size(vec2(84.0_f32, 32.0_f32));
+                                        if ui.add(retry_btn).clicked() {
+                                            retry_check = true;
+                                        }
+
+                                        ui.add_space(8.0);
+
+                                        let page_btn = egui::Button::new(
+                                            RichText::new("Open Release Page")
+                                                .size(12.0_f32)
+                                                .color(palette.text_secondary),
+                                        )
+                                        .fill(palette.bg_card_hover)
+                                        .stroke(Stroke::new(1.0_f32, palette.seam))
+                                        .rounding(Rounding::same(8.0_f32))
+                                        .min_size(vec2(130.0_f32, 32.0_f32));
+                                        if ui.add(page_btn).clicked() {
+                                            open_release_page = true;
+                                        }
+                                    });
+                                });
+                            }
+                            UpdateState::Checking | UpdateState::UpToDate | UpdateState::Idle => {
+                                let msg = match &state_snapshot {
+                                    UpdateState::Checking => "Checking for updates...",
+                                    UpdateState::UpToDate => "Eclipse is up to date.",
+                                    _ => "Ready to check for updates.",
+                                };
+                                ui.label(RichText::new(msg).size(13.0_f32).color(palette.text_secondary));
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    let close_btn = egui::Button::new(
+                                        RichText::new("Close")
+                                            .size(12.5_f32)
+                                            .color(palette.text_primary),
+                                    )
+                                    .fill(Color32::TRANSPARENT)
+                                    .stroke(Stroke::new(1.0_f32, palette.seam))
+                                    .rounding(Rounding::same(8.0_f32))
+                                    .min_size(vec2(72.0_f32, 32.0_f32));
+                                    if ui.add(close_btn).clicked() {
+                                        close_modal = true;
+                                    }
+                                });
+                            }
+                        }
+                    });
+                    card_content_rect = frame_resp.response.rect;
+                });
+
+                if allow_dismiss {
+                    let backdrop_clicked = bg_resp.clicked() || ctx.input(|i| i.pointer.any_click());
+                    if backdrop_clicked {
+                        let clicked_outside = ctx
+                            .input(|i| i.pointer.interact_pos().or(i.pointer.latest_pos()))
+                            .is_some_and(|pos| !card_content_rect.contains(pos));
+                        if clicked_outside {
+                            close_modal = true;
+                        }
+                    }
+                }
+            });
+
+        if close_modal {
+            self.updater.show_modal = false;
+            self.updater.modal_opened_frame = None;
+        } else if start_download {
+            self.updater.start_download(Some(ctx.clone()));
+        } else if open_release_page {
+            self.updater.open_release_page();
+        } else if retry_check {
+            self.updater.check_for_updates(Some(ctx.clone()), false);
+        } else if install_and_restart {
+            self.player.engine.stop();
+            self.allow_exit = true;
+            self.is_exiting = true;
+            self.on_exit(None);
+            self.db.checkpoint();
+            self.tray_manager = None;
+            self.library_watcher = None;
+            match self.updater.apply_and_restart() {
+                Ok(()) => std::process::exit(0),
+                Err(err) => {
+                    self.allow_exit = false;
+                    self.is_exiting = false;
+                    self.updater.state = UpdateState::Error(err);
+                }
+            }
         }
     }
 }
@@ -879,9 +1339,14 @@ impl App for EclipseApp {
         let resize_state = handle_frameless_resize(
             ctx,
             self.is_cinematic_fullscreen,
-            self.pending_delete_track.is_some(),
+            self.pending_delete_track.is_some() || self.updater.show_modal,
         );
         apply_bento_visuals(ctx, &palette);
+
+        self.updater.poll();
+        if self.updater.is_busy() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
 
         // Live filesystem change monitoring: prune missing and incrementally index new/modified files
         if let Some(ref watcher) = self.library_watcher {
@@ -1316,6 +1781,8 @@ impl App for EclipseApp {
                         let search_rect_id = ui.id().with("titlebar_search_rect_cache");
                         ui.data_mut(|d| d.insert_temp(search_rect_id, Rect::EVERYTHING));
                     }
+                    let update_badge = self.updater.badge_label();
+                    let mut on_open_update = false;
                     titlebar::render_titlebar(
                         ui,
                         &self.theme,
@@ -1329,7 +1796,13 @@ impl App for EclipseApp {
                         &mut on_close,
                         self.stream_controller.active_downloads_count(),
                         &mut self.show_downloads,
+                        update_badge.as_deref(),
+                        &mut on_open_update,
                     );
+                    if on_open_update {
+                        self.updater.show_modal = true;
+                        self.updater.modal_opened_frame = Some(ctx.cumulative_pass_nr());
+                    }
                 });
 
             let titlebar_rect = titlebar_resp.response.rect;
@@ -1736,6 +2209,7 @@ impl App for EclipseApp {
                                         &mut on_theme_changed,
                                         Some(&self.db),
                                         Some(&mut on_refresh_library),
+                                        Some(&mut self.updater),
                                     );
                                     if self.cfg.appearance.compact_sidebar != old_compact {
                                         self.sidebar_collapsed = self.cfg.appearance.compact_sidebar;
@@ -2091,7 +2565,10 @@ impl App for EclipseApp {
                     crate::ui::file_ops::reveal_in_file_explorer(std::path::Path::new(&path_str));
                 }
                 TrackContextMenuAction::RequestDelete(track) => {
+                    self.track_context_menu = None;
                     self.pending_delete_track = Some(track);
+                    self.pending_delete_opened_frame = Some(ctx.cumulative_pass_nr());
+                    ctx.request_repaint();
                 }
             }
         }
@@ -2099,6 +2576,11 @@ impl App for EclipseApp {
         // Render Delete Song Confirmation Modal (Order::Foreground)
         if self.pending_delete_track.is_some() {
             self.render_delete_confirmation_modal(ctx);
+        }
+
+        // Render Software Update Modal (Order::Foreground)
+        if self.updater.show_modal {
+            self.render_update_modal(ctx);
         }
 
         // Render Top-Right Floating Downloads Queue / History Popover
@@ -2301,6 +2783,7 @@ mod tests {
             last_active_track_id: None,
             track_context_menu: None,
             pending_delete_track: None,
+            pending_delete_opened_frame: None,
             library_watcher: None,
             tray_manager: None,
             is_window_visible: true,
@@ -2313,6 +2796,7 @@ mod tests {
             last_prefetch_signature: None,
             db_error_banner: None,
             consecutive_stream_failures: 0,
+            updater: crate::updater::UpdaterController::new_for_test(),
         };
 
         // Create a temporary valid WAV file so engine.play() successfully initializes playback
@@ -2414,6 +2898,7 @@ mod tests {
             last_active_track_id: None,
             track_context_menu: None,
             pending_delete_track: None,
+            pending_delete_opened_frame: None,
             library_watcher: None,
             tray_manager: None,
             is_window_visible: true,
@@ -2426,6 +2911,7 @@ mod tests {
             last_prefetch_signature: None,
             db_error_banner: None,
             consecutive_stream_failures: 0,
+            updater: crate::updater::UpdaterController::new_for_test(),
         };
 
         // 1. Initial state: window visible, not hidden in background, allow_exit false
@@ -2503,6 +2989,7 @@ mod tests {
             last_active_track_id: None,
             track_context_menu: None,
             pending_delete_track: None,
+            pending_delete_opened_frame: None,
             library_watcher: None,
             tray_manager: None,
             is_window_visible: true,
@@ -2515,6 +3002,7 @@ mod tests {
             last_prefetch_signature: None,
             db_error_banner: None,
             consecutive_stream_failures: 0,
+            updater: crate::updater::UpdaterController::new_for_test(),
         };
 
         assert!(!app.is_cinematic_fullscreen);
@@ -2561,6 +3049,7 @@ mod tests {
             last_active_track_id: None,
             track_context_menu: None,
             pending_delete_track: None,
+            pending_delete_opened_frame: None,
             library_watcher: None,
             tray_manager: None,
             is_window_visible: true,
@@ -2573,6 +3062,7 @@ mod tests {
             last_prefetch_signature: None,
             db_error_banner: None,
             consecutive_stream_failures: 0,
+            updater: crate::updater::UpdaterController::new_for_test(),
         };
 
         // 1. Initial state is non-fullscreen
@@ -2628,6 +3118,7 @@ mod tests {
             last_active_track_id: None,
             track_context_menu: None,
             pending_delete_track: None,
+            pending_delete_opened_frame: None,
             library_watcher: None,
             tray_manager: None,
             is_window_visible: true,
@@ -2640,6 +3131,7 @@ mod tests {
             last_prefetch_signature: None,
             db_error_banner: None,
             consecutive_stream_failures: 0,
+            updater: crate::updater::UpdaterController::new_for_test(),
         };
 
         // 1. Initial state is None
@@ -2919,6 +3411,7 @@ mod tests {
             last_active_track_id: None,
             track_context_menu: None,
             pending_delete_track: None,
+            pending_delete_opened_frame: None,
             library_watcher: None,
             tray_manager: None,
             is_window_visible: true,
@@ -2931,6 +3424,7 @@ mod tests {
             last_prefetch_signature: None,
             db_error_banner: None,
             consecutive_stream_failures: 0,
+            updater: crate::updater::UpdaterController::new_for_test(),
         };
         app.player.queue = vec![track.clone()];
 
@@ -2989,6 +3483,7 @@ mod tests {
             last_active_track_id: None,
             track_context_menu: None,
             pending_delete_track: Some(track),
+            pending_delete_opened_frame: None,
             library_watcher: None,
             tray_manager: None,
             is_window_visible: true,
@@ -3001,6 +3496,7 @@ mod tests {
             last_prefetch_signature: None,
             db_error_banner: None,
             consecutive_stream_failures: 0,
+            updater: crate::updater::UpdaterController::new_for_test(),
         };
 
         let ctx = egui::Context::default();
@@ -3066,6 +3562,7 @@ mod tests {
             last_active_track_id: None,
             track_context_menu: None,
             pending_delete_track: Some(track),
+            pending_delete_opened_frame: None,
             library_watcher: None,
             tray_manager: None,
             is_window_visible: true,
@@ -3078,6 +3575,7 @@ mod tests {
             last_prefetch_signature: None,
             db_error_banner: None,
             consecutive_stream_failures: 0,
+            updater: crate::updater::UpdaterController::new_for_test(),
         };
 
         let ctx = egui::Context::default();
@@ -3116,6 +3614,244 @@ mod tests {
         });
 
         assert!(app.pending_delete_track.is_none(), "Clicking on dark backdrop scrim must dismiss delete modal");
+    }
+
+    #[test]
+    fn test_delete_modal_opening_frame_survives_context_menu_click() {
+        let (scan_tx, scan_rx) = std::sync::mpsc::channel();
+        let (_ipc_tx, ipc_rx) = std::sync::mpsc::channel();
+        let cfg = AppConfig::default();
+        let db = open_test_db();
+        let track = dummy_test_track(1003, "C:/music/track1003.mp3");
+
+        let mut app = EclipseApp {
+            cfg: cfg.clone(),
+            theme: Theme::from_name(&cfg.theme, None),
+            db,
+            player: PlayerController::new(&cfg),
+            tracks: vec![track.clone()],
+            playlists: Vec::new(),
+            recent_history: Vec::new(),
+            recently_added: Vec::new(),
+            current_tab: NavTab::Home,
+            nav_history: vec![NavTab::Home],
+            nav_history_idx: 0,
+            search_query: String::new(),
+            focus_search: false,
+            show_queue: false,
+            show_downloads: false,
+            sidebar_collapsed: false,
+            right_inspector_open: true,
+            right_inspector_tab: InspectorTab::Queue,
+            songs_state: SongsViewState::default(),
+            albums_state: AlbumsViewState::default(),
+            artists_state: ArtistsViewState::default(),
+            genres_state: GenresViewState::default(),
+            folders_state: FoldersViewState::default(),
+            playlists_state: PlaylistsViewState::default(),
+            streams_state: StreamsViewState::default(),
+            stream_controller: crate::streams::controller::StreamController::default(),
+            art_manager: art::AlbumArtManager::new(),
+            scan_rx,
+            scan_tx,
+            is_scanning: false,
+            status_msg: None,
+            last_active_track_id: None,
+            track_context_menu: Some(TrackContextMenuState::new(track.clone(), pos2(100.0, 100.0), None)),
+            pending_delete_track: None,
+            pending_delete_opened_frame: None,
+            library_watcher: None,
+            tray_manager: None,
+            is_window_visible: true,
+            is_background_hidden: false,
+            is_cinematic_fullscreen: false,
+            ambient_blur_cache: crate::ui::ambient_blur::AmbientBlurCache::new(),
+            allow_exit: false,
+            is_exiting: false,
+            ipc_rx,
+            last_prefetch_signature: None,
+            db_error_banner: None,
+            consecutive_stream_failures: 0,
+            updater: crate::updater::UpdaterController::new_for_test(),
+        };
+
+        let ctx = egui::Context::default();
+        let screen = Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 700.0)));
+
+        // Frame 0: Open context menu so main_menu_rect is recorded
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: screen,
+                time: Some(0.0),
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = render_track_context_menu(ctx, &mut app.track_context_menu, &app.playlists, &app.theme);
+            },
+        );
+        let menu_rect = app.track_context_menu.as_ref().and_then(|s| s.main_menu_rect).unwrap();
+        let delete_pt = pos2(menu_rect.center().x, menu_rect.max.y - 13.0);
+
+        // Frame 1: Move pointer over "Delete song..."
+        let mut in1 = egui::RawInput {
+            screen_rect: screen,
+            time: Some(0.05),
+            ..Default::default()
+        };
+        in1.events.push(egui::Event::PointerMoved(delete_pt));
+        let _ = ctx.run(in1, |ctx| {
+            let _ = render_track_context_menu(ctx, &mut app.track_context_menu, &app.playlists, &app.theme);
+        });
+
+        // Frame 2: Pointer press on "Delete song..."
+        let mut in2 = egui::RawInput {
+            screen_rect: screen,
+            time: Some(0.10),
+            ..Default::default()
+        };
+        in2.events.push(egui::Event::PointerMoved(delete_pt));
+        in2.events.push(egui::Event::PointerButton {
+            pos: delete_pt,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Default::default(),
+        });
+        let _ = ctx.run(in2, |ctx| {
+            let _ = render_track_context_menu(ctx, &mut app.track_context_menu, &app.playlists, &app.theme);
+        });
+
+        // Frame 3: Pointer release triggers RequestDelete and renders the modal on the SAME frame
+        let mut in3 = egui::RawInput {
+            screen_rect: screen,
+            time: Some(0.15),
+            ..Default::default()
+        };
+        in3.events.push(egui::Event::PointerMoved(delete_pt));
+        in3.events.push(egui::Event::PointerButton {
+            pos: delete_pt,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Default::default(),
+        });
+        let _ = ctx.run(in3, |ctx| {
+            if let Some(TrackContextMenuAction::RequestDelete(t)) =
+                render_track_context_menu(ctx, &mut app.track_context_menu, &app.playlists, &app.theme)
+            {
+                app.track_context_menu = None;
+                app.pending_delete_track = Some(t);
+                app.pending_delete_opened_frame = Some(ctx.cumulative_pass_nr());
+            }
+            if app.pending_delete_track.is_some() {
+                app.render_delete_confirmation_modal(ctx);
+            }
+        });
+
+        assert!(app.track_context_menu.is_none(), "Context menu must close immediately when Delete song... is clicked");
+        assert!(app.pending_delete_track.is_some(), "Delete modal must remain open on the frame it was opened");
+
+        // Frame 4 & 5: Clicking outside on a later frame still dismisses the modal
+        let outside_pt = egui::pos2(10.0, 10.0);
+        for (time, pressed) in [(0.20, true), (0.25, false)] {
+            let mut input = egui::RawInput {
+                screen_rect: screen,
+                time: Some(time),
+                ..Default::default()
+            };
+            input.events.push(egui::Event::PointerMoved(outside_pt));
+            input.events.push(egui::Event::PointerButton {
+                pos: outside_pt,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            });
+            let _ = ctx.run(input, |ctx| {
+                app.render_delete_confirmation_modal(ctx);
+            });
+        }
+        assert!(app.pending_delete_track.is_none(), "Clicking backdrop on a subsequent frame must dismiss modal");
+    }
+
+    #[test]
+    fn test_delete_missing_file_removes_track_and_refreshes_count() {
+        let (scan_tx, scan_rx) = std::sync::mpsc::channel();
+        let (_ipc_tx, ipc_rx) = std::sync::mpsc::channel();
+        let cfg = AppConfig::default();
+        let db = open_test_db();
+
+        for i in 1..=4 {
+            let mut t = dummy_test_track(0, &format!("C:/non_existent_test_dir/Track {}.mp3", i));
+            t.title = format!("Track {}", i);
+            let _ = db.insert_track(&t);
+        }
+
+        let mut app = EclipseApp {
+            cfg: cfg.clone(),
+            theme: Theme::from_name(&cfg.theme, None),
+            db,
+            player: PlayerController::new(&cfg),
+            tracks: Vec::new(),
+            playlists: Vec::new(),
+            recent_history: Vec::new(),
+            recently_added: Vec::new(),
+            current_tab: NavTab::Home,
+            nav_history: vec![NavTab::Home],
+            nav_history_idx: 0,
+            search_query: String::new(),
+            focus_search: false,
+            show_queue: false,
+            show_downloads: false,
+            sidebar_collapsed: false,
+            right_inspector_open: true,
+            right_inspector_tab: InspectorTab::Queue,
+            songs_state: SongsViewState::default(),
+            albums_state: AlbumsViewState::default(),
+            artists_state: ArtistsViewState::default(),
+            genres_state: GenresViewState::default(),
+            folders_state: FoldersViewState::default(),
+            playlists_state: PlaylistsViewState::default(),
+            streams_state: StreamsViewState::default(),
+            stream_controller: crate::streams::controller::StreamController::default(),
+            art_manager: art::AlbumArtManager::new(),
+            scan_rx,
+            scan_tx,
+            is_scanning: false,
+            status_msg: None,
+            last_active_track_id: None,
+            track_context_menu: None,
+            pending_delete_track: None,
+            pending_delete_opened_frame: None,
+            library_watcher: None,
+            tray_manager: None,
+            is_window_visible: true,
+            is_background_hidden: false,
+            is_cinematic_fullscreen: false,
+            ambient_blur_cache: crate::ui::ambient_blur::AmbientBlurCache::new(),
+            allow_exit: false,
+            is_exiting: false,
+            ipc_rx,
+            last_prefetch_signature: None,
+            db_error_banner: None,
+            consecutive_stream_failures: 0,
+            updater: crate::updater::UpdaterController::new_for_test(),
+        };
+        app.reload_data();
+        app.player.queue = app.tracks.clone();
+        assert_eq!(app.tracks.len(), 4);
+
+        // Missing-file track removed via Recycle Bin flow succeeds and refreshes count immediately
+        let track1 = app.tracks[0].clone();
+        assert!(crate::ui::file_ops::move_to_recycle_bin(std::path::Path::new(&track1.path)).is_ok());
+        app.remove_track_from_state(track1.id);
+        assert_eq!(app.tracks.len(), 3);
+        assert_eq!(app.player.queue.len(), 3);
+        assert!(!app.tracks.iter().any(|t| t.id == track1.id));
+
+        // Missing-file track removed via Remove from Library flow succeeds and refreshes count immediately
+        let track2 = app.tracks[0].clone();
+        app.remove_track_from_state(track2.id);
+        assert_eq!(app.tracks.len(), 2);
+        assert_eq!(app.player.queue.len(), 2);
+        assert_eq!(app.db.get_all_tracks().unwrap().len(), 2);
     }
 
     #[test]
