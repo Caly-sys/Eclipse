@@ -3,6 +3,7 @@ pub mod art;
 pub mod bento_player_bar;
 pub mod bento_sidebar;
 pub mod bento_theme;
+pub mod cli_mode;
 pub mod components;
 pub mod context_menu;
 pub mod downloads;
@@ -10,6 +11,7 @@ pub mod file_ops;
 pub mod fonts;
 pub mod fullscreen_lyrics;
 pub mod icons;
+pub mod lyrics_view;
 pub mod mini_player;
 pub use mini_player as pip;
 pub mod playerbar;
@@ -101,6 +103,11 @@ pub struct EclipseApp {
     pub db_error_banner: Option<String>,
     pub consecutive_stream_failures: u32,
     pub updater: crate::updater::UpdaterController,
+    pub custom_themes: Vec<Theme>,
+    pub cli_mode_active: bool,
+    pub cli_state: cli_mode::CliModeState,
+    pub overlay_art: cli_mode::OverlayArtState,
+    pub cli_wallpaper: cli_mode::WallpaperState,
 }
 
 const MAX_CONSECUTIVE_STREAM_FAILURES: u32 = 3;
@@ -114,13 +121,21 @@ pub(crate) fn should_skip_failed_stream(consecutive_failures: &mut u32, has_next
 
 pub type UmbraApp = EclipseApp;
 
+fn resolve_active_theme(cfg: &AppConfig, custom_themes: &[Theme]) -> Theme {
+    let mut theme = Theme::resolve_theme(&cfg.theme, Some(cfg.accent_color), custom_themes);
+    theme.apply_color_overrides(&cfg.appearance.terminal_colors, &cfg.lyrics.lyrics_colors);
+    theme
+}
+
 impl EclipseApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let fonts = fonts::setup_custom_fonts();
         cc.egui_ctx.set_fonts(fonts);
 
         let cfg = AppConfig::load();
-        let theme = Theme::from_name(&cfg.theme, Some(cfg.accent_color));
+        let custom_themes = Theme::load_custom_themes_from_dir(&Theme::themes_dir());
+        let theme = resolve_active_theme(&cfg, &custom_themes);
+        let cli_mode_active = theme.supports_cli_mode;
         let (db, db_error_banner) = match Database::open() {
             Ok(db) => (db, None),
             Err(e) => {
@@ -139,6 +154,7 @@ impl EclipseApp {
         };
 
         let mut player = PlayerController::new(&cfg);
+        player.set_lyrics_db(db.clone());
         player.apply_audio_settings(&cfg.audio);
 
         let (scan_tx, scan_rx) = channel();
@@ -239,6 +255,11 @@ impl EclipseApp {
             db_error_banner,
             consecutive_stream_failures: 0,
             updater,
+            custom_themes,
+            cli_mode_active,
+            cli_state: cli_mode::CliModeState::default(),
+            overlay_art: cli_mode::OverlayArtState::default(),
+            cli_wallpaper: cli_mode::WallpaperState::default(),
         };
 
         app.reload_data();
@@ -1348,6 +1369,34 @@ impl App for EclipseApp {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
 
+        if self.cfg.appearance.overlay_enabled {
+            self.overlay_art.sync(ctx, self.cfg.appearance.overlay_image_path.as_deref());
+        } else {
+            self.overlay_art.sync(ctx, None);
+        }
+        if self.cfg.appearance.cli_wallpaper_enabled {
+            self.cli_wallpaper.sync(ctx, self.cfg.appearance.cli_wallpaper_path.as_deref());
+        } else {
+            self.cli_wallpaper.sync(ctx, None);
+        }
+
+        if self.theme.supports_cli_mode {
+            let toggle_cli = ctx.input(|i| (i.modifiers.ctrl || i.modifiers.command) && i.modifiers.shift && i.key_pressed(egui::Key::T));
+            if toggle_cli {
+                self.cli_mode_active = !self.cli_mode_active;
+            } else if !self.cli_mode_active
+                && !self.is_cinematic_fullscreen
+                && self.pending_delete_track.is_none()
+                && !self.updater.show_modal
+                && !ctx.wants_keyboard_input()
+                && ctx.input(|i| i.key_pressed(egui::Key::Escape))
+            {
+                self.cli_mode_active = true;
+            }
+        } else {
+            self.cli_mode_active = false;
+        }
+
         // Live filesystem change monitoring: prune missing and incrementally index new/modified files
         if let Some(ref watcher) = self.library_watcher {
             if watcher.try_recv_change() {
@@ -1723,6 +1772,8 @@ impl App for EclipseApp {
         let mut on_rescan = false;
         let mut on_add_folder = false;
         let mut on_theme_changed = false;
+        let mut on_reload_themes = false;
+        let mut on_cli_back = false;
         let mut on_toggle_fav = None;
         let mut on_play_track = None;
         let mut on_create_playlist = None;
@@ -1762,19 +1813,35 @@ impl App for EclipseApp {
             let is_fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or_default());
             let is_floating = !is_maximized && !is_fullscreen;
 
+            let central_rounding = if is_floating {
+                Rounding::same(if palette.frame_border_width > 0.0 {
+                    palette.card_rounding
+                } else {
+                    BENTO_RADIUS
+                })
+            } else {
+                Rounding::ZERO
+            };
             let central_frame = egui::Frame::none()
-                .fill(BG_BAR)
-                .rounding(if is_floating { Rounding::same(BENTO_RADIUS) } else { Rounding::ZERO })
-                .stroke(if is_floating { Stroke::new(1.0_f32, SEAM_DARK) } else { Stroke::NONE });
+                .fill(palette.bg_bar)
+                .rounding(central_rounding)
+                .stroke(if is_floating { Stroke::new(1.0_f32, palette.seam) } else { Stroke::NONE });
 
             egui::CentralPanel::default().frame(central_frame).show(ctx, |ui| {
             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
 
-            // 1. TOP TITLEBAR (responsive horizontal padding, flush BG_BAR, and 1px SEAM_DARK bottom divider)
+            let is_cli_mode = self.theme.supports_cli_mode && self.cli_mode_active;
+
+            // 1. TOP TITLEBAR
             let avail_w = ui.available_width();
             let h_pad = if avail_w < 700.0 { 8.0 } else { 14.0 };
+            let titlebar_fill = if is_cli_mode {
+                self.theme.bg_vignette_top
+            } else {
+                palette.bg_bar
+            };
             let titlebar_resp = egui::Frame::none()
-                .fill(BG_BAR)
+                .fill(titlebar_fill)
                 .inner_margin(egui::Margin { left: h_pad, right: h_pad, top: 5.0, bottom: 5.0 })
                 .show(ui, |ui| {
                     if resize_state.resize_claimed_pointer {
@@ -1798,6 +1865,9 @@ impl App for EclipseApp {
                         &mut self.show_downloads,
                         update_badge.as_deref(),
                         &mut on_open_update,
+                        is_cli_mode,
+                        self.theme.supports_cli_mode,
+                        &mut on_cli_back,
                     );
                     if on_open_update {
                         self.updater.show_modal = true;
@@ -1806,11 +1876,13 @@ impl App for EclipseApp {
                 });
 
             let titlebar_rect = titlebar_resp.response.rect;
-            let top_seam = Rect::from_min_max(
-                pos2(titlebar_rect.min.x, titlebar_rect.max.y - 1.0_f32),
-                pos2(titlebar_rect.max.x, titlebar_rect.max.y),
-            );
-            ui.painter().rect_filled(top_seam, Rounding::ZERO, SEAM_DARK);
+            if !is_cli_mode {
+                let top_seam = Rect::from_min_max(
+                    pos2(titlebar_rect.min.x, titlebar_rect.max.y - 1.0_f32),
+                    pos2(titlebar_rect.max.x, titlebar_rect.max.y),
+                );
+                ui.painter().rect_filled(top_seam, Rounding::ZERO, palette.seam);
+            }
 
             if let Some(err_msg) = self.db_error_banner.clone() {
                 ui.add_space(4.0);
@@ -1844,25 +1916,277 @@ impl App for EclipseApp {
                         .inner_margin(egui::Margin::symmetric(14.0, 0.0))
                         .show(ui, |ui| {
                             let toast_frame = egui::Frame::none()
-                                .fill(BG_CARD)
-                                .stroke(Stroke::NONE)
-                                .rounding(Rounding::same(8.0_f32))
+                                .fill(palette.bg_card)
+                                .stroke(if palette.frame_border_width > 0.0 {
+                                    Stroke::new(palette.frame_border_width, palette.seam)
+                                } else {
+                                    Stroke::NONE
+                                })
+                                .rounding(Rounding::same(palette.card_rounding))
                                 .inner_margin(egui::Margin::symmetric(12.0_f32, 5.0_f32));
 
                             toast_frame.show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     render_icon(ui, Icon::Sparkle, 13.0, self.theme.accent);
-                                    ui.label(RichText::new(msg).color(TEXT_PRIMARY).size(12.0));
+                                    ui.label(RichText::new(msg).color(palette.text_primary).size(12.0));
                                 });
                             });
                         });
                 }
             }
 
-            // 2. MAIN 3-COLUMN SEAMLESS WORKSPACE (Flush Feishin matte-slate layout)
+            // 2. MAIN WORKSPACE (CLI Mode full-bleed canvas OR 3-column Full UI)
             let dock_total_height = 75.0;
             let workspace_height = (ui.available_height() - dock_total_height).max(100.0);
 
+            if is_cli_mode {
+                let mut cli_action = cli_mode::CliModeAction::default();
+                ui.allocate_ui_with_layout(
+                    vec2(ui.available_width(), workspace_height),
+                    Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        cli_action = cli_mode::render_cli_mode(
+                            ui,
+                            &mut self.player,
+                            Some(&self.stream_controller),
+                            &self.theme,
+                            &mut self.cfg.appearance,
+                            &mut self.cfg.lyrics,
+                            &self.cli_wallpaper,
+                            &self.overlay_art,
+                            &mut self.cli_state,
+                        );
+                    },
+                );
+                if cli_action.exit_cli {
+                    self.cli_mode_active = false;
+                }
+                if cli_action.open_theme_settings {
+                    self.cli_mode_active = false;
+                    self.navigate_to(NavTab::Settings);
+                }
+                if let Some(theme_name) = cli_action.switch_theme {
+                    self.cfg.set_theme(theme_name);
+                    on_theme_changed = true;
+                }
+                if let Some(q) = cli_action.search_query {
+                    self.search_query = q;
+                    self.navigate_to(NavTab::Songs);
+                    self.cli_mode_active = false;
+                }
+                if let Some(secs) = cli_action.seek_to_secs {
+                    seek_to(&mut self.player, Some(&self.stream_controller), secs);
+                }
+                if let Some(query) = cli_action.play_song_query {
+                    if let Some(matched) = cli_mode::find_best_track_match(&self.tracks, &query).cloned() {
+                        let start_idx = self.tracks.iter().position(|t| t.id == matched.id).unwrap_or(0);
+                        self.player.load_queue(self.tracks.clone(), start_idx);
+                        self.cli_state.set_output_text(format!(
+                            "Playing: {} - {}",
+                            matched.display_title(),
+                            matched.display_artist()
+                        ));
+                    } else {
+                        self.cli_state
+                            .set_output_text(format!("No track matching '{query}'"));
+                    }
+                }
+                if cli_action.list_playlists {
+                    if self.playlists.is_empty() {
+                        self.cli_state.set_output_text("No playlists found.");
+                    } else {
+                        let rows = self
+                            .playlists
+                            .iter()
+                            .enumerate()
+                            .map(|(i, pl)| cli_mode::CliOutputRow {
+                                label: format!("{}. {} ({} tracks)", i + 1, pl.name, pl.track_count),
+                                kind: cli_mode::CliOutputRowKind::Playlist {
+                                    index_1_based: i + 1,
+                                },
+                            })
+                            .collect();
+                        self.cli_state.set_output_panel(
+                            format!("Playlists ({}) - click or type 'playlist <num|name>'", self.playlists.len()),
+                            rows,
+                        );
+                    }
+                }
+                if let Some(arg) = cli_action.play_playlist_arg {
+                    if let Some((_, pl)) = cli_mode::find_best_playlist_match(&self.playlists, &arg).map(|(i, p)| (i, p.clone())) {
+                        match self.db.get_playlist_tracks(pl.id) {
+                            Ok(pl_tracks) if !pl_tracks.is_empty() => {
+                                let count = pl_tracks.len();
+                                self.player.load_queue_with_context(
+                                    Some(pl.id.to_string()),
+                                    pl_tracks,
+                                    0,
+                                );
+                                self.cli_state.set_output_text(format!(
+                                    "Playing playlist '{}' ({count} tracks)",
+                                    pl.name
+                                ));
+                            }
+                            Ok(_) => {
+                                self.cli_state
+                                    .set_output_text(format!("Playlist '{}' is empty.", pl.name));
+                            }
+                            Err(e) => {
+                                self.cli_state
+                                    .set_output_text(format!("Failed to load playlist '{}': {e}", pl.name));
+                            }
+                        }
+                    } else {
+                        self.cli_state
+                            .set_output_text(format!("No playlist matching '{arg}'"));
+                    }
+                }
+                if let Some(query) = cli_action.queue_add_query {
+                    if let Some(matched) = cli_mode::find_best_track_match(&self.tracks, &query).cloned() {
+                        let label = format!("{} - {}", matched.display_title(), matched.display_artist());
+                        self.player.enqueue_track(matched, false);
+                        self.cli_state.set_output_text(format!("Queued: {label}"));
+                    } else {
+                        self.cli_state
+                            .set_output_text(format!("No track matching '{query}'"));
+                    }
+                }
+                if cli_action.queue_clear {
+                    self.player.clear_user_queue();
+                    self.cli_state.set_output_text("Cleared upcoming user queue");
+                }
+                if let Some(num) = cli_action.queue_jump {
+                    if let Some(title) = self.player.jump_to_upcoming(num) {
+                        self.cli_state
+                            .set_output_text(format!("Jumped to #{num}: {title}"));
+                    } else {
+                        self.cli_state
+                            .set_output_text(format!("Queue slot #{num} is out of range"));
+                    }
+                }
+                if cli_action.show_queue {
+                    let mut rows = Vec::new();
+                    if let Some(curr) = self.player.current_track() {
+                        rows.push(cli_mode::CliOutputRow {
+                            label: format!("NOW: {} - {}", curr.display_title(), curr.display_artist()),
+                            kind: cli_mode::CliOutputRowKind::QueueTrack {
+                                upcoming_1_based: None,
+                            },
+                        });
+                    }
+                    let upcoming = self.player.peek_upcoming_tracks(10);
+                    for (i, t) in upcoming.iter().enumerate() {
+                        rows.push(cli_mode::CliOutputRow {
+                            label: format!("{}. {} - {}", i + 1, t.display_title(), t.display_artist()),
+                            kind: cli_mode::CliOutputRowKind::QueueTrack {
+                                upcoming_1_based: Some(i + 1),
+                            },
+                        });
+                    }
+                    if rows.is_empty() {
+                        self.cli_state.set_output_text("Queue is empty.");
+                    } else {
+                        self.cli_state.set_output_panel(
+                            "Queue (click or type 'queue <num>')",
+                            rows,
+                        );
+                    }
+                }
+                if cli_action.wallpaper_off {
+                    self.cfg.appearance.cli_wallpaper_enabled = false;
+                    if let Err(e) = self.cfg.save() {
+                        eprintln!("[WARN] Failed to save config: {e}");
+                    }
+                    self.cli_wallpaper.sync(ctx, None);
+                    self.cli_state.set_output_text("CLI wallpaper disabled");
+                }
+                if let Some(dim) = cli_action.wallpaper_dim {
+                    self.cfg.appearance.cli_wallpaper_dim = dim.clamp(0.0, 0.90);
+                    if let Err(e) = self.cfg.save() {
+                        eprintln!("[WARN] Failed to save config: {e}");
+                    }
+                    self.cli_state.set_output_text(format!(
+                        "CLI wallpaper dim set to {:.0}%",
+                        self.cfg.appearance.cli_wallpaper_dim * 100.0
+                    ));
+                }
+                if cli_action.offset_show {
+                    let track_ms = self.player.lyrics_offset_ms;
+                    let global_ms = self.cfg.lyrics.global_lyrics_offset_ms;
+                    let file_ms = self
+                        .player
+                        .synced_lyrics
+                        .as_ref()
+                        .map(|s| s.default_offset_ms)
+                        .unwrap_or(0);
+                    self.cli_state.set_output_text(format!(
+                        "Lyrics offset -> track: {:+}ms | global: {:+}ms | lrc: {:+}ms | total: {:+}ms",
+                        track_ms,
+                        global_ms,
+                        file_ms,
+                        track_ms + global_ms + file_ms
+                    ));
+                }
+                if let Some(ms) = cli_action.offset_track_ms {
+                    self.player.set_lyrics_offset_ms(ms);
+                    self.cli_state
+                        .set_output_text(format!("Track lyrics offset set to {:+}ms", ms));
+                }
+                if let Some(ms) = cli_action.offset_global_ms {
+                    self.cfg.lyrics.global_lyrics_offset_ms = ms.clamp(-5_000, 5_000);
+                    self.player.apply_lyrics_settings(&self.cfg.lyrics);
+                    if let Err(e) = self.cfg.save() {
+                        eprintln!("[WARN] Failed to save config: {e}");
+                    }
+                    self.cli_state.set_output_text(format!(
+                        "Global lyrics offset set to {:+}ms",
+                        self.cfg.lyrics.global_lyrics_offset_ms
+                    ));
+                }
+                let mut reapply_colors = cli_action.colors_changed;
+                if let Some(rgb) = cli_action.color_accent {
+                    self.cfg.appearance.terminal_colors.accent = Some(rgb);
+                    reapply_colors = true;
+                    self.cli_state.set_output_text(format!(
+                        "Terminal accent set to #{:02X}{:02X}{:02X}",
+                        rgb[0], rgb[1], rgb[2]
+                    ));
+                }
+                if let Some(rgb) = cli_action.color_bg {
+                    self.cfg.appearance.terminal_colors.canvas_bg = Some(rgb);
+                    reapply_colors = true;
+                    self.cli_state.set_output_text(format!(
+                        "Terminal canvas set to #{:02X}{:02X}{:02X}",
+                        rgb[0], rgb[1], rgb[2]
+                    ));
+                }
+                if let Some(rgb) = cli_action.color_lyrics {
+                    self.cfg.lyrics.lyrics_colors.active_color = Some(rgb);
+                    reapply_colors = true;
+                    self.cli_state.set_output_text(format!(
+                        "Active lyrics color set to #{:02X}{:02X}{:02X}",
+                        rgb[0], rgb[1], rgb[2]
+                    ));
+                }
+                if cli_action.color_reset {
+                    self.cfg.appearance.terminal_colors = Default::default();
+                    self.cfg.lyrics.lyrics_colors = Default::default();
+                    reapply_colors = true;
+                    self.cli_state
+                        .set_output_text("Reset terminal & lyrics colors to theme preset defaults");
+                }
+                if reapply_colors {
+                    self.theme = resolve_active_theme(&self.cfg, &self.custom_themes);
+                }
+                if reapply_colors || cli_action.config_changed {
+                    if let Err(e) = self.cfg.save() {
+                        eprintln!("[WARN] Failed to save config: {e}");
+                    }
+                }
+                if let Some(msg) = cli_action.status_message {
+                    self.set_status(&msg);
+                }
+            } else {
             ui.allocate_ui_with_layout(
                 vec2(ui.available_width(), workspace_height),
                 Layout::top_down(egui::Align::Min),
@@ -1939,9 +2263,9 @@ impl App for EclipseApp {
                                                 .stroke(Stroke::NONE)
                                                 .inner_margin(egui::Margin::ZERO)
                                         } else {
-                                            bento_panel_frame()
+                                            palette.panel_frame()
                                         };
-                                        center_frame.show(ui, |ui| {
+                                        let center_resp = center_frame.show(ui, |ui| {
                                             match self.current_tab {
                                 NavTab::Home => {
                                     render_home(
@@ -2200,6 +2524,9 @@ impl App for EclipseApp {
                                     let old_spectrum = self.cfg.appearance.show_spectrum_default;
                                     let old_folders = self.cfg.music_folders.clone();
                                     let old_write_genre = self.cfg.library.write_genre_tags_to_files;
+                                    let old_term_colors = self.cfg.appearance.terminal_colors.clone();
+                                    let old_lyric_colors = self.cfg.lyrics.lyrics_colors.clone();
+                                    let old_global_offset = self.cfg.lyrics.global_lyrics_offset_ms;
                                     render_settings(
                                         ui,
                                         &mut self.cfg,
@@ -2210,7 +2537,22 @@ impl App for EclipseApp {
                                         Some(&self.db),
                                         Some(&mut on_refresh_library),
                                         Some(&mut self.updater),
+                                        &self.custom_themes,
+                                        &mut on_reload_themes,
                                     );
+                                    if self.cfg.appearance.terminal_colors != old_term_colors
+                                        || self.cfg.lyrics.lyrics_colors != old_lyric_colors
+                                    {
+                                        self.theme = resolve_active_theme(&self.cfg, &self.custom_themes);
+                                        if let Err(e) = self.cfg.save() {
+                                            eprintln!("[WARN] Failed to save config: {e}");
+                                        }
+                                    }
+                                    if self.cfg.lyrics.global_lyrics_offset_ms != old_global_offset {
+                                        if let Err(e) = self.cfg.save() {
+                                            eprintln!("[WARN] Failed to save config: {e}");
+                                        }
+                                    }
                                     if self.cfg.appearance.compact_sidebar != old_compact {
                                         self.sidebar_collapsed = self.cfg.appearance.compact_sidebar;
                                     }
@@ -2258,6 +2600,9 @@ impl App for EclipseApp {
                                 }
                             }
                         });
+                        if self.cfg.appearance.overlay_enabled && self.cfg.appearance.overlay_in_full_ui {
+                            self.overlay_art.paint(ui, center_resp.response.rect, &self.cfg.appearance);
+                        }
                     },
                 );
             });
@@ -2278,9 +2623,10 @@ impl App for EclipseApp {
                             pos2(insp_rect.min.x, insp_rect.min.y),
                             pos2(insp_rect.min.x + 1.0, insp_rect.max.y),
                         );
-                        ui.painter().rect_filled(left_seam, Rounding::ZERO, SEAM_DARK);
+                        ui.painter().rect_filled(left_seam, Rounding::ZERO, palette.seam);
 
                         ui.allocate_new_ui(egui::UiBuilder::new().max_rect(insp_rect), |ui| {
+                            ui.set_clip_rect(insp_rect);
                             let mut insp_ctx = InspectorContext {
                                 player: &mut self.player,
                                 stream_controller: Some(&self.stream_controller),
@@ -2322,8 +2668,9 @@ impl App for EclipseApp {
             });
         },
     );
+            }
 
-    // 3. BOTTOM PLAYER DOCK (flush edge-to-edge, 75.0px height, single 1.0px SEAM_DARK top divider)
+    // 3. BOTTOM PLAYER DOCK (flush edge-to-edge, 75.0px height)
     let pb_w = ui.available_width();
     ui.allocate_ui_with_layout(
         vec2(pb_w, 75.0),
@@ -2398,8 +2745,19 @@ impl App for EclipseApp {
             }
         }
 
+        if on_cli_back && self.theme.supports_cli_mode {
+            self.cli_mode_active = true;
+        }
+
+        if on_reload_themes {
+            self.custom_themes = Theme::load_custom_themes_from_dir(&Theme::themes_dir());
+            self.theme = resolve_active_theme(&self.cfg, &self.custom_themes);
+            self.set_status(&format!("Reloaded {} custom theme(s)", self.custom_themes.len()));
+        }
+
         if on_theme_changed {
-            self.theme = Theme::from_name(&self.cfg.theme, Some(self.cfg.accent_color));
+            self.theme = resolve_active_theme(&self.cfg, &self.custom_themes);
+            cli_mode::sync_cli_mode_on_theme_change(&mut self.cli_mode_active, &self.theme);
             let _ = self.cfg.save();
         }
 
@@ -2797,6 +3155,11 @@ mod tests {
             db_error_banner: None,
             consecutive_stream_failures: 0,
             updater: crate::updater::UpdaterController::new_for_test(),
+            custom_themes: Vec::new(),
+            cli_mode_active: false,
+            cli_state: cli_mode::CliModeState::default(),
+            overlay_art: cli_mode::OverlayArtState::default(),
+            cli_wallpaper: cli_mode::WallpaperState::default(),
         };
 
         // Create a temporary valid WAV file so engine.play() successfully initializes playback
@@ -2912,6 +3275,11 @@ mod tests {
             db_error_banner: None,
             consecutive_stream_failures: 0,
             updater: crate::updater::UpdaterController::new_for_test(),
+            custom_themes: Vec::new(),
+            cli_mode_active: false,
+            cli_state: cli_mode::CliModeState::default(),
+            overlay_art: cli_mode::OverlayArtState::default(),
+            cli_wallpaper: cli_mode::WallpaperState::default(),
         };
 
         // 1. Initial state: window visible, not hidden in background, allow_exit false
@@ -3003,6 +3371,11 @@ mod tests {
             db_error_banner: None,
             consecutive_stream_failures: 0,
             updater: crate::updater::UpdaterController::new_for_test(),
+            custom_themes: Vec::new(),
+            cli_mode_active: false,
+            cli_state: cli_mode::CliModeState::default(),
+            overlay_art: cli_mode::OverlayArtState::default(),
+            cli_wallpaper: cli_mode::WallpaperState::default(),
         };
 
         assert!(!app.is_cinematic_fullscreen);
@@ -3063,6 +3436,11 @@ mod tests {
             db_error_banner: None,
             consecutive_stream_failures: 0,
             updater: crate::updater::UpdaterController::new_for_test(),
+            custom_themes: Vec::new(),
+            cli_mode_active: false,
+            cli_state: cli_mode::CliModeState::default(),
+            overlay_art: cli_mode::OverlayArtState::default(),
+            cli_wallpaper: cli_mode::WallpaperState::default(),
         };
 
         // 1. Initial state is non-fullscreen
@@ -3132,6 +3510,11 @@ mod tests {
             db_error_banner: None,
             consecutive_stream_failures: 0,
             updater: crate::updater::UpdaterController::new_for_test(),
+            custom_themes: Vec::new(),
+            cli_mode_active: false,
+            cli_state: cli_mode::CliModeState::default(),
+            overlay_art: cli_mode::OverlayArtState::default(),
+            cli_wallpaper: cli_mode::WallpaperState::default(),
         };
 
         // 1. Initial state is None
@@ -3425,6 +3808,11 @@ mod tests {
             db_error_banner: None,
             consecutive_stream_failures: 0,
             updater: crate::updater::UpdaterController::new_for_test(),
+            custom_themes: Vec::new(),
+            cli_mode_active: false,
+            cli_state: cli_mode::CliModeState::default(),
+            overlay_art: cli_mode::OverlayArtState::default(),
+            cli_wallpaper: cli_mode::WallpaperState::default(),
         };
         app.player.queue = vec![track.clone()];
 
@@ -3497,6 +3885,11 @@ mod tests {
             db_error_banner: None,
             consecutive_stream_failures: 0,
             updater: crate::updater::UpdaterController::new_for_test(),
+            custom_themes: Vec::new(),
+            cli_mode_active: false,
+            cli_state: cli_mode::CliModeState::default(),
+            overlay_art: cli_mode::OverlayArtState::default(),
+            cli_wallpaper: cli_mode::WallpaperState::default(),
         };
 
         let ctx = egui::Context::default();
@@ -3576,6 +3969,11 @@ mod tests {
             db_error_banner: None,
             consecutive_stream_failures: 0,
             updater: crate::updater::UpdaterController::new_for_test(),
+            custom_themes: Vec::new(),
+            cli_mode_active: false,
+            cli_state: cli_mode::CliModeState::default(),
+            overlay_art: cli_mode::OverlayArtState::default(),
+            cli_wallpaper: cli_mode::WallpaperState::default(),
         };
 
         let ctx = egui::Context::default();
@@ -3673,6 +4071,11 @@ mod tests {
             db_error_banner: None,
             consecutive_stream_failures: 0,
             updater: crate::updater::UpdaterController::new_for_test(),
+            custom_themes: Vec::new(),
+            cli_mode_active: false,
+            cli_state: cli_mode::CliModeState::default(),
+            overlay_art: cli_mode::OverlayArtState::default(),
+            cli_wallpaper: cli_mode::WallpaperState::default(),
         };
 
         let ctx = egui::Context::default();
@@ -3833,6 +4236,11 @@ mod tests {
             db_error_banner: None,
             consecutive_stream_failures: 0,
             updater: crate::updater::UpdaterController::new_for_test(),
+            custom_themes: Vec::new(),
+            cli_mode_active: false,
+            cli_state: cli_mode::CliModeState::default(),
+            overlay_art: cli_mode::OverlayArtState::default(),
+            cli_wallpaper: cli_mode::WallpaperState::default(),
         };
         app.reload_data();
         app.player.queue = app.tracks.clone();

@@ -68,6 +68,7 @@ pub fn render_bento_sidebar(
                 .id_salt("bento_sidebar_scroll")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    ui.style_mut().interaction.selectable_labels = false;
                     ui.spacing_mut().item_spacing = vec2(0.0, 3.0);
 
                     // Section 1: LIBRARY
@@ -330,19 +331,28 @@ fn render_nav_item_expanded(
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
 
-    // Active / Hover styling with Stroke::NONE
+    // Active / Hover styling
     let (bg_fill, text_color, icon_color) = if is_selected {
-        (palette.accent_soft, palette.text_primary, palette.accent)
+        if palette.frame_border_width > 0.0 {
+            (palette.chip_active_bg, palette.chip_active_fg, palette.chip_active_fg)
+        } else {
+            (palette.accent_soft, palette.text_primary, palette.accent)
+        }
     } else if is_hovered {
         (palette.bg_card_hover, palette.text_primary, palette.text_primary)
     } else {
         (Color32::TRANSPARENT, palette.text_secondary, palette.text_secondary)
     };
 
-    ui.painter().rect_filled(rect, Rounding::same(8.0), bg_fill);
+    let item_rounding = Rounding::same(if palette.frame_border_width > 0.0 {
+        palette.button_rounding
+    } else {
+        8.0
+    });
+    ui.painter().rect_filled(rect, item_rounding, bg_fill);
 
-    // Left vertical thin 3.0px palette.accent indicator bar when active (Stroke::NONE)
-    if is_selected {
+    // Left vertical thin 3.0px palette.accent indicator bar when active
+    if is_selected && palette.frame_border_width <= 0.0 {
         let bar_rect = Rect::from_min_size(
             pos2(rect.min.x + 2.0, rect.center().y - 8.0),
             vec2(3.0, 16.0),
@@ -390,17 +400,23 @@ fn render_nav_item_expanded(
             .layout(Layout::left_to_right(egui::Align::Center)),
     );
     if is_selected {
-        label_ui.label(
-            RichText::new(display_label)
-                .size(12.5)
-                .strong()
-                .color(palette.text_primary),
+        label_ui.add(
+            egui::Label::new(
+                RichText::new(display_label)
+                    .size(12.5)
+                    .strong()
+                    .color(text_color),
+            )
+            .selectable(false),
         );
     } else {
-        label_ui.label(
-            RichText::new(display_label)
-                .size(12.5)
-                .color(text_color),
+        label_ui.add(
+            egui::Label::new(
+                RichText::new(display_label)
+                    .size(12.5)
+                    .color(text_color),
+            )
+            .selectable(false),
         );
     }
 
@@ -546,8 +562,12 @@ fn render_stats_card(
 ) {
     let mut stats_frame = egui::Frame::none();
     stats_frame.fill = palette.bg_card;
-    stats_frame.rounding = Rounding::same(8.0);
-    stats_frame.stroke = Stroke::NONE;
+    stats_frame.rounding = Rounding::same(palette.card_rounding);
+    stats_frame.stroke = if palette.frame_border_width > 0.0 {
+        Stroke::new(palette.frame_border_width, palette.seam)
+    } else {
+        Stroke::NONE
+    };
     stats_frame.inner_margin = egui::Margin::same(8.0);
     stats_frame.show(ui, |ui| {
         ui.set_width(ui.available_width());

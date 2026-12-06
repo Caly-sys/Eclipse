@@ -1,17 +1,19 @@
 use std::time::Duration;
 
 use egui::{
-    pos2, vec2, Align2, Color32, FontId, Id, Layout, Rect, RichText, Rounding, ScrollArea,
-    Sense, Stroke, Ui, UiBuilder,
+    pos2, vec2, Align, Align2, Color32, FontId, Id, Layout, Rect, RichText, Rounding, Sense,
+    Stroke, Ui, UiBuilder,
 };
 
 use crate::audio::PlayerController;
 use crate::config::RepeatMode;
 use crate::library::model::{format_time_secs, Track};
-use crate::lyrics::Lyrics;
 use crate::ui::ambient_blur::AmbientBlurCache;
 use crate::ui::art::AlbumArtManager;
 use crate::ui::icons::{self, Icon};
+use crate::ui::lyrics_view::{
+    player_lyrics_has_romaji, render_player_lyrics, LyricsViewAction, LyricsViewConfig,
+};
 use crate::ui::theme::Theme;
 
 /// Re-export ArtManager as alias to AlbumArtManager for contract compatibility
@@ -120,6 +122,7 @@ pub fn render_cinematic_fullscreen(
         Id::new(&track_key).value()
     };
 
+    let _ = track_hash;
     // 3. Ambient Blurred Artwork Background
     // Optimized: Only read raw bytes once when track_key changes to preserve 60+ FPS
     let last_key_id = Id::new("eclipse_fullscreen_last_track_key");
@@ -193,42 +196,9 @@ pub fn render_cinematic_fullscreen(
         .data(|d| d.get_temp(romaji_id).or_else(|| d.get_temp(inspector_romaji_id)))
         .unwrap_or(true);
 
-    let fs_lyrics: Option<std::sync::Arc<crate::ui::fullscreen_lyrics::FullscreenLyrics>> =
-        if let Some(ref lyrics) = player.lyrics {
-            if !lyrics.lines.is_empty() && lyrics.is_synced {
-                let fs_lyrics_id = Id::new("fullscreen_cached_fs_lyrics");
-                let fs_lyrics_hash_id = Id::new("fullscreen_cached_fs_lyrics_hash");
-                let last_hash: Option<u64> = ui.data(|d| d.get_temp(fs_lyrics_hash_id));
+    let has_romaji = player_lyrics_has_romaji(ui, "fullscreen_lyrics_scroll", player);
 
-                if last_hash == Some(track_hash) {
-                    if let Some(cached) = ui.data(|d| d.get_temp::<std::sync::Arc<crate::ui::fullscreen_lyrics::FullscreenLyrics>>(fs_lyrics_id)) {
-                        Some(cached)
-                    } else {
-                        let parsed = std::sync::Arc::new(crate::ui::fullscreen_lyrics::FullscreenLyrics::from_lyrics(lyrics));
-                        ui.data_mut(|d| {
-                            d.insert_temp(fs_lyrics_id, parsed.clone());
-                            d.insert_temp(fs_lyrics_hash_id, track_hash);
-                        });
-                        Some(parsed)
-                    }
-                } else {
-                    let parsed = std::sync::Arc::new(crate::ui::fullscreen_lyrics::FullscreenLyrics::from_lyrics(lyrics));
-                    ui.data_mut(|d| {
-                        d.insert_temp(fs_lyrics_id, parsed.clone());
-                        d.insert_temp(fs_lyrics_hash_id, track_hash);
-                    });
-                    Some(parsed)
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-    let has_romaji = fs_lyrics.as_ref().map(|l| l.has_romaji()).unwrap_or(false);
-
-    // 7. Render Right Column (Synced / Plain Lyrics Stream)
+    // 7. Render Right Column (Shared Word-by-Word / Plain Lyrics View)
     ui.allocate_new_ui(
         UiBuilder::new()
             .max_rect(right_rect)
@@ -239,8 +209,6 @@ pub fn render_cinematic_fullscreen(
                 player,
                 theme,
                 right_rect,
-                track_hash,
-                fs_lyrics.as_deref(),
                 show_romaji,
             );
         },
@@ -767,495 +735,53 @@ fn render_volume_control(
     );
 }
 
-/// Persistent smooth scroll and autoscroll tracking state for cinematic fullscreen lyrics.
-#[derive(Clone, Copy, Default, Debug, PartialEq)]
-pub struct LyricsScrollState {
-    pub current_y: f32,
-    pub target_y: f32,
-    pub last_active_idx: Option<usize>,
-    pub manual_scroll_until: f64,
-    pub last_track_key: u64,
-}
-
-/// Visual presentation attributes for a single lyric line.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct LineStyle {
-    pub font_size: f32,
-    pub color: Color32,
-    pub is_strong: bool,
-    pub is_active: bool,
-}
-
-/// Computes the visual hierarchy and contrast for a lyric line based on its state relative to playback.
-pub fn compute_line_style(
-    idx: usize,
-    active_idx: Option<usize>,
-    is_instrumental: bool,
-) -> LineStyle {
-    let is_active = Some(idx) == active_idx;
-
-    if is_active {
-        let color = if is_instrumental {
-            Color32::from_white_alpha(150)
-        } else {
-            Color32::WHITE
-        };
-        LineStyle {
-            font_size: 28.0,
-            color,
-            is_strong: true,
-            is_active: true,
-        }
-    } else {
-        match active_idx {
-            Some(active) => {
-                if idx < active {
-                    // Past line: soft muted translucent white
-                    let color = if is_instrumental {
-                        Color32::from_white_alpha(55)
-                    } else {
-                        Color32::from_white_alpha(95)
-                    };
-                    LineStyle {
-                        font_size: 16.0,
-                        color,
-                        is_strong: false,
-                        is_active: false,
-                    }
-                } else if idx == active + 1 {
-                    // Immediate next upcoming line
-                    let color = if is_instrumental {
-                        Color32::from_white_alpha(100)
-                    } else {
-                        Color32::from_white_alpha(175)
-                    };
-                    LineStyle {
-                        font_size: 18.0,
-                        color,
-                        is_strong: false,
-                        is_active: false,
-                    }
-                } else {
-                    // Upcoming lines further ahead (idx >= active + 2)
-                    let color = if is_instrumental {
-                        Color32::from_white_alpha(65)
-                    } else {
-                        Color32::from_white_alpha(115)
-                    };
-                    LineStyle {
-                        font_size: 16.0,
-                        color,
-                        is_strong: false,
-                        is_active: false,
-                    }
-                }
-            }
-            None => {
-                // Before playback reaches the first synced lyric line
-                if idx == 0 {
-                    let color = if is_instrumental {
-                        Color32::from_white_alpha(100)
-                    } else {
-                        Color32::from_white_alpha(175)
-                    };
-                    LineStyle {
-                        font_size: 18.0,
-                        color,
-                        is_strong: false,
-                        is_active: false,
-                    }
-                } else {
-                    let color = if is_instrumental {
-                        Color32::from_white_alpha(65)
-                    } else {
-                        Color32::from_white_alpha(115)
-                    };
-                    LineStyle {
-                        font_size: 16.0,
-                        color,
-                        is_strong: false,
-                        is_active: false,
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Returns true if the lyric line denotes an instrumental break.
-pub fn is_instrumental_break(text: &str) -> bool {
-    let t = text.trim();
-    t.is_empty()
-        || t == "..."
-        || t == "···"
-        || t == "· · ·"
-        || t == "---"
-        || (!t.is_empty() && t.chars().all(|c| c == '.' || c == ' ' || c == '·' || c == '-'))
-}
-
-/// Formats lyric line text for clean non-emoji display.
-pub fn format_lyric_line_display(text: &str) -> &str {
-    let trimmed = text.trim();
-    if is_instrumental_break(trimmed) {
-        "· · ·"
-    } else {
-        trimmed
-    }
-}
-
-/// Calculates the active lyric line index from playback seconds, with a 50ms early highlight threshold.
-pub fn calculate_active_line_index(lines: &[crate::lyrics::LyricLine], current_pos_secs: f64) -> Option<usize> {
-    if lines.is_empty() || current_pos_secs.is_nan() {
-        return None;
-    }
-    let threshold_ms = ((current_pos_secs + 0.05).max(0.0) * 1000.0) as u64;
-    let first_line_ms = lines.first()?.timestamp_ms;
-    if threshold_ms < first_line_ms {
-        return None;
-    }
-    let mut active = None;
-    for (i, line) in lines.iter().enumerate() {
-        if threshold_ms >= line.timestamp_ms {
-            active = Some(i);
-        } else {
-            break;
-        }
-    }
-    active
-}
-
-/// Calculates target content-local scroll offset targeting 45% viewport centering.
-pub fn calculate_target_scroll_y(local_center_y: f32, viewport_h: f32) -> f32 {
-    (local_center_y - viewport_h * 0.45).max(0.0)
-}
-
-/// Lerps scroll offset toward target offset.
-pub fn lerp_scroll(current_y: f32, target_y: f32, dt: f32) -> f32 {
-    let dt_clamped = dt.clamp(0.001, 0.1);
-    let t = (dt_clamped * 8.0).clamp(0.0, 1.0);
-    current_y + (target_y - current_y) * t
-}
-
-/// Renders the right column lyrics stream (synchronized, plain, instrumental, or empty fallback).
+/// Renders the right column lyrics stream via the shared word-by-word lyrics renderer.
 fn render_right_lyrics_column(
     ui: &mut Ui,
     player: &mut PlayerController,
     theme: &Theme,
     panel_rect: Rect,
-    track_hash: u64,
-    fs_lyrics: Option<&crate::ui::fullscreen_lyrics::FullscreenLyrics>,
     show_romaji: bool,
 ) {
-    let current_pos_secs = player.engine.position().as_secs_f64();
-
-    let seek_target_ms = if let Some(ref lyrics) = player.lyrics {
-        if lyrics.lines.is_empty() {
-            render_no_lyrics_card(ui, player.is_loading_lyrics, theme, panel_rect);
-            None
-        } else if lyrics.is_synced {
-            render_synced_lyrics(
-                ui,
-                lyrics,
-                current_pos_secs,
-                theme,
-                track_hash,
-                fs_lyrics,
-                show_romaji,
-                player.synced_autoscroll,
-                player.lyrics_font_size,
-            )
-        } else {
-            render_plain_lyrics(ui, lyrics, theme, panel_rect, player.lyrics_font_size);
-            None
-        }
-    } else {
-        render_no_lyrics_card(ui, player.is_loading_lyrics, theme, panel_rect);
-        None
+    let pos_ms = (player.engine.position().as_secs_f64() * 1000.0).max(0.0) as u64;
+    let is_playing = player.engine.is_playing() || player.is_stream_active();
+    let cfg = LyricsViewConfig {
+        font_size: (player.lyrics_font_size * 1.45).clamp(22.0, 38.0),
+        line_spacing: 18.0,
+        autoscroll: player.synced_autoscroll,
+        word_sync_estimate: player.word_sync_estimate,
+        show_romaji,
+        alignment: Align::LEFT,
+        show_active_bar: true,
+        show_offset_controls: true,
+        global_offset_ms: player.global_lyrics_offset_ms,
+        track_offset_ms: player.lyrics_offset_ms,
+        max_width: None,
     };
 
-    if let Some(ms) = seek_target_ms {
-        player.engine.seek(Duration::from_millis(ms));
-    }
-}
-
-/// Renders synchronized .lrc lyrics with content-local auto-centering scroll,
-/// manual wheel scroll respect, and high-contrast visual hierarchy.
-#[allow(clippy::too_many_arguments)]
-fn render_synced_lyrics(
-    ui: &mut Ui,
-    lyrics: &Lyrics,
-    current_pos_secs: f64,
-    theme: &Theme,
-    track_hash: u64,
-    fs_lyrics: Option<&crate::ui::fullscreen_lyrics::FullscreenLyrics>,
-    show_romaji: bool,
-    synced_autoscroll: bool,
-    lyrics_font_size: f32,
-) -> Option<u64> {
-    let font_scale = (lyrics_font_size / 18.0).clamp(0.75, 1.6);
-    let viewport_h = ui.available_height().max(1.0);
-    let scroll_state_id = Id::new("fullscreen_lyrics_scroll_state");
-    let mut scroll_state: LyricsScrollState = ui
-        .data(|d| d.get_temp(scroll_state_id))
-        .unwrap_or_default();
-
-    let now_secs = ui.input(|i| i.time);
-    let track_changed = scroll_state.last_track_key != track_hash;
-    if track_changed {
-        scroll_state.last_track_key = track_hash;
-        scroll_state.manual_scroll_until = 0.0;
-        scroll_state.last_active_idx = None;
-    }
-
-    let active_line_idx = calculate_active_line_index(&lyrics.lines, current_pos_secs);
-
-    let mut seek_target: Option<u64> = None;
-    let mut detected_target_y: Option<f32> = None;
-
-    let scroll_area_output = ScrollArea::vertical()
-        .id_salt("fullscreen_lyrics_scroll")
-        .vertical_scroll_offset(scroll_state.current_y)
-        .auto_shrink([false, false])
-        .show(ui, |s_ui| {
-            let content_origin_y = s_ui.cursor().top();
-            s_ui.add_space(viewport_h * 0.42);
-
-            for (idx, line) in lyrics.lines.iter().enumerate() {
-                let is_active = Some(idx) == active_line_idx;
-                let trimmed = line.text.trim();
-                let is_instrumental = is_instrumental_break(trimmed);
-                let display_text = format_lyric_line_display(trimmed);
-                let style = compute_line_style(idx, active_line_idx, is_instrumental);
-
-                let line_romaji = if show_romaji && !is_instrumental {
-                    fs_lyrics
-                        .and_then(|fl| fl.lines.get(idx))
-                        .and_then(|fl_line| fl_line.romaji.as_deref())
-                } else {
-                    None
-                };
-
-                let (line_response, line_has_romaji) = if let Some(romaji_str) = line_romaji {
-                    let avail_w = s_ui.available_width().max(120.0);
-                    let wrap_width = (avail_w - 40.0).max(100.0);
-
-                    let mut main_rich = RichText::new(display_text)
-                        .size(style.font_size * font_scale)
-                        .color(style.color);
-                    if style.is_strong {
-                        main_rich = main_rich.strong();
-                    }
-                    let main_widget: egui::WidgetText = main_rich.into();
-                    let main_galley = main_widget.into_galley(
-                        s_ui,
-                        Some(egui::TextWrapMode::Wrap),
-                        wrap_width,
-                        egui::TextStyle::Body,
-                    );
-
-                    let romaji_color = if is_active {
-                        Color32::from_white_alpha(210)
-                    } else {
-                        match active_line_idx {
-                            Some(active) => {
-                                if idx < active {
-                                    Color32::from_white_alpha(65)
-                                } else if idx == active + 1 {
-                                    Color32::from_white_alpha(115)
-                                } else {
-                                    Color32::from_white_alpha(95)
-                                }
-                            }
-                            None => {
-                                if idx == 0 {
-                                    Color32::from_white_alpha(115)
-                                } else {
-                                    Color32::from_white_alpha(65)
-                                }
-                            }
-                        }
-                    };
-                    let romaji_size = if is_active { 15.0 } else { 12.5 } * font_scale;
-                    let romaji_rich = RichText::new(romaji_str)
-                        .size(romaji_size)
-                        .color(romaji_color);
-                    let romaji_widget: egui::WidgetText = romaji_rich.into();
-                    let romaji_galley = romaji_widget.into_galley(
-                        s_ui,
-                        Some(egui::TextWrapMode::Wrap),
-                        wrap_width,
-                        egui::TextStyle::Body,
-                    );
-
-                    let pad_x = 8.0;
-                    let pad_y = 4.0;
-                    let gap_y = 3.0;
-                    let block_w = main_galley.size().x.max(romaji_galley.size().x);
-                    let block_h = main_galley.size().y + gap_y + romaji_galley.size().y;
-                    let desired_size = vec2(block_w + pad_x * 2.0, block_h + pad_y * 2.0);
-
-                    let resp = s_ui.horizontal(|h_ui| {
-                        h_ui.add_space(20.0);
-                        let (rect, resp) = h_ui.allocate_exact_size(desired_size, Sense::click());
-                        if resp.hovered() && !is_active {
-                            h_ui.painter().rect_filled(
-                                rect,
-                                Rounding::same(6.0),
-                                Color32::from_rgba_premultiplied(255, 255, 255, 14),
-                            );
-                        }
-
-                        let main_pos = pos2(rect.min.x + pad_x, rect.min.y + pad_y);
-                        let romaji_pos = pos2(rect.min.x + pad_x, rect.min.y + pad_y + main_galley.size().y + gap_y);
-
-                        h_ui.painter().galley(main_pos, main_galley, style.color);
-                        h_ui.painter().galley(romaji_pos, romaji_galley, romaji_color);
-
-                        resp
-                    }).inner;
-
-                    (resp, true)
-                } else {
-                    let mut rich = RichText::new(display_text)
-                        .size(style.font_size * font_scale)
-                        .color(style.color);
-                    if style.is_strong {
-                        rich = rich.strong();
-                    }
-
-                    let resp = s_ui.horizontal(|h_ui| {
-                        h_ui.add_space(20.0);
-                        h_ui.add(
-                            egui::Button::new(rich)
-                                .fill(Color32::TRANSPARENT)
-                                .stroke(Stroke::NONE)
-                                .rounding(Rounding::same(8.0)),
-                        )
-                    }).inner;
-
-                    (resp, false)
-                };
-
-                if is_active {
-                    let local_center_y = line_response.rect.center().y - content_origin_y;
-                    detected_target_y = Some(calculate_target_scroll_y(local_center_y, viewport_h));
-
-                    // Glowing accent vertical bar next to the active line
-                    let bar_h = if line_has_romaji {
-                        (line_response.rect.height() - 6.0).clamp(24.0, 56.0)
-                    } else {
-                        (line_response.rect.height() - 8.0).clamp(16.0, 32.0)
-                    };
-                    let bar_rect = Rect::from_center_size(
-                        pos2(line_response.rect.min.x - 14.0, line_response.rect.center().y),
-                        vec2(4.0, bar_h),
-                    );
-                    // Glowing aura
-                    s_ui.painter().rect_filled(
-                        bar_rect.expand(3.0),
-                        Rounding::same(4.0),
-                        Color32::from_rgba_premultiplied(
-                            theme.accent.r(),
-                            theme.accent.g(),
-                            theme.accent.b(),
-                            45,
-                        ),
-                    );
-                    // Crisp indicator bar
-                    s_ui.painter().rect_filled(bar_rect, Rounding::same(2.0), theme.accent);
-                }
-
-                if line_response.hovered() {
-                    s_ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                    if !is_active && !line_has_romaji {
-                        s_ui.painter().rect_filled(
-                            line_response.rect.expand2(vec2(8.0, 2.0)),
-                            Rounding::same(6.0),
-                            Color32::from_rgba_premultiplied(255, 255, 255, 14),
-                        );
-                    }
-                }
-
-                if line_response.clicked() {
-                    seek_target = Some(line.timestamp_ms);
-                }
-
-                if line_has_romaji {
-                    s_ui.add_space(15.0);
-                } else {
-                    s_ui.add_space(8.0);
-                }
-            }
-
-            s_ui.add_space(viewport_h * 0.42);
-        });
-
-    if let Some(target) = detected_target_y {
-        scroll_state.target_y = target;
-    } else if active_line_idx.is_none() {
-        scroll_state.target_y = 0.0;
-    }
-
-    if seek_target.is_some() {
-        scroll_state.manual_scroll_until = 0.0;
-    }
-
-    // Requirement 2: Manual wheel scroll respect & smooth interpolation
-    let actual_offset_y = scroll_area_output.state.offset.y;
-    let wheel_delta = ui.input(|i| i.raw_scroll_delta.y.abs() + i.smooth_scroll_delta.y.abs());
-    let offset_diff = (actual_offset_y - scroll_state.current_y).abs();
-    let is_dragging = ui.input(|i| i.pointer.is_decidedly_dragging());
-
-    if (offset_diff > 0.5 && (wheel_delta > 0.0 || is_dragging)) || wheel_delta > 0.0 {
-        scroll_state.current_y = actual_offset_y;
-        scroll_state.manual_scroll_until = now_secs + 2.5;
-    }
-
-    if !synced_autoscroll {
-        scroll_state.current_y = actual_offset_y;
-    } else if now_secs >= scroll_state.manual_scroll_until {
-        if track_changed || (scroll_state.target_y - scroll_state.current_y).abs() > viewport_h * 1.5 {
-            scroll_state.current_y = scroll_state.target_y;
-        } else {
-            let dt = ui.input(|i| i.stable_dt);
-            scroll_state.current_y = lerp_scroll(scroll_state.current_y, scroll_state.target_y, dt);
-            if (scroll_state.target_y - scroll_state.current_y).abs() > 0.5 {
-                ui.ctx().request_repaint();
-            }
+    match render_player_lyrics(
+        ui,
+        "fullscreen_lyrics_scroll",
+        player,
+        pos_ms,
+        is_playing,
+        theme,
+        cfg,
+    ) {
+        Some(Ok(LyricsViewAction::SeekMs(ms))) => {
+            player.engine.seek(Duration::from_millis(ms));
         }
-    } else {
-        let remaining_secs = (scroll_state.manual_scroll_until - now_secs).max(0.0);
-        ui.ctx().request_repaint_after(Duration::from_secs_f64(remaining_secs));
+        Some(Ok(LyricsViewAction::AdjustOffsetMs(delta))) => {
+            player.adjust_lyrics_offset_ms(delta);
+        }
+        Some(Ok(LyricsViewAction::ResetOffset)) => {
+            player.set_lyrics_offset_ms(0);
+        }
+        Some(Err(())) => {}
+        None => {
+            render_no_lyrics_card(ui, player.is_loading_lyrics, theme, panel_rect);
+        }
     }
-
-    scroll_state.last_active_idx = active_line_idx;
-    ui.data_mut(|d| d.insert_temp(scroll_state_id, scroll_state));
-
-    seek_target
-}
-
-/// Renders unsynchronized plain lyrics.
-fn render_plain_lyrics(
-    ui: &mut Ui,
-    lyrics: &Lyrics,
-    theme: &Theme,
-    panel_rect: Rect,
-    lyrics_font_size: f32,
-) {
-    let font_size = (lyrics_font_size * 0.95).max(13.0);
-    ScrollArea::vertical()
-        .auto_shrink([false, false])
-        .show(ui, |s_ui| {
-            s_ui.add_space(32.0);
-            for line in &lyrics.lines {
-                let rich = RichText::new(&line.text)
-                    .size(font_size)
-                    .color(theme.text_secondary);
-                s_ui.label(rich);
-                s_ui.add_space(8.0);
-            }
-            s_ui.add_space(panel_rect.height() * 0.3);
-        });
 }
 
 /// Renders a calm minimalist card when no lyrics are available.
@@ -1457,7 +983,7 @@ fn render_floating_exit_button(
 mod tests {
     use super::*;
     use crate::config::AppConfig;
-    use crate::lyrics::LyricLine;
+    use crate::lyrics::{LyricLine, Lyrics};
 
     #[test]
     fn test_track_key_formatting() {
@@ -1648,160 +1174,6 @@ mod tests {
     }
 
     #[test]
-    fn test_calculate_target_scroll_y_content_local() {
-        let viewport_h = 1000.0;
-        // Top spacer is at viewport_h * 0.42 = 420.0
-        // Line 0 center with 40px height is at 440.0
-        let line_0_center = 440.0;
-        let target_0 = calculate_target_scroll_y(line_0_center, viewport_h);
-        // (440.0 - 450.0).max(0.0) == 0.0
-        assert_eq!(target_0, 0.0);
-
-        // Mid-track line at local_center 1200.0
-        let target_mid = calculate_target_scroll_y(1200.0, viewport_h);
-        assert_eq!(target_mid, 1200.0 - 450.0);
-        // When scrolled by target_mid, on-screen line center is exactly 45% of viewport
-        let onscreen_center = 1200.0 - target_mid;
-        assert_eq!(onscreen_center, viewport_h * 0.45);
-    }
-
-    #[test]
-    fn test_lerp_scroll_convergence() {
-        let cur = 100.0;
-        let target = 200.0;
-        let next = lerp_scroll(cur, target, 0.016);
-        // With dt=0.016, t = 0.016 * 8.0 = 0.128, delta = 12.8
-        assert!(next > cur && next < target);
-
-        // Static convergence
-        assert_eq!(lerp_scroll(200.0, 200.0, 0.016), 200.0);
-
-        // Clamped dt test
-        let next_huge_dt = lerp_scroll(cur, target, 5.0);
-        assert!(next_huge_dt <= target);
-    }
-
-    #[test]
-    fn test_compute_line_style_hierarchy() {
-        let active_idx = Some(2);
-
-        // Past lines: 16px, muted white alpha 95
-        let past_style = compute_line_style(0, active_idx, false);
-        assert_eq!(past_style.font_size, 16.0);
-        assert_eq!(past_style.color, Color32::from_white_alpha(95));
-        assert!(!past_style.is_strong);
-        assert!(!past_style.is_active);
-
-        // Active line: 28px, crisp bold white, active
-        let active_style = compute_line_style(2, active_idx, false);
-        assert_eq!(active_style.font_size, 28.0);
-        assert_eq!(active_style.color, Color32::WHITE);
-        assert!(active_style.is_strong);
-        assert!(active_style.is_active);
-
-        // Next upcoming line (active + 1): 18px, alpha 175
-        let next_style = compute_line_style(3, active_idx, false);
-        assert_eq!(next_style.font_size, 18.0);
-        assert_eq!(next_style.color, Color32::from_white_alpha(175));
-        assert!(!next_style.is_strong);
-        assert!(!next_style.is_active);
-
-        // Upcoming lines (active + 2): 16px, alpha 115
-        let upcoming_style = compute_line_style(4, active_idx, false);
-        assert_eq!(upcoming_style.font_size, 16.0);
-        assert_eq!(upcoming_style.color, Color32::from_white_alpha(115));
-        assert!(!upcoming_style.is_strong);
-        assert!(!upcoming_style.is_active);
-    }
-
-    #[test]
-    fn test_compute_line_style_instrumental_and_no_active() {
-        // Instrumental active break: 28px with lower opacity
-        let active_break = compute_line_style(1, Some(1), true);
-        assert_eq!(active_break.font_size, 28.0);
-        assert_eq!(active_break.color, Color32::from_white_alpha(150));
-        assert!(active_break.is_active);
-
-        // No active line (before song starts)
-        let first_style = compute_line_style(0, None, false);
-        assert_eq!(first_style.font_size, 18.0);
-        assert_eq!(first_style.color, Color32::from_white_alpha(175));
-
-        let later_style = compute_line_style(1, None, false);
-        assert_eq!(later_style.font_size, 16.0);
-        assert_eq!(later_style.color, Color32::from_white_alpha(115));
-    }
-
-    #[test]
-    fn test_instrumental_break_detection_and_formatting() {
-        assert!(is_instrumental_break(""));
-        assert!(is_instrumental_break("   "));
-        assert!(is_instrumental_break("..."));
-        assert!(is_instrumental_break("···"));
-        assert!(is_instrumental_break("· · ·"));
-        assert!(is_instrumental_break("---"));
-        assert!(!is_instrumental_break("Never gonna give you up"));
-
-        assert_eq!(format_lyric_line_display("..."), "· · ·");
-        assert_eq!(format_lyric_line_display("  Hello world  "), "Hello world");
-    }
-
-    #[test]
-    fn test_calculate_active_line_index_early_threshold() {
-        let lines = vec![
-            LyricLine { timestamp_ms: 2000, text: "Line 0".to_string() },
-            LyricLine { timestamp_ms: 5000, text: "Line 1".to_string() },
-            LyricLine { timestamp_ms: 10000, text: "Line 2".to_string() },
-        ];
-
-        // Well before line 0
-        assert_eq!(calculate_active_line_index(&lines, 0.5), None);
-
-        // 1.94s is before threshold (1.94 + 0.05 = 1.99 < 2.00)
-        assert_eq!(calculate_active_line_index(&lines, 1.94), None);
-
-        // 1.96s activates line 0 with 50ms early highlight (1.96 + 0.05 = 2.01 >= 2.00)
-        assert_eq!(calculate_active_line_index(&lines, 1.96), Some(0));
-
-        // 3.0s is inside line 0
-        assert_eq!(calculate_active_line_index(&lines, 3.0), Some(0));
-
-        // 4.96s activates line 1
-        assert_eq!(calculate_active_line_index(&lines, 4.96), Some(1));
-
-        // 15.0s is past the final line
-        assert_eq!(calculate_active_line_index(&lines, 15.0), Some(2));
-
-        // NaN handling
-        assert_eq!(calculate_active_line_index(&lines, f64::NAN), None);
-
-        // Empty lines
-        assert_eq!(calculate_active_line_index(&[], 2.0), None);
-    }
-
-    #[test]
-    fn test_lyrics_scroll_state_struct() {
-        let mut state = LyricsScrollState::default();
-        assert_eq!(state.current_y, 0.0);
-        assert_eq!(state.target_y, 0.0);
-        assert_eq!(state.last_active_idx, None);
-        assert_eq!(state.manual_scroll_until, 0.0);
-        assert_eq!(state.last_track_key, 0);
-
-        state.current_y = 150.0;
-        state.target_y = 300.0;
-        state.last_active_idx = Some(4);
-        state.manual_scroll_until = 12.5;
-        state.last_track_key = 42;
-
-        assert_eq!(state.current_y, 150.0);
-        assert_eq!(state.target_y, 300.0);
-        assert_eq!(state.last_active_idx, Some(4));
-        assert_eq!(state.manual_scroll_until, 12.5);
-        assert_eq!(state.last_track_key, 42);
-    }
-
-    #[test]
     fn test_format_local_clock_12h() {
         let clock = format_local_clock_12h();
         assert!(!clock.is_empty());
@@ -1915,6 +1287,40 @@ mod tests {
                     &mut on_exit,
                 );
 
+                assert!(!on_exit);
+            });
+        });
+    }
+
+    #[test]
+    fn test_render_fullscreen_elrc_word_synced_with_color_overrides() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut cfg = AppConfig::default();
+                cfg.lyrics.global_lyrics_offset_ms = 250;
+                cfg.lyrics.lyrics_colors.active_color = Some([255, 220, 120]);
+                cfg.lyrics.lyrics_colors.upcoming_color = Some([140, 140, 160]);
+                let mut player = PlayerController::new(&cfg);
+                player.synced_lyrics = Some(crate::lyrics::parse_lyrics(
+                    "[00:01.00] <00:01.00> Hello <00:01.50> word <00:02.00> sync",
+                    crate::lyrics::LyricsSource::LocalElrc,
+                ));
+
+                let mut theme = Theme::from_name("Eclipse", None);
+                theme.apply_color_overrides(&cfg.appearance.terminal_colors, &cfg.lyrics.lyrics_colors);
+                let mut art_manager = AlbumArtManager::new();
+                let mut ambient_cache = AmbientBlurCache::new();
+                let mut on_exit = false;
+
+                render_cinematic_fullscreen(
+                    ui,
+                    &mut player,
+                    &theme,
+                    &mut art_manager,
+                    &mut ambient_cache,
+                    &mut on_exit,
+                );
                 assert!(!on_exit);
             });
         });

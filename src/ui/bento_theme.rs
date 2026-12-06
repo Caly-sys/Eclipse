@@ -5,35 +5,54 @@ use crate::ui::theme::Theme;
 // 1. Dynamic BentoPalette Engine (Settings Theme & Accent Driven)
 // ============================================================================
 
-/// Dynamic Feishin matte-slate design palette driven by Settings Theme & Accent color.
+/// Dynamic design palette driven by the active Theme tokens.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BentoPalette {
     /// Top chrome bar & bottom player dock surface
     pub bg_bar: Color32,
+    /// Bottom player dock surface (matches bg_bar on standard themes; #4E2022 on Crimson Terminal)
+    pub bg_player_bar: Color32,
+    /// Top border color for the bottom player bar
+    pub player_bar_border: Color32,
     /// Left navigation rail & right inspector surface
     pub bg_sidebar: Color32,
     /// Main center viewport surface
     pub bg_center: Color32,
-    /// Borderless elevated cards, search inputs, secondary buttons
+    /// Elevated cards, search inputs, secondary buttons
     pub bg_card: Color32,
     /// Hover highlight for elevated cards and buttons
     pub bg_card_hover: Color32,
-    /// Ultra-subtle dark pane divider - NEVER white
+    /// Pane divider / hairline border
     pub seam: Color32,
     /// Soft low-alpha atmospheric gradient glow matching active theme/accent
     pub header_glow: Color32,
     /// Primary brand accent (play button, seek fill, active indicators)
     pub accent: Color32,
+    /// Muted accent / flat ochre buttons
+    pub accent_muted: Color32,
+    /// Dark foreground text on accent fills
+    pub accent_text: Color32,
     /// Soft accent tint for active pills, list selections, and lyric highlight (~34 alpha)
     pub accent_soft: Color32,
     /// Strong accent tint for borders and audio analyzer meters (~85 alpha)
     pub accent_strong: Color32,
+    /// Active filter/tab chip colors
+    pub chip_active_bg: Color32,
+    pub chip_active_fg: Color32,
+    /// Bottom dock play button colors
+    pub play_btn_bg: Color32,
+    pub play_btn_fg: Color32,
     /// High-contrast text for titles and active lyrics
     pub text_primary: Color32,
     /// Secondary text for artists, album names, subheadings
     pub text_secondary: Color32,
     /// Muted secondary text for metadata and section headers
     pub text_muted: Color32,
+    /// Geometry & behavior tokens
+    pub card_rounding: f32,
+    pub button_rounding: f32,
+    pub frame_border_width: f32,
+    pub use_monospace_ui: bool,
 }
 
 impl BentoPalette {
@@ -113,6 +132,8 @@ impl BentoPalette {
 
         Self {
             bg_bar,
+            bg_player_bar: bg_bar,
+            player_bar_border: seam,
             bg_sidebar,
             bg_center,
             bg_card,
@@ -120,29 +141,80 @@ impl BentoPalette {
             seam,
             header_glow,
             accent,
+            accent_muted: accent_soft,
+            accent_text: Color32::from_rgb(16, 18, 22),
             accent_soft,
             accent_strong,
+            chip_active_bg: accent,
+            chip_active_fg: Color32::from_rgb(16, 18, 22),
+            play_btn_bg: accent,
+            play_btn_fg: Color32::WHITE,
             text_primary,
             text_secondary,
             text_muted,
+            card_rounding: CARD_RADIUS,
+            button_rounding: CARD_RADIUS,
+            frame_border_width: 0.0,
+            use_monospace_ui: false,
         }
     }
 
-    /// Derives BentoPalette directly from an active Theme reference.
+    /// Derives BentoPalette directly from all semantic tokens on an active Theme.
     pub fn from_theme(theme: &Theme) -> Self {
-        Self::from_settings(&theme.name, Some([theme.accent.r(), theme.accent.g(), theme.accent.b()]))
+        let accent = theme.accent;
+        let accent_soft = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 34);
+        let accent_strong = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 85);
+        let header_glow = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 22);
+        let bg_bar = if theme.supports_cli_mode {
+            theme.bg_sidebar
+        } else {
+            theme.bg_player_bar
+        };
+
+        Self {
+            bg_bar,
+            bg_player_bar: theme.bg_player_bar,
+            player_bar_border: theme.player_bar_border(),
+            bg_sidebar: theme.bg_sidebar,
+            bg_center: theme.bg_canvas,
+            bg_card: theme.bg_surface,
+            bg_card_hover: theme.surface_hover,
+            seam: theme.border_frame,
+            header_glow,
+            accent,
+            accent_muted: theme.accent_muted,
+            accent_text: theme.accent_text,
+            accent_soft,
+            accent_strong,
+            chip_active_bg: theme.chip_active_bg,
+            chip_active_fg: theme.chip_active_fg,
+            play_btn_bg: theme.play_btn_bg,
+            play_btn_fg: theme.play_btn_fg,
+            text_primary: theme.text_primary,
+            text_secondary: theme.text_secondary,
+            text_muted: theme.text_muted,
+            card_rounding: theme.card_rounding,
+            button_rounding: theme.button_rounding,
+            frame_border_width: theme.frame_border_width,
+            use_monospace_ui: theme.use_monospace_ui,
+        }
     }
 
-    /// Center stage panel frame with flat matte fill and Stroke::NONE.
+    /// Center stage panel frame driven by theme tokens.
     pub fn panel_frame(&self) -> Frame {
+        let stroke = if self.frame_border_width > 0.0 {
+            Stroke::new(self.frame_border_width, self.seam)
+        } else {
+            Stroke::NONE
+        };
         Frame::none()
             .fill(self.bg_center)
             .rounding(Rounding::ZERO)
-            .stroke(Stroke::NONE)
+            .stroke(stroke)
             .inner_margin(Margin::same(10.0_f32))
     }
 
-    /// Sidebar rail and right inspector frame with flat matte fill and Stroke::NONE.
+    /// Sidebar rail and right inspector frame driven by theme tokens.
     pub fn sidebar_frame(&self) -> Frame {
         Frame::none()
             .fill(self.bg_sidebar)
@@ -151,21 +223,26 @@ impl BentoPalette {
             .inner_margin(Margin::ZERO)
     }
 
-    /// Floating bottom player bar frame with flat matte fill and Stroke::NONE.
+    /// Floating bottom player bar frame driven by theme tokens.
     pub fn dock_frame(&self) -> Frame {
         Frame::none()
-            .fill(self.bg_bar)
+            .fill(self.bg_player_bar)
             .rounding(Rounding::ZERO)
             .stroke(Stroke::NONE)
             .inner_margin(Margin::symmetric(14.0_f32, 8.0_f32))
     }
 
-    /// Borderless elevated card frame with fill and Stroke::NONE.
+    /// Elevated card frame driven by theme tokens.
     pub fn card_frame(&self) -> Frame {
+        let stroke = if self.frame_border_width > 0.0 {
+            Stroke::new(self.frame_border_width, self.seam)
+        } else {
+            Stroke::NONE
+        };
         Frame::none()
             .fill(self.bg_card)
-            .rounding(Rounding::same(CARD_RADIUS))
-            .stroke(Stroke::NONE)
+            .rounding(Rounding::same(self.card_rounding))
+            .stroke(stroke)
             .inner_margin(Margin::same(8.0_f32))
     }
 }
@@ -297,45 +374,62 @@ pub fn bento_card_frame() -> Frame {
 pub fn apply_bento_visuals(ctx: &egui::Context, palette: &BentoPalette) {
     let mut visuals = egui::Visuals::dark();
 
-    // Matte-slate fills matching the surface ramp
+    let border_stroke = if palette.frame_border_width > 0.0 {
+        Stroke::new(palette.frame_border_width, palette.seam)
+    } else {
+        Stroke::NONE
+    };
+    let window_rounding = if palette.frame_border_width > 0.0 {
+        Rounding::same(palette.card_rounding)
+    } else {
+        Rounding::same(BENTO_RADIUS)
+    };
+    let widget_rounding = Rounding::same(palette.button_rounding);
+
+    // Matte-slate / theme token fills matching the surface ramp
     visuals.panel_fill = palette.bg_center;
     visuals.window_fill = palette.bg_sidebar;
     visuals.extreme_bg_color = palette.bg_bar;
     visuals.faint_bg_color = palette.bg_card;
     visuals.code_bg_color = palette.bg_card;
-    visuals.window_stroke = Stroke::NONE;
-    visuals.window_rounding = Rounding::same(BENTO_RADIUS);
-    visuals.menu_rounding = Rounding::same(CARD_RADIUS);
+    visuals.window_stroke = border_stroke;
+    visuals.window_rounding = window_rounding;
+    visuals.menu_rounding = Rounding::same(palette.card_rounding);
 
-    // Eliminate default bright white outlines on widgets
+    // Widget visuals
     visuals.widgets.noninteractive.bg_fill = palette.bg_card;
     visuals.widgets.noninteractive.weak_bg_fill = palette.bg_center;
-    visuals.widgets.noninteractive.bg_stroke = Stroke::NONE;
-    visuals.widgets.noninteractive.rounding = Rounding::same(CARD_RADIUS);
+    visuals.widgets.noninteractive.bg_stroke = border_stroke;
+    visuals.widgets.noninteractive.rounding = widget_rounding;
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, palette.text_primary);
 
-    visuals.widgets.inactive.bg_fill = palette.bg_card;
-    visuals.widgets.inactive.weak_bg_fill = palette.bg_card;
-    visuals.widgets.inactive.bg_stroke = Stroke::NONE;
-    visuals.widgets.inactive.rounding = Rounding::same(CARD_RADIUS);
+    let inactive_fill = if palette.frame_border_width > 0.0 {
+        palette.bg_card_hover
+    } else {
+        palette.bg_card
+    };
+    visuals.widgets.inactive.bg_fill = inactive_fill;
+    visuals.widgets.inactive.weak_bg_fill = inactive_fill;
+    visuals.widgets.inactive.bg_stroke = border_stroke;
+    visuals.widgets.inactive.rounding = widget_rounding;
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, palette.text_muted);
 
     visuals.widgets.hovered.bg_fill = palette.bg_card_hover;
     visuals.widgets.hovered.weak_bg_fill = palette.bg_card_hover;
-    visuals.widgets.hovered.bg_stroke = Stroke::NONE;
-    visuals.widgets.hovered.rounding = Rounding::same(CARD_RADIUS);
+    visuals.widgets.hovered.bg_stroke = border_stroke;
+    visuals.widgets.hovered.rounding = widget_rounding;
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, palette.text_primary);
 
     visuals.widgets.active.bg_fill = palette.accent_soft;
     visuals.widgets.active.weak_bg_fill = palette.accent_soft;
-    visuals.widgets.active.bg_stroke = Stroke::NONE;
-    visuals.widgets.active.rounding = Rounding::same(CARD_RADIUS);
+    visuals.widgets.active.bg_stroke = border_stroke;
+    visuals.widgets.active.rounding = widget_rounding;
     visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, palette.text_primary);
 
     visuals.widgets.open.bg_fill = palette.bg_card;
     visuals.widgets.open.weak_bg_fill = palette.bg_card;
-    visuals.widgets.open.bg_stroke = Stroke::NONE;
-    visuals.widgets.open.rounding = Rounding::same(CARD_RADIUS);
+    visuals.widgets.open.bg_stroke = border_stroke;
+    visuals.widgets.open.rounding = widget_rounding;
 
     // Muted brand selection colors
     visuals.selection.bg_fill = palette.accent_soft;
@@ -343,8 +437,18 @@ pub fn apply_bento_visuals(ctx: &egui::Context, palette: &BentoPalette) {
 
     ctx.set_visuals(visuals);
 
-    // Subtle floating dark scrollbars with zero bright borders
+    // Subtle floating dark scrollbars and dynamic monospace/proportional text styles
+    let target_family = if palette.use_monospace_ui {
+        egui::FontFamily::Monospace
+    } else {
+        egui::FontFamily::Proportional
+    };
     ctx.style_mut(|style| {
+        for (text_style, font_id) in style.text_styles.iter_mut() {
+            if *text_style != egui::TextStyle::Monospace {
+                font_id.family = target_family.clone();
+            }
+        }
         style.spacing.scroll.bar_width = 6.0_f32;
         style.spacing.scroll.bar_inner_margin = 2.0_f32;
         style.spacing.scroll.bar_outer_margin = 2.0_f32;

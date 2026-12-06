@@ -133,6 +133,91 @@ impl EqualizerSettings {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum OverlayAnchor {
+    #[default]
+    BottomRight,
+    BottomLeft,
+    Center,
+}
+
+impl OverlayAnchor {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            OverlayAnchor::BottomRight => "BottomRight",
+            OverlayAnchor::BottomLeft => "BottomLeft",
+            OverlayAnchor::Center => "Center",
+        }
+    }
+
+    pub fn from_str_value(val: &str) -> Self {
+        match val {
+            "BottomLeft" => OverlayAnchor::BottomLeft,
+            "Center" => OverlayAnchor::Center,
+            _ => OverlayAnchor::BottomRight,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum WallpaperFit {
+    #[default]
+    Cover,
+    Contain,
+}
+
+impl WallpaperFit {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            WallpaperFit::Cover => "Cover",
+            WallpaperFit::Contain => "Contain",
+        }
+    }
+
+    pub fn from_str_value(val: &str) -> Self {
+        match val {
+            "Contain" => WallpaperFit::Contain,
+            _ => WallpaperFit::Cover,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct TerminalColorOverrides {
+    pub canvas_bg: Option<[u8; 3]>,
+    pub player_bar_bg: Option<[u8; 3]>,
+    pub accent: Option<[u8; 3]>,
+    pub border: Option<[u8; 3]>,
+    pub text_primary: Option<[u8; 3]>,
+}
+
+impl TerminalColorOverrides {
+    pub fn is_empty(&self) -> bool {
+        self.canvas_bg.is_none()
+            && self.player_bar_bg.is_none()
+            && self.accent.is_none()
+            && self.border.is_none()
+            && self.text_primary.is_none()
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct LyricsColorOverrides {
+    pub active_color: Option<[u8; 3]>,
+    pub upcoming_color: Option<[u8; 3]>,
+    pub inactive_color: Option<[u8; 3]>,
+}
+
+impl LyricsColorOverrides {
+    pub fn is_empty(&self) -> bool {
+        self.active_color.is_none()
+            && self.upcoming_color.is_none()
+            && self.inactive_color.is_none()
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct AppearanceSettings {
@@ -142,6 +227,17 @@ pub struct AppearanceSettings {
     pub compact_sidebar: bool,
     pub show_spectrum_default: bool,
     pub close_to_tray: bool,
+    pub overlay_enabled: bool,
+    pub overlay_image_path: Option<PathBuf>,
+    pub overlay_opacity: f32,
+    pub overlay_scale: f32,
+    pub overlay_anchor: OverlayAnchor,
+    pub overlay_in_full_ui: bool,
+    pub cli_wallpaper_enabled: bool,
+    pub cli_wallpaper_path: Option<PathBuf>,
+    pub cli_wallpaper_dim: f32,
+    pub cli_wallpaper_fit: WallpaperFit,
+    pub terminal_colors: TerminalColorOverrides,
 }
 
 impl Default for AppearanceSettings {
@@ -153,6 +249,17 @@ impl Default for AppearanceSettings {
             compact_sidebar: false,
             show_spectrum_default: true,
             close_to_tray: true,
+            overlay_enabled: false,
+            overlay_image_path: None,
+            overlay_opacity: 0.95,
+            overlay_scale: 1.0,
+            overlay_anchor: OverlayAnchor::BottomRight,
+            overlay_in_full_ui: false,
+            cli_wallpaper_enabled: false,
+            cli_wallpaper_path: None,
+            cli_wallpaper_dim: 0.60,
+            cli_wallpaper_fit: WallpaperFit::Cover,
+            terminal_colors: TerminalColorOverrides::default(),
         }
     }
 }
@@ -184,6 +291,9 @@ pub struct LyricsSettings {
     pub save_lrc_locally: bool,
     pub synced_autoscroll: bool,
     pub lyrics_font_size: f32,
+    pub word_sync_estimate: bool,
+    pub global_lyrics_offset_ms: i64,
+    pub lyrics_colors: LyricsColorOverrides,
 }
 
 impl Default for LyricsSettings {
@@ -193,6 +303,9 @@ impl Default for LyricsSettings {
             save_lrc_locally: true,
             synced_autoscroll: true,
             lyrics_font_size: 18.0,
+            word_sync_estimate: true,
+            global_lyrics_offset_ms: 0,
+            lyrics_colors: LyricsColorOverrides::default(),
         }
     }
 }
@@ -359,9 +472,7 @@ impl Default for AppConfig {
                 theme,
                 accent_color,
                 glass_opacity,
-                compact_sidebar: false,
-                show_spectrum_default: true,
-                close_to_tray: true,
+                ..AppearanceSettings::default()
             },
             library: LibrarySettings {
                 music_folders: folders,
@@ -689,6 +800,12 @@ mod tests {
         assert!(!cfg.appearance.compact_sidebar);
         assert!(cfg.appearance.show_spectrum_default);
         assert!(cfg.appearance.close_to_tray);
+        assert!(!cfg.appearance.overlay_enabled);
+        assert_eq!(cfg.appearance.overlay_image_path, None);
+        assert!((cfg.appearance.overlay_opacity - 0.95).abs() < 1e-6);
+        assert!((cfg.appearance.overlay_scale - 1.0).abs() < 1e-6);
+        assert_eq!(cfg.appearance.overlay_anchor, OverlayAnchor::BottomRight);
+        assert!(!cfg.appearance.overlay_in_full_ui);
 
         assert!(cfg.library.scan_on_startup);
         assert!(!cfg.library.ignore_short_clips);
@@ -989,5 +1106,95 @@ mod tests {
         let json = serde_json::to_string(&cfg).expect("serialize");
         let parsed: AppConfig = serde_json::from_str(&json).expect("deserialize");
         assert!(parsed.library.write_genre_tags_to_files);
+    }
+
+    #[test]
+    fn test_overlay_appearance_serde_roundtrip_and_defaults() {
+        let legacy: AppearanceSettings = serde_json::from_str("{}").expect("legacy empty appearance");
+        assert!(!legacy.overlay_enabled);
+        assert_eq!(legacy.overlay_image_path, None);
+        assert!((legacy.overlay_opacity - 0.95).abs() < 1e-6);
+        assert!((legacy.overlay_scale - 1.0).abs() < 1e-6);
+        assert_eq!(legacy.overlay_anchor, OverlayAnchor::BottomRight);
+        assert!(!legacy.overlay_in_full_ui);
+
+        let mut cfg = AppConfig::default();
+        cfg.appearance.overlay_enabled = true;
+        cfg.appearance.overlay_image_path = Some(PathBuf::from("C:/art/overlay.png"));
+        cfg.appearance.overlay_opacity = 0.75;
+        cfg.appearance.overlay_scale = 1.25;
+        cfg.appearance.overlay_anchor = OverlayAnchor::Center;
+        cfg.appearance.overlay_in_full_ui = true;
+
+        let json = serde_json::to_string(&cfg).expect("serialize overlay config");
+        let decoded: AppConfig = serde_json::from_str(&json).expect("deserialize overlay config");
+        assert!(decoded.appearance.overlay_enabled);
+        assert_eq!(decoded.appearance.overlay_image_path, Some(PathBuf::from("C:/art/overlay.png")));
+        assert!((decoded.appearance.overlay_opacity - 0.75).abs() < 1e-6);
+        assert!((decoded.appearance.overlay_scale - 1.25).abs() < 1e-6);
+        assert_eq!(decoded.appearance.overlay_anchor, OverlayAnchor::Center);
+        assert!(decoded.appearance.overlay_in_full_ui);
+    }
+
+    #[test]
+    fn test_lyrics_word_sync_estimate_defaults_true_and_roundtrips() {
+        let legacy: LyricsSettings = serde_json::from_str("{}").expect("legacy lyrics settings");
+        assert!(legacy.word_sync_estimate);
+
+        let mut cfg = AppConfig::default();
+        cfg.lyrics.word_sync_estimate = false;
+        let json = serde_json::to_string(&cfg).expect("serialize");
+        let decoded: AppConfig = serde_json::from_str(&json).expect("deserialize");
+        assert!(!decoded.lyrics.word_sync_estimate);
+    }
+
+    #[test]
+    fn test_cli_wallpaper_appearance_serde_roundtrip_and_defaults() {
+        let legacy: AppearanceSettings = serde_json::from_str("{}").expect("legacy appearance");
+        assert!(!legacy.cli_wallpaper_enabled);
+        assert_eq!(legacy.cli_wallpaper_path, None);
+        assert!((legacy.cli_wallpaper_dim - 0.60).abs() < 1e-6);
+        assert_eq!(legacy.cli_wallpaper_fit, WallpaperFit::Cover);
+
+        let mut cfg = AppConfig::default();
+        cfg.appearance.cli_wallpaper_enabled = true;
+        cfg.appearance.cli_wallpaper_path = Some(PathBuf::from("C:/wallpapers/moon.jpg"));
+        cfg.appearance.cli_wallpaper_dim = 0.70;
+        cfg.appearance.cli_wallpaper_fit = WallpaperFit::Contain;
+
+        let json = serde_json::to_string(&cfg).expect("serialize");
+        let decoded: AppConfig = serde_json::from_str(&json).expect("deserialize");
+        assert!(decoded.appearance.cli_wallpaper_enabled);
+        assert_eq!(
+            decoded.appearance.cli_wallpaper_path,
+            Some(PathBuf::from("C:/wallpapers/moon.jpg"))
+        );
+        assert!((decoded.appearance.cli_wallpaper_dim - 0.70).abs() < 1e-6);
+        assert_eq!(decoded.appearance.cli_wallpaper_fit, WallpaperFit::Contain);
+    }
+
+    #[test]
+    fn test_color_overrides_and_global_offset_serde_roundtrip() {
+        let legacy_app: AppearanceSettings = serde_json::from_str("{}").expect("legacy app");
+        assert!(legacy_app.terminal_colors.is_empty());
+
+        let legacy_lyr: LyricsSettings = serde_json::from_str("{}").expect("legacy lyrics");
+        assert_eq!(legacy_lyr.global_lyrics_offset_ms, 0);
+        assert!(legacy_lyr.lyrics_colors.is_empty());
+
+        let mut cfg = AppConfig::default();
+        cfg.appearance.terminal_colors.canvas_bg = Some([18, 8, 12]);
+        cfg.appearance.terminal_colors.accent = Some([255, 190, 90]);
+        cfg.lyrics.global_lyrics_offset_ms = 350;
+        cfg.lyrics.lyrics_colors.active_color = Some([255, 255, 255]);
+        cfg.lyrics.lyrics_colors.upcoming_color = Some([160, 140, 140]);
+
+        let json = serde_json::to_string(&cfg).expect("serialize");
+        let decoded: AppConfig = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(decoded.appearance.terminal_colors.canvas_bg, Some([18, 8, 12]));
+        assert_eq!(decoded.appearance.terminal_colors.accent, Some([255, 190, 90]));
+        assert_eq!(decoded.lyrics.global_lyrics_offset_ms, 350);
+        assert_eq!(decoded.lyrics.lyrics_colors.active_color, Some([255, 255, 255]));
+        assert_eq!(decoded.lyrics.lyrics_colors.upcoming_color, Some([160, 140, 140]));
     }
 }

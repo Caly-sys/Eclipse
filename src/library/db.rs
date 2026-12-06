@@ -132,8 +132,31 @@ impl Database {
                 duration_secs REAL NOT NULL,
                 updated_at REAL NOT NULL
             );
-            CREATE INDEX IF NOT EXISTS ix_stream_match_cache_spotify ON stream_match_cache(spotify_id);",
+            CREATE INDEX IF NOT EXISTS ix_stream_match_cache_spotify ON stream_match_cache(spotify_id);
+
+            CREATE TABLE IF NOT EXISTS lyrics_cache (
+                track_key TEXT PRIMARY KEY,
+                raw_lyrics TEXT NOT NULL,
+                source TEXT NOT NULL,
+                updated_at REAL NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS track_lyrics_offsets (
+                track_key TEXT PRIMARY KEY,
+                offset_ms INTEGER NOT NULL DEFAULT 0,
+                updated_at REAL NOT NULL
+            );",
         )?;
+
+        // Migrate legacy `history(track_id, ts)` databases so history reads/writes do not fail.
+        let mut stmt = conn.prepare("PRAGMA table_info(history)")?;
+        let cols: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .filter_map(|r| r.ok())
+            .collect();
+        if cols.iter().any(|c| c == "ts") && !cols.iter().any(|c| c == "timestamp") {
+            conn.execute_batch("ALTER TABLE history RENAME COLUMN ts TO timestamp;")?;
+        }
         Ok(())
     }
 
@@ -352,16 +375,12 @@ impl Database {
     }
 
     pub fn increment_play_count(&self, id: i64) -> Result<()> {
+        let now = now_unix_secs();
         let conn = self.lock_conn();
         conn.execute(
-            "UPDATE tracks SET play_count = play_count + 1 WHERE id = ?1",
-            params![id],
+            "UPDATE tracks SET play_count = play_count + 1, last_played = ?2 WHERE id = ?1",
+            params![id, now],
         )?;
-
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs_f64())
-            .unwrap_or(0.0);
         conn.execute(
             "INSERT INTO history (track_id, timestamp) VALUES (?1, ?2)",
             params![id, now],
@@ -595,7 +614,7 @@ impl Database {
     }
 
     pub fn get_smart_recently_played(&self, limit: usize) -> Result<Vec<Track>> {
-        let history = self.get_recent_history(limit)?;
+        let history = self.get_recent_history(limit).unwrap_or_default();
         if !history.is_empty() {
             return Ok(history);
         }
@@ -606,7 +625,7 @@ impl Database {
                     COALESCE(duration,0.0), COALESCE(bitrate,0), COALESCE(samplerate,0),
                     COALESCE(channels,2), COALESCE(codec,''), COALESCE(filesize,0),
                     COALESCE(play_count,0), COALESCE(favorite,0), COALESCE(has_art,0), COALESCE(folder,''), COALESCE(added,0.0)
-             FROM tracks WHERE play_count > 0 ORDER BY play_count DESC, id DESC LIMIT ?1",
+             FROM tracks WHERE play_count > 0 ORDER BY COALESCE(last_played, 0) DESC, play_count DESC, id DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![limit as i64], map_track_row)?;
         let mut list = Vec::new();
@@ -913,6 +932,71 @@ impl Database {
     pub fn clear_stream_match_cache(&self) -> Result<()> {
         let conn = self.lock_conn();
         conn.execute("DELETE FROM stream_match_cache", [])?;
+        Ok(())
+    }
+
+    /// Look up cached raw lyrics (ELRC/LRC/plain) and source tag for `track_key`.
+    pub fn get_cached_lyrics(&self, track_key: &str) -> Result<Option<(String, String)>> {
+        let conn = self.lock_conn();
+        match conn.query_row(
+            "SELECT raw_lyrics, source FROM lyrics_cache WHERE track_key = ?1",
+            params![track_key],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        ) {
+            Ok(pair) => Ok(Some(pair)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Persist raw lyrics content in `library.db` so repeated loads require zero network/file parsing.
+    pub fn save_cached_lyrics(&self, track_key: &str, raw_lyrics: &str, source: &str) -> Result<()> {
+        let conn = self.lock_conn();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs_f64();
+        conn.execute(
+            "INSERT INTO lyrics_cache (track_key, raw_lyrics, source, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(track_key) DO UPDATE SET
+                 raw_lyrics = excluded.raw_lyrics,
+                 source = excluded.source,
+                 updated_at = excluded.updated_at;",
+            params![track_key, raw_lyrics, source, now],
+        )?;
+        Ok(())
+    }
+
+    /// Read persisted per-track lyrics sync offset in milliseconds (defaults to 0).
+    pub fn get_track_lyrics_offset(&self, track_key: &str) -> Result<i64> {
+        let conn = self.lock_conn();
+        match conn.query_row(
+            "SELECT offset_ms FROM track_lyrics_offsets WHERE track_key = ?1",
+            params![track_key],
+            |row| row.get::<_, i64>(0),
+        ) {
+            Ok(offset) => Ok(offset),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(0),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Persist per-track lyrics sync offset in milliseconds.
+    pub fn set_track_lyrics_offset(&self, track_key: &str, offset_ms: i64) -> Result<()> {
+        let conn = self.lock_conn();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs_f64();
+        conn.execute(
+            "INSERT INTO track_lyrics_offsets (track_key, offset_ms, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(track_key) DO UPDATE SET
+                 offset_ms = excluded.offset_ms,
+                 updated_at = excluded.updated_at;",
+            params![track_key, offset_ms, now],
+        )?;
         Ok(())
     }
 
@@ -2440,5 +2524,108 @@ mod tests {
             assert!(super::is_volume_mounted(std::path::Path::new("C:\\music\\sample.mp3")));
             assert!(!super::is_volume_mounted(std::path::Path::new("Z:\\nonexistent\\drive\\sample.mp3")));
         }
+    }
+
+    #[test]
+    fn test_lyrics_cache_and_offset_persistence() -> Result<(), Box<dyn std::error::Error>> {
+        let db = Database::open_in_memory()?;
+        let key = "C:\\Music\\track.flac";
+
+        assert_eq!(db.get_cached_lyrics(key)?, None);
+        assert_eq!(db.get_track_lyrics_offset(key)?, 0);
+
+        db.save_cached_lyrics(key, "[00:10.00] Hello", "LRCLIB")?;
+        assert_eq!(
+            db.get_cached_lyrics(key)?,
+            Some(("[00:10.00] Hello".to_string(), "LRCLIB".to_string()))
+        );
+
+        db.save_cached_lyrics(key, "[00:10.00] Updated", "Custom")?;
+        assert_eq!(
+            db.get_cached_lyrics(key)?,
+            Some(("[00:10.00] Updated".to_string(), "Custom".to_string()))
+        );
+
+        db.set_track_lyrics_offset(key, -500)?;
+        assert_eq!(db.get_track_lyrics_offset(key)?, -500);
+        db.set_track_lyrics_offset(key, 250)?;
+        assert_eq!(db.get_track_lyrics_offset(key)?, 250);
+        Ok(())
+    }
+
+    #[test]
+    fn test_recently_played_records_reverse_chronological() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::TempDir::new()?;
+        let db = Database::open_at(&dir.path().join("recent.db"))?;
+        let t1 = Track {
+            path: r"C:\Music\track1.flac".to_string(),
+            title: "Track One".to_string(),
+            ..Default::default()
+        };
+        let t2 = Track {
+            path: r"C:\Music\track2.flac".to_string(),
+            title: "Track Two".to_string(),
+            ..Default::default()
+        };
+        let id1 = db.upsert_track(&t1)?;
+        let id2 = db.upsert_track(&t2)?;
+
+        db.increment_play_count(id1)?;
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        db.increment_play_count(id2)?;
+
+        let recent = db.get_smart_recently_played(10)?;
+        assert_eq!(recent.len(), 2);
+        assert_eq!(recent[0].id, id2);
+        assert_eq!(recent[1].id, id1);
+        Ok(())
+    }
+
+    #[test]
+    fn test_legacy_history_ts_column_migration() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::TempDir::new()?;
+        let db_path = dir.path().join("legacy.db");
+        {
+            let raw = Connection::open(&db_path)?;
+            raw.execute_batch(
+                "CREATE TABLE tracks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    path TEXT UNIQUE NOT NULL,
+                    title TEXT DEFAULT '',
+                    artist TEXT DEFAULT '',
+                    albumartist TEXT DEFAULT '',
+                    album TEXT DEFAULT '',
+                    genre TEXT DEFAULT '',
+                    year INTEGER DEFAULT 0,
+                    track INTEGER DEFAULT 0,
+                    duration REAL DEFAULT 0.0,
+                    bitrate INTEGER DEFAULT 0,
+                    samplerate INTEGER DEFAULT 0,
+                    channels INTEGER DEFAULT 2,
+                    codec TEXT DEFAULT '',
+                    filesize INTEGER DEFAULT 0,
+                    play_count INTEGER DEFAULT 0,
+                    last_played REAL,
+                    favorite INTEGER DEFAULT 0,
+                    has_art INTEGER DEFAULT 0,
+                    folder TEXT DEFAULT '',
+                    added REAL DEFAULT 0
+                );
+                CREATE TABLE history (track_id INTEGER, ts REAL);
+                INSERT INTO tracks (id, path, title, play_count) VALUES (1, 'a.flac', 'Alpha', 2);
+                INSERT INTO tracks (id, path, title, play_count) VALUES (2, 'b.flac', 'Beta', 1);
+                INSERT INTO history (track_id, ts) VALUES (1, 100.0);
+                INSERT INTO history (track_id, ts) VALUES (2, 200.0);",
+            )?;
+        }
+
+        let db = Database::open_at(&db_path)?;
+        let initial = db.get_smart_recently_played(10)?;
+        assert_eq!(initial.iter().map(|t| t.id).collect::<Vec<_>>(), vec![2, 1]);
+
+        db.increment_play_count(1)?;
+        let after = db.get_smart_recently_played(10)?;
+        assert_eq!(after.iter().map(|t| t.id).collect::<Vec<_>>(), vec![1, 2]);
+        Ok(())
     }
 }

@@ -140,34 +140,65 @@ impl Lyrics {
         Self::load_with_cache(track_path)
     }
 
-    pub fn load_with_cache(track_path: &Path) -> Option<Self> {
-        // 1. Check sidecar .lrc file: path.with_extension("lrc")
+    /// Return raw lyrics content and source for priority 1 local sources:
+    /// sidecar `.elrc`, sidecar `.lrc`, or embedded audio `Lyrics` tag.
+    pub fn load_local_raw(track_path: &Path) -> Option<(String, crate::lyrics::parser::LyricsSource)> {
+        use crate::lyrics::parser::LyricsSource;
+
+        let elrc_path = track_path.with_extension("elrc");
+        if elrc_path.exists() {
+            if let Ok(content) = fs::read_to_string(&elrc_path) {
+                if !content.trim().is_empty() {
+                    return Some((content, LyricsSource::LocalElrc));
+                }
+            }
+        }
+
         let lrc_path = track_path.with_extension("lrc");
         if lrc_path.exists() {
             if let Ok(content) = fs::read_to_string(&lrc_path) {
                 if !content.trim().is_empty() {
-                    return Some(Self::parse(&content, "Local .lrc"));
+                    return Some((content, LyricsSource::LocalLrc));
                 }
             }
+        }
+
+        if let Ok(tagged_file) = lofty::probe::Probe::open(track_path).and_then(|p| p.read()) {
+            if let Some(tag) = tagged_file.primary_tag().or_else(|| tagged_file.first_tag()) {
+                if let Some(item) = tag.get(&lofty::tag::ItemKey::Lyrics) {
+                    if let Some(lyrics_str) = item.value().text() {
+                        if !lyrics_str.trim().is_empty() {
+                            return Some((lyrics_str.to_string(), LyricsSource::Embedded));
+                        }
+                    }
+                }
+            }
+        }
+
+        None
+    }
+
+    pub fn load_with_cache(track_path: &Path) -> Option<Self> {
+        use crate::lyrics::parser::LyricsSource;
+
+        // 1. Check sidecar .elrc / .lrc or embedded tag
+        if let Some((content, source)) = Self::load_local_raw(track_path) {
+            if source != LyricsSource::Embedded {
+                return Some(Self::parse(&content, source.label()));
+            }
+            // Check local lyrics cache folder before falling back to embedded tag, matching legacy order.
+            if let Some(cached) = crate::lyrics::lrclib::load_from_cache(track_path) {
+                if !cached.trim().is_empty() {
+                    return Some(Self::parse(&cached, "Lyrics Cache"));
+                }
+            }
+            return Some(Self::parse(&content, "Embedded Tag"));
         }
 
         // 2. Check local lyrics cache folder (%APPDATA%\Eclipse\lyrics_cache)
         if let Some(content) = crate::lyrics::lrclib::load_from_cache(track_path) {
             if !content.trim().is_empty() {
                 return Some(Self::parse(&content, "Lyrics Cache"));
-            }
-        }
-
-        // 3. Check embedded LYRICS / USLT tag
-        if let Ok(tagged_file) = lofty::probe::Probe::open(track_path).and_then(|p| p.read()) {
-            if let Some(tag) = tagged_file.primary_tag().or_else(|| tagged_file.first_tag()) {
-                if let Some(item) = tag.get(&lofty::tag::ItemKey::Lyrics) {
-                    if let Some(lyrics_str) = item.value().text() {
-                        if !lyrics_str.trim().is_empty() {
-                            return Some(Self::parse(lyrics_str, "Embedded Tag"));
-                        }
-                    }
-                }
             }
         }
 

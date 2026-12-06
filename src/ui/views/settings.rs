@@ -109,8 +109,12 @@ pub fn pill_toggle_switch(ui: &mut Ui, value: &mut bool, theme: &Theme) -> egui:
         let how_on = ui.ctx().animate_bool_responsive(response.id, *value);
         let radius = rect.height() / 2.0;
 
-        // Smooth background interpolation between card surface and vibrant accent
-        let bg_off = palette.bg_card;
+        // Lift OFF capsule above card surface and draw outline on framed themes
+        let bg_off = if palette.frame_border_width > 0.0 {
+            palette.bg_card_hover
+        } else {
+            palette.bg_card
+        };
         let bg_on = palette.accent;
         let r = egui::lerp(bg_off.r() as f32..=bg_on.r() as f32, how_on) as u8;
         let g = egui::lerp(bg_off.g() as f32..=bg_on.g() as f32, how_on) as u8;
@@ -119,6 +123,10 @@ pub fn pill_toggle_switch(ui: &mut Ui, value: &mut bool, theme: &Theme) -> egui:
         let bg = Color32::from_rgba_premultiplied(r, g, b, a);
 
         ui.painter().rect_filled(rect, Rounding::same(radius), bg);
+        if how_on < 0.99 && palette.frame_border_width > 0.0 {
+            ui.painter()
+                .rect_stroke(rect, Rounding::same(radius), Stroke::new(1.0_f32, palette.seam));
+        }
 
         // Knob circle
         let knob_radius = radius - 3.0;
@@ -147,10 +155,15 @@ pub fn setting_row_card<R>(
     content_fn: impl FnOnce(&mut Ui) -> R,
 ) -> R {
     let palette = theme.bento_palette();
+    let frame_stroke = if palette.frame_border_width > 0.0 {
+        Stroke::new(palette.frame_border_width, palette.seam)
+    } else {
+        Stroke::NONE
+    };
     let frame = Frame::none()
         .fill(palette.bg_card)
-        .stroke(Stroke::NONE)
-        .rounding(Rounding::same(8.0))
+        .stroke(frame_stroke)
+        .rounding(Rounding::same(palette.card_rounding))
         .inner_margin(Margin {
             left: 18.0,
             right: 18.0,
@@ -208,10 +221,21 @@ pub fn segmented_pill_group(
     let mut changed = false;
     let palette = theme.bento_palette();
 
+    let group_rounding = if palette.frame_border_width > 0.0 {
+        Rounding::same(palette.button_rounding)
+    } else {
+        Rounding::same(999.0)
+    };
+    let group_stroke = if palette.frame_border_width > 0.0 {
+        Stroke::new(palette.frame_border_width, palette.seam)
+    } else {
+        Stroke::NONE
+    };
+
     Frame::none()
         .fill(palette.bg_sidebar)
-        .stroke(Stroke::NONE)
-        .rounding(Rounding::same(999.0))
+        .stroke(group_stroke)
+        .rounding(group_rounding)
         .inner_margin(Margin::same(2.0))
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing = vec2(2.0, 0.0);
@@ -219,16 +243,13 @@ pub fn segmented_pill_group(
                 for (val, label) in options {
                     let is_selected = current.as_str() == *val;
                     let (bg, text_color) = if is_selected {
-                        (
-                            palette.accent,
-                            Color32::from_rgb(16, 18, 22),
-                        )
+                        (palette.chip_active_bg, palette.chip_active_fg)
                     } else {
                         (Color32::TRANSPARENT, palette.text_secondary)
                     };
 
                     let btn_padding = vec2(11.0, 5.0);
-                    let font_id = egui::FontId::proportional(11.5);
+                    let font_id = theme.ui_font(11.5);
                     let galley = ui.painter().layout_no_wrap(label.to_string(), font_id, text_color);
                     let desired_size = galley.size() + btn_padding * 2.0;
                     let (rect, mut resp) = ui.allocate_exact_size(desired_size, egui::Sense::click());
@@ -248,7 +269,7 @@ pub fn segmented_pill_group(
                             Color32::TRANSPARENT
                         };
                         if fill != Color32::TRANSPARENT {
-                            ui.painter().rect_filled(rect, Rounding::same(999.0), fill);
+                            ui.painter().rect_filled(rect, group_rounding, fill);
                         }
                         let text_pos = egui::pos2(
                             rect.min.x + btn_padding.x,
@@ -269,7 +290,10 @@ pub fn segmented_pill_group(
 
 pub fn kbd_badge(ui: &mut Ui, key: &str, theme: &Theme) {
     let palette = theme.bento_palette();
-    let parts: Vec<&str> = key.split('+').map(|s| s.trim()).collect();
+    let mut parts: Vec<&str> = key.split('+').map(|s| s.trim()).collect();
+    if ui.layout().main_dir() == egui::Direction::RightToLeft {
+        parts.reverse();
+    }
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
         for (i, part) in parts.iter().enumerate() {
@@ -305,6 +329,8 @@ pub fn render_settings(
     db: Option<&crate::library::db::Database>,
     on_refresh_library: Option<&mut bool>,
     updater: Option<&mut crate::updater::UpdaterController>,
+    custom_themes: &[Theme],
+    on_reload_themes: &mut bool,
 ) {
     let old_cfg = cfg.clone();
     let palette = theme.bento_palette();
@@ -343,12 +369,16 @@ pub fn render_settings(
                 for tab in SettingsTab::ALL {
                     let is_active = current_tab == tab;
                     let text_color = if is_active {
-                        palette.text_primary
+                        if palette.frame_border_width > 0.0 {
+                            palette.chip_active_fg
+                        } else {
+                            palette.text_primary
+                        }
                     } else {
                         palette.text_secondary
                     };
 
-                    let font_id = egui::FontId::proportional(12.5);
+                    let font_id = theme.ui_font(12.5);
                     let galley = ui.painter().layout_no_wrap(tab.label().to_string(), font_id, text_color);
                     let pad = vec2(16.0, 7.0);
                     let desired_size = vec2(galley.size().x + pad.x * 2.0, 32.0);
@@ -359,11 +389,21 @@ pub fn render_settings(
                         ui.ctx().data_mut(|d| d.insert_temp(tab_id, tab));
                     }
 
+                    let tab_rounding = if palette.frame_border_width > 0.0 {
+                        Rounding::same(palette.button_rounding)
+                    } else {
+                        Rounding::same(999.0)
+                    };
                     if ui.is_rect_visible(rect) {
                         if is_active {
-                            ui.painter().rect_filled(rect, Rounding::same(999.0), palette.accent_soft);
+                            let fill = if palette.frame_border_width > 0.0 {
+                                palette.chip_active_bg
+                            } else {
+                                palette.accent_soft
+                            };
+                            ui.painter().rect_filled(rect, tab_rounding, fill);
                         } else if resp.hovered() {
-                            ui.painter().rect_filled(rect, Rounding::same(999.0), palette.bg_card_hover);
+                            ui.painter().rect_filled(rect, tab_rounding, palette.bg_card_hover);
                         }
 
                         let text_pos = egui::pos2(
@@ -392,7 +432,15 @@ pub fn render_settings(
             // 3. Tab Contents
             match current_tab {
                 SettingsTab::Appearance => {
-                    render_appearance_tab(ui, cfg, theme, on_theme_changed, updater);
+                    render_appearance_tab(
+                        ui,
+                        cfg,
+                        theme,
+                        on_theme_changed,
+                        updater,
+                        custom_themes,
+                        on_reload_themes,
+                    );
                 }
                 SettingsTab::Audio => {
                     render_audio_tab(ui, cfg, theme);
@@ -427,31 +475,126 @@ fn render_appearance_tab(
     theme: &Theme,
     on_theme_changed: &mut bool,
     updater: Option<&mut crate::updater::UpdaterController>,
+    custom_themes: &[Theme],
+    on_reload_themes: &mut bool,
 ) {
-    section_header(ui, "PALETTE & GLASS", theme);
+    let palette = theme.bento_palette();
+    section_header(ui, "THEMES", theme);
 
-    // 1. Theme selector
-    setting_row_card(
-        ui,
-        theme,
-        "Theme",
-        "Select base visual palette and glass tone.",
-        |ui| {
-            let theme_options = [
-                ("Eclipse", "Eclipse"),
-                ("Obsidian", "Obsidian"),
-                ("Glacier", "Glacier"),
-                ("Nebula", "Nebula"),
-                ("Verdant", "Verdant"),
-                ("Ember", "Ember"),
-            ];
-            let mut cur_theme = cfg.theme.clone();
-            if segmented_pill_group(ui, &theme_options, &mut cur_theme, theme) {
-                cfg.set_theme(cur_theme);
-                *on_theme_changed = true;
-            }
-        },
-    );
+    let all_themes = Theme::all_themes(custom_themes);
+    let card_stroke = if palette.frame_border_width > 0.0 {
+        Stroke::new(palette.frame_border_width, palette.seam)
+    } else {
+        Stroke::NONE
+    };
+    Frame::none()
+        .fill(palette.bg_card)
+        .stroke(card_stroke)
+        .rounding(Rounding::same(palette.card_rounding))
+        .inner_margin(Margin::same(16.0))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new("Theme Presets & Custom TOML")
+                            .size(13.5)
+                            .strong()
+                            .color(palette.text_primary),
+                    );
+                    ui.label(
+                        RichText::new("Select a built-in theme or drop .toml files into your themes folder.")
+                            .size(11.5)
+                            .color(palette.text_secondary),
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
+                    if dark_pill_button(ui, "Reload Themes", Some(Icon::Refresh)).clicked() {
+                        *on_reload_themes = true;
+                    }
+                    if dark_pill_button(ui, "Themes Folder", Some(Icon::Folder)).clicked() {
+                        let dir = Theme::themes_dir();
+                        crate::ui::file_ops::reveal_in_file_explorer(&dir);
+                    }
+                });
+            });
+
+            ui.add_space(10.0);
+
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
+                for preset in &all_themes {
+                    let is_active = theme.name.eq_ignore_ascii_case(&preset.name)
+                        || (Theme::is_eclipse_dark_name(&cfg.theme)
+                            && Theme::is_eclipse_dark_name(&preset.name));
+                    let card_size = vec2(168.0, 66.0);
+                    let (rect, resp) = ui.allocate_exact_size(card_size, egui::Sense::click());
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+
+                    let r = Rounding::same(preset.card_rounding.min(8.0));
+                    let bg = if resp.hovered() {
+                        preset.surface_hover
+                    } else {
+                        preset.bg_canvas
+                    };
+                    let stroke = if is_active {
+                        Stroke::new(2.0_f32, palette.accent)
+                    } else {
+                        Stroke::new(1.0_f32, preset.border_frame)
+                    };
+                    ui.painter().rect_filled(rect, r, bg);
+                    ui.painter().rect_stroke(rect, r, stroke);
+
+                    // Miniature swatch strip
+                    let swatches = [
+                        preset.bg_canvas,
+                        preset.bg_player_bar,
+                        preset.accent,
+                        preset.text_primary,
+                    ];
+                    for (idx, col) in swatches.iter().enumerate() {
+                        let sw_rect = Rect::from_min_size(
+                            egui::pos2(rect.min.x + 10.0 + idx as f32 * 18.0, rect.min.y + 10.0),
+                            vec2(14.0, 14.0),
+                        );
+                        ui.painter().rect_filled(sw_rect, Rounding::same(preset.button_rounding.min(3.0)), *col);
+                        ui.painter().rect_stroke(sw_rect, Rounding::same(preset.button_rounding.min(3.0)), Stroke::new(1.0_f32, preset.border_frame));
+                    }
+
+                    if preset.supports_cli_mode {
+                        let badge_rect = Rect::from_min_size(
+                            egui::pos2(rect.max.x - 36.0, rect.min.y + 9.0),
+                            vec2(26.0, 15.0),
+                        );
+                        ui.painter().rect_filled(badge_rect, Rounding::same(preset.button_rounding), preset.accent_muted);
+                        ui.painter().text(
+                            badge_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "CLI",
+                            egui::FontId::monospace(9.5),
+                            preset.accent_text,
+                        );
+                    }
+
+                    ui.painter().text(
+                        egui::pos2(rect.min.x + 10.0, rect.max.y - 18.0),
+                        egui::Align2::LEFT_CENTER,
+                        &preset.name,
+                        preset.ui_font(12.0),
+                        preset.text_primary,
+                    );
+
+                    if resp.clicked() {
+                        cfg.set_theme(preset.name.clone());
+                        *on_theme_changed = true;
+                    }
+                }
+            });
+        });
+
+    section_header(ui, "PALETTE & GLASS", theme);
 
     // 2. Accent color swatches
     setting_row_card(
@@ -564,6 +707,223 @@ fn render_appearance_tab(
         "Always render real-time audio FFT bars on playerbar and cards.",
         |ui| {
             pill_toggle_switch(ui, &mut cfg.appearance.show_spectrum_default, theme);
+        },
+    );
+
+    section_header(ui, "CHARACTER OVERLAY (CORNER PNG)", theme);
+
+    setting_row_card(
+        ui,
+        theme,
+        "Enable character overlay",
+        "Render a corner transparent PNG above the dim scrim (separate from full-screen wallpaper).",
+        |ui| {
+            pill_toggle_switch(ui, &mut cfg.appearance.overlay_enabled, theme);
+        },
+    );
+
+    setting_row_card(
+        ui,
+        theme,
+        "Show overlay in Full UI Mode",
+        "Keep the overlay artwork visible outside CLI Mode.",
+        |ui| {
+            pill_toggle_switch(ui, &mut cfg.appearance.overlay_in_full_ui, theme);
+        },
+    );
+
+    let overlay_sub = cfg
+        .appearance
+        .overlay_image_path
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .map(|n| format!("Selected: {n}"))
+        .unwrap_or_else(|| "No overlay image selected.".to_string());
+    setting_row_card(ui, theme, "Overlay image", &overlay_sub, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
+            if cfg.appearance.overlay_image_path.is_some()
+                && dark_pill_button(ui, "Clear", Some(Icon::Close)).clicked()
+            {
+                cfg.appearance.overlay_image_path = None;
+            }
+            if dark_pill_button(ui, "Choose Image...", Some(Icon::Folder)).clicked() {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Images", &["png", "webp", "jpg", "jpeg"])
+                    .pick_file()
+                {
+                    cfg.appearance.overlay_image_path = Some(path);
+                    cfg.appearance.overlay_enabled = true;
+                }
+            }
+        });
+    });
+
+    setting_row_card(
+        ui,
+        theme,
+        "Overlay opacity",
+        "Transparency of the overlay artwork.",
+        |ui| {
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::Slider::new(&mut cfg.appearance.overlay_opacity, 0.10..=1.00)
+                        .step_by(0.05)
+                        .show_value(false),
+                );
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(format!("{:.0}%", cfg.appearance.overlay_opacity * 100.0))
+                        .monospace()
+                        .size(12.5)
+                        .color(theme.text_primary),
+                );
+            });
+        },
+    );
+
+    setting_row_card(
+        ui,
+        theme,
+        "Overlay scale",
+        "Display scale multiplier for the overlay artwork.",
+        |ui| {
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::Slider::new(&mut cfg.appearance.overlay_scale, 0.25..=2.00)
+                        .step_by(0.05)
+                        .show_value(false),
+                );
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(format!("{:.2}x", cfg.appearance.overlay_scale))
+                        .monospace()
+                        .size(12.5)
+                        .color(theme.text_primary),
+                );
+            });
+        },
+    );
+
+    setting_row_card(
+        ui,
+        theme,
+        "Overlay anchor",
+        "Corner or center placement inside the canvas.",
+        |ui| {
+            let options = [
+                ("BottomRight", "Bottom Right"),
+                ("BottomLeft", "Bottom Left"),
+                ("Center", "Center"),
+            ];
+            let mut cur_anchor = cfg.appearance.overlay_anchor.as_str().to_string();
+            if segmented_pill_group(ui, &options, &mut cur_anchor, theme) {
+                cfg.appearance.overlay_anchor =
+                    crate::config::OverlayAnchor::from_str_value(&cur_anchor);
+            }
+        },
+    );
+
+    section_header(ui, "CLI BACKGROUND WALLPAPER", theme);
+
+    setting_row_card(
+        ui,
+        theme,
+        "Enable CLI wallpaper",
+        "Render a background image behind CLI Mode lyrics with an adjustable dark scrim.",
+        |ui| {
+            pill_toggle_switch(ui, &mut cfg.appearance.cli_wallpaper_enabled, theme);
+        },
+    );
+
+    let wallpaper_sub = cfg
+        .appearance
+        .cli_wallpaper_path
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .map(|n| format!("Selected: {n}"))
+        .unwrap_or_else(|| "No wallpaper image selected.".to_string());
+    setting_row_card(ui, theme, "Wallpaper image", &wallpaper_sub, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
+            if cfg.appearance.cli_wallpaper_path.is_some()
+                && dark_pill_button(ui, "Clear", Some(Icon::Close)).clicked()
+            {
+                cfg.appearance.cli_wallpaper_path = None;
+            }
+            if dark_pill_button(ui, "Choose Image...", Some(Icon::Folder)).clicked() {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Images", &["png", "webp", "jpg", "jpeg"])
+                    .pick_file()
+                {
+                    cfg.appearance.cli_wallpaper_path = Some(path);
+                    cfg.appearance.cli_wallpaper_enabled = true;
+                }
+            }
+        });
+    });
+
+    setting_row_card(
+        ui,
+        theme,
+        "Background dim",
+        "Dark scrim opacity over the wallpaper to keep lyrics legible.",
+        |ui| {
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::Slider::new(&mut cfg.appearance.cli_wallpaper_dim, 0.00..=0.90)
+                        .step_by(0.05)
+                        .show_value(false),
+                );
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(format!("{:.0}%", cfg.appearance.cli_wallpaper_dim * 100.0))
+                        .monospace()
+                        .size(12.5)
+                        .color(theme.text_primary),
+                );
+            });
+        },
+    );
+
+    setting_row_card(
+        ui,
+        theme,
+        "Fit mode",
+        "Scale behavior for different window aspect ratios.",
+        |ui| {
+            let options = [("Cover", "Cover"), ("Contain", "Contain")];
+            let mut cur_fit = cfg.appearance.cli_wallpaper_fit.as_str().to_string();
+            if segmented_pill_group(ui, &options, &mut cur_fit, theme) {
+                cfg.appearance.cli_wallpaper_fit =
+                    crate::config::WallpaperFit::from_str_value(&cur_fit);
+            }
+        },
+    );
+
+    section_header(ui, "TERMINAL THEME COLORS", theme);
+
+    setting_row_card(
+        ui,
+        theme,
+        "Terminal color overrides",
+        "Customize Crimson Terminal & CLI canvas, player bar, accent, 1px borders, and text.",
+        |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(10.0, 6.0);
+                color_picker_chip(ui, "Canvas", &mut cfg.appearance.terminal_colors.canvas_bg, theme.bg_cli_canvas, theme);
+                color_picker_chip(ui, "Player Bar", &mut cfg.appearance.terminal_colors.player_bar_bg, theme.bg_player_bar, theme);
+                color_picker_chip(ui, "Accent", &mut cfg.appearance.terminal_colors.accent, theme.accent, theme);
+                color_picker_chip(ui, "Border", &mut cfg.appearance.terminal_colors.border, theme.border_frame, theme);
+                color_picker_chip(ui, "Text", &mut cfg.appearance.terminal_colors.text_primary, theme.text_primary, theme);
+                if !cfg.appearance.terminal_colors.is_empty()
+                    && dark_pill_button(ui, "Reset Defaults", Some(Icon::Refresh)).clicked()
+                {
+                    cfg.appearance.terminal_colors = Default::default();
+                }
+            });
         },
     );
 
@@ -1046,6 +1406,96 @@ fn render_lyrics_tab(ui: &mut Ui, cfg: &mut AppConfig, theme: &Theme) {
         },
     );
 
+    // 4. Word-by-word timing sweep for line-only lyrics
+    setting_row_card(
+        ui,
+        theme,
+        "Word-by-word timing sweep",
+        "Estimate word timings smoothly for line-synced LRC files without ELRC word tags.",
+        |ui| {
+            pill_toggle_switch(ui, &mut cfg.lyrics.word_sync_estimate, theme);
+        },
+    );
+
+    section_header(ui, "SYNC TIMING OFFSET", theme);
+
+    setting_row_card(
+        ui,
+        theme,
+        "Global lyrics offset",
+        "Later (-) delays lyrics; Earlier (+) advances lyrics if text feels behind audio.",
+        |ui| {
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Later (-)").size(10.5).color(theme.text_muted));
+                    let mut val = cfg.lyrics.global_lyrics_offset_ms as f32;
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut val, -5000.0..=5000.0)
+                                .step_by(50.0)
+                                .show_value(false),
+                        )
+                        .changed()
+                    {
+                        cfg.lyrics.global_lyrics_offset_ms = (val.round() as i64).clamp(-5_000, 5_000);
+                    }
+                    ui.label(RichText::new("Earlier (+)").size(10.5).color(theme.text_muted));
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(format!("{:+} ms", cfg.lyrics.global_lyrics_offset_ms))
+                            .monospace()
+                            .size(12.0)
+                            .color(if cfg.lyrics.global_lyrics_offset_ms != 0 {
+                                theme.accent
+                            } else {
+                                theme.text_primary
+                            }),
+                    );
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    for delta in [-100_i64, -50, 50, 100] {
+                        let lbl = if delta > 0 {
+                            format!("+{delta}ms")
+                        } else {
+                            format!("{delta}ms")
+                        };
+                        if ui.small_button(lbl).clicked() {
+                            cfg.lyrics.global_lyrics_offset_ms =
+                                (cfg.lyrics.global_lyrics_offset_ms + delta).clamp(-5_000, 5_000);
+                        }
+                    }
+                    if cfg.lyrics.global_lyrics_offset_ms != 0 && ui.small_button("Reset (0ms)").clicked() {
+                        cfg.lyrics.global_lyrics_offset_ms = 0;
+                    }
+                });
+            });
+        },
+    );
+
+    section_header(ui, "LYRICS COLORS", theme);
+
+    setting_row_card(
+        ui,
+        theme,
+        "Custom lyric colors",
+        "Override spoken/active words, upcoming active-line words, and surrounding lines.",
+        |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(10.0, 6.0);
+                color_picker_chip(ui, "Active / Spoken", &mut cfg.lyrics.lyrics_colors.active_color, theme.lyric_active, theme);
+                let default_up = theme.lyric_upcoming.unwrap_or(theme.lyric_near);
+                color_picker_chip(ui, "Upcoming", &mut cfg.lyrics.lyrics_colors.upcoming_color, default_up, theme);
+                color_picker_chip(ui, "Inactive", &mut cfg.lyrics.lyrics_colors.inactive_color, theme.lyric_near, theme);
+                if !cfg.lyrics.lyrics_colors.is_empty()
+                    && dark_pill_button(ui, "Reset Defaults", Some(Icon::Refresh)).clicked()
+                {
+                    cfg.lyrics.lyrics_colors = Default::default();
+                }
+            });
+        },
+    );
+
     section_header(ui, "TYPOGRAPHY", theme);
 
     // 4. Lyrics font size
@@ -1082,6 +1532,23 @@ fn render_lyrics_tab(ui: &mut Ui, cfg: &mut AppConfig, theme: &Theme) {
             pill_toggle_switch(ui, &mut cfg.pip.show_desktop_lyrics, theme);
         },
     );
+}
+
+fn color_picker_chip(
+    ui: &mut Ui,
+    label: &str,
+    slot: &mut Option<[u8; 3]>,
+    fallback: Color32,
+    theme: &Theme,
+) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing = vec2(5.0, 0.0);
+        let mut rgb = slot.unwrap_or([fallback.r(), fallback.g(), fallback.b()]);
+        if ui.color_edit_button_srgb(&mut rgb).changed() {
+            *slot = Some(rgb);
+        }
+        ui.label(RichText::new(label).size(11.5).color(theme.text_secondary));
+    });
 }
 
 fn render_streaming_tab(
@@ -1398,6 +1865,7 @@ mod tests {
                 let mut on_rescan = false;
                 let mut on_add_folder = false;
                 let mut on_theme_changed = false;
+                let mut on_reload_themes = false;
 
                 render_settings(
                     ui,
@@ -1409,6 +1877,8 @@ mod tests {
                     None,
                     None,
                     None,
+                    &[],
+                    &mut on_reload_themes,
                 );
             });
         });
@@ -1428,6 +1898,7 @@ mod tests {
                     let mut on_rescan = false;
                     let mut on_add_folder = false;
                     let mut on_theme_changed = false;
+                    let mut on_reload_themes = false;
 
                     render_settings(
                         ui,
@@ -1439,6 +1910,8 @@ mod tests {
                         None,
                         None,
                         None,
+                        &[],
+                        &mut on_reload_themes,
                     );
                 }
             });
@@ -1540,5 +2013,31 @@ mod tests {
                 assert_eq!(palette.bg_card, Color32::from_rgb(37, 42, 52));
             });
         });
+    }
+
+    #[test]
+    fn test_kbd_badge_preserves_modifier_order_in_rtl_parent() {
+        let ctx = egui::Context::default();
+        let theme = Theme::crimson_terminal();
+        let out = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                    kbd_badge(ui, "Ctrl + Right", &theme);
+                });
+            });
+        });
+        let find_x = |needle: &str| -> Option<f32> {
+            fn walk(shape: &egui::epaint::Shape, needle: &str) -> Option<f32> {
+                match shape {
+                    egui::epaint::Shape::Text(t) if t.galley.text() == needle => Some(t.pos.x),
+                    egui::epaint::Shape::Vec(v) => v.iter().find_map(|s| walk(s, needle)),
+                    _ => None,
+                }
+            }
+            out.shapes.iter().find_map(|cs| walk(&cs.shape, needle))
+        };
+        let x_ctrl = find_x("Ctrl").expect("Ctrl badge rendered");
+        let x_right = find_x("Right").expect("Right badge rendered");
+        assert!(x_ctrl < x_right, "Expected Ctrl ({x_ctrl}) left of Right ({x_right})");
     }
 }

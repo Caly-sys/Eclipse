@@ -2,7 +2,7 @@
 
 **Music, in the dark.** A local-first music player for Windows, written in Rust, with a dark purple interface built on [egui](https://github.com/emilk/egui).
 
-[![Release](https://img.shields.io/badge/release-v1.2.8-7c3aed?style=flat-square)](https://github.com/Caly-sys/Eclipse/releases/tag/v1.2.8)
+[![Release](https://img.shields.io/badge/release-v1.2.9-7c3aed?style=flat-square)](https://github.com/Caly-sys/Eclipse/releases/tag/v1.2.9)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-3b82f6?style=flat-square)](https://github.com/Caly-sys/Eclipse/releases)
 [![Rust](https://img.shields.io/badge/rust-1.88%2B-ea580c?style=flat-square)](https://www.rust-lang.org)
 [![License](https://img.shields.io/badge/license-MIT-10b981?style=flat-square)](LICENSE)
@@ -26,11 +26,11 @@
 - Missing genres can be looked up online after a scan (stored in SQLite by default; optional tag writing in Settings)
 
 ### Lyrics and visuals
-- Synced lyrics from `.lrc` files, embedded tags or [LRCLIB](https://lrclib.net); click a line to jump to it
-- Romaji lines under Japanese lyrics
+- Word-by-word synced lyrics from `.lrc` / Enhanced LRC files, embedded tags, or [LRCLIB](https://lrclib.net) shared across **Now Playing**, **Fullscreen (`F11`)**, and **CLI Mode**, with smooth 60 FPS word timing sweep, global + per-track sync offset controls, and customizable lyric colors; click a line to jump to it
+- Hepburn Romaji lines under Japanese lyrics
 - Spectrum analyzer, scope and stereo meters for local files
 - Fullscreen view (`F11`), floating mini-player and system tray
-- Six themes (Eclipse, Obsidian, Ember, Verdant, Nebula, Glacier) with custom accent colors
+- Token-driven theme engine with 5 built-in presets (**Eclipse Dark**, **Crimson Terminal** with instant **CLI Mode <-> Full UI** toggling, **Obsidian Mono**, **Gruvbox Warm**, **Nord Frost**), customizable terminal colors, full-canvas CLI wallpaper + optional corner PNG overlay, and custom `.toml` themes in `%APPDATA%\Eclipse\themes\`
 
 ### Online
 - Import a public Spotify track, album or playlist link, with no Spotify account
@@ -90,6 +90,7 @@ winget install yt-dlp Gyan.FFmpeg
 | `R` | Repeat: off, all, one |
 | `Ctrl + K` | Search |
 | `F11` | Fullscreen on or off |
+| `Ctrl + Shift + T` | Toggle CLI Mode in Crimson Terminal |
 | `Esc` | Leave fullscreen |
 | `Ctrl + Q` | Quit |
 
@@ -122,6 +123,7 @@ Imported Spotify tracks can be played and downloaded without a key. Searching Yo
 | Location | Contents |
 |---|---|
 | `%APPDATA%\Eclipse\settings.json` | Settings and saved queue state |
+| `%APPDATA%\Eclipse\themes\` | Custom `.toml` themes |
 | `%APPDATA%\Eclipse\library.db` | Tracks, playlists and play history |
 | `%APPDATA%\Eclipse\lyrics_cache\` | Downloaded lyrics |
 | `%APPDATA%\Eclipse\art_cache\` | Cover art |

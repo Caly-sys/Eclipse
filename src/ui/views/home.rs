@@ -350,7 +350,7 @@ fn render_greeting_header(ui: &mut Ui, palette: &BentoPalette) {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
                             ui.label(
-                                RichText::new("E C L I P S E D")
+                                RichText::new("E C L I P S E")
                                     .size(13.5)
                                     .color(palette.text_primary)
                                     .strong(),

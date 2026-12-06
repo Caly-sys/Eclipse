@@ -138,24 +138,31 @@ pub fn render_songs_view(
                 ui.add_space(6.0);
                 if query.is_empty() {
                     ui.label(RichText::new("No Tracks Found").size(16.0).color(theme.text_muted));
-                    ui.label(RichText::new("Add music folders in Settings to begin.").size(12.0).color(theme.text_muted));
+                    let hint = if title == "All Songs" {
+                        "Add music folders in Settings to begin."
+                    } else {
+                        "No tracks match this view yet."
+                    };
+                    ui.label(RichText::new(hint).size(12.0).color(theme.text_muted));
                 } else {
                     ui.label(RichText::new(format!("No results for \"{}\"", query)).size(16.0).color(theme.text_muted));
                 }
             });
         } else {
-            render_track_table(
-                ui,
-                &filtered_tracks,
-                Some(tracks),
-                &mut state.selected_track_id,
-                player,
-                theme,
-                art_manager,
-                on_toggle_fav,
-                context_menu,
-                None,
-            );
+            ui.push_id(title, |ui| {
+                render_track_table(
+                    ui,
+                    &filtered_tracks,
+                    Some(tracks),
+                    &mut state.selected_track_id,
+                    player,
+                    theme,
+                    art_manager,
+                    on_toggle_fav,
+                    context_menu,
+                    None,
+                );
+            });
         }
     });
 }
@@ -264,6 +271,8 @@ pub fn render_track_table(
         .id_salt("playlist_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            // Prevent label text selection from intercepting row clicks and right-click menus
+            ui.style_mut().interaction.selectable_labels = false;
             ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
 
             for (idx, track) in tracks.iter().enumerate() {
@@ -274,9 +283,7 @@ pub fn render_track_table(
                 let (row_rect, row_resp) = ui.allocate_exact_size(vec2(total_width, row_height), egui::Sense::click());
                 let is_row_hovered = ui.rect_contains_pointer(row_rect);
 
-                let row_bg = if is_current {
-                    theme.accent_glow
-                } else if is_selected {
+                let row_bg = if is_current || is_selected {
                     palette.accent_soft
                 } else if is_row_hovered {
                     palette.bg_card_hover
@@ -288,8 +295,8 @@ pub fn render_track_table(
                     ui.painter().rect_filled(row_rect, Rounding::same(6.0), row_bg);
                 }
 
-                // Crisp 3.0px wide vertical indicator bar on left edge for selected row
-                if is_selected {
+                // Crisp 3.0px wide vertical indicator bar on left edge for active or selected row
+                if is_selected || is_current {
                     let indicator_rect = Rect::from_min_max(
                         pos2(row_rect.min.x + 2.0, row_rect.min.y + 6.0),
                         pos2(row_rect.min.x + 5.0, row_rect.max.y - 6.0),
@@ -346,13 +353,7 @@ pub fn render_track_table(
                 ui.allocate_new_ui(UiBuilder::new().max_rect(lines_rect).layout(Layout::top_down(egui::Align::Min)), |lines_ui| {
                     lines_ui.spacing_mut().item_spacing = vec2(0.0, 3.0);
 
-                    let title_color = if is_current {
-                        palette.accent
-                    } else if is_selected || is_row_hovered {
-                        Color32::WHITE
-                    } else {
-                        palette.text_primary
-                    };
+                    let title_color = palette.text_primary;
                     lines_ui.add(egui::Label::new(RichText::new(track.display_title()).size(13.5).color(title_color).strong()).truncate());
 
                     lines_ui.horizontal(|ui| {

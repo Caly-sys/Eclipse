@@ -90,6 +90,7 @@ pub fn render_artists(
                 .id_salt("artist_detail_scroll")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    ui.style_mut().interaction.selectable_labels = false;
                     for (i, t) in artist_tracks.iter().enumerate() {
                         let row = egui::Frame::none()
                             .fill(theme.card)

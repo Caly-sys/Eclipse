@@ -48,7 +48,7 @@ pub fn render_bento_player_dock(
     ui.set_min_width(full_w);
 
     let dock_frame = egui::Frame::none()
-        .fill(palette.bg_bar)
+        .fill(palette.bg_player_bar)
         .rounding(Rounding::ZERO)
         .stroke(Stroke::NONE)
         .inner_margin(egui::Margin::symmetric(16.0, 5.0));
@@ -124,7 +124,7 @@ pub fn render_bento_player_dock(
         pos2(frame_resp.response.rect.min.x, frame_resp.response.rect.min.y),
         pos2(frame_resp.response.rect.max.x, frame_resp.response.rect.min.y + 1.0),
     );
-    ui.painter().rect_filled(top_line_rect, Rounding::ZERO, palette.seam);
+    ui.painter().rect_filled(top_line_rect, Rounding::ZERO, palette.player_bar_border);
 
     action
 }
@@ -154,9 +154,10 @@ fn render_zone1_metadata(
                 _ => (Icon::Disc, palette.accent),
             };
 
-            // 46x46 Album Art / Stream Badge with Rounding::same(8.0) (borderless)
+            // 46x46 Album Art / Stream Badge
+            let art_rounding = Rounding::same(palette.card_rounding.min(8.0));
             let (art_rect, _) = ui.allocate_exact_size(vec2(46.0, 46.0), egui::Sense::hover());
-            ui.painter().rect_filled(art_rect, Rounding::same(8.0), palette.bg_card);
+            ui.painter().rect_filled(art_rect, art_rounding, palette.bg_card);
             let icon_rect = Rect::from_center_size(art_rect.center(), vec2(20.0, 20.0));
             paint_icon(ui.painter(), prov_icon, icon_rect, prov_color);
 
@@ -172,43 +173,27 @@ fn render_zone1_metadata(
         let track_id = track.id;
         let is_fav = track.favorite;
 
-        // 46x46 Rounded Album Art Thumbnail
-        // Clean 8.0px rounded egui::Image with Stroke::NONE
+        // 46x46 Album Art Thumbnail
+        let art_rounding = Rounding::same(palette.card_rounding.min(8.0));
         let (art_rect, _) = ui.allocate_exact_size(vec2(46.0, 46.0), egui::Sense::hover());
         let mut painted_cover = false;
 
         if let Some(tex) = art_manager.get_or_load(ui.ctx(), &track.path) {
-            let img = egui::Image::new(tex).rounding(Rounding::same(8.0));
+            let img = egui::Image::new(tex).rounding(art_rounding);
             img.paint_at(ui, art_rect);
             painted_cover = true;
         }
 
         if !painted_cover {
-            ui.painter().rect_filled(art_rect, Rounding::same(8.0), palette.bg_card);
+            ui.painter().rect_filled(art_rect, art_rounding, palette.bg_card);
             let icon_rect = Rect::from_center_size(art_rect.center(), vec2(20.0, 20.0));
             paint_icon(ui.painter(), Icon::Disc, icon_rect, palette.text_muted);
         }
 
         ui.add_space(8.0);
 
-        // Compute format badge text (e.g. FLAC 24/48, MP3 320k)
-        let (format_badge_text, is_hires) = if track.is_lossless() {
-            let is_hires = track.sample_rate > 48000 || track.bitrate_kbps > 2000;
-            if track.sample_rate > 0 {
-                let khz = track.sample_rate / 1000;
-                let bit_depth = if is_hires { 24 } else { 16 };
-                (format!("FLAC {}/{}", bit_depth, khz), is_hires)
-            } else {
-                ("FLAC 24/48".to_string(), true)
-            }
-        } else {
-            let fmt = track.format.to_uppercase();
-            if fmt.is_empty() {
-                ("MP3 320k".to_string(), false)
-            } else {
-                (format!("{} 320k", fmt), false)
-            }
-        };
+        // Shared badge computation so player dock matches inspector and fullscreen
+        let (format_badge_text, is_hires) = track.compact_quality_badge();
 
         // Text width accounts for Art (46px) + Spacing (8px) + Heart button (26px) + Spacing (4px) + margin
         let text_w = (left_w - 46.0 - 8.0 - 26.0 - 12.0).max(50.0);
@@ -275,7 +260,17 @@ fn render_title_artist_column(
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
                 let artist_max_w = if show_badge {
-                    (max_w - 60.0).max(30.0)
+                    let badge_w = ui
+                        .painter()
+                        .layout_no_wrap(
+                            badge.to_string(),
+                            FontId::proportional(9.5),
+                            palette.text_primary,
+                        )
+                        .size()
+                        .x
+                        + 18.0;
+                    (max_w - badge_w.clamp(56.0, 96.0)).max(30.0)
                 } else {
                     max_w
                 };
@@ -301,8 +296,9 @@ fn render_title_artist_column(
 
 /// Fallback placeholder when no track is currently playing.
 fn render_empty_track_zone(ui: &mut Ui, palette: &BentoPalette) {
+    let art_rounding = Rounding::same(palette.card_rounding.min(8.0));
     let (art_rect, _) = ui.allocate_exact_size(vec2(46.0, 46.0), egui::Sense::hover());
-    ui.painter().rect_filled(art_rect, Rounding::same(8.0), palette.bg_card);
+    ui.painter().rect_filled(art_rect, art_rounding, palette.bg_card);
     let icon_rect = Rect::from_center_size(art_rect.center(), vec2(20.0, 20.0));
     paint_icon(ui.painter(), Icon::Music, icon_rect, palette.text_muted);
 
@@ -387,16 +383,16 @@ fn render_zone2_transport(
         player.prev();
     }
 
-    // 3. Play / Pause Button (32px diameter circular accent badge with white vector icon)
+    // 3. Play / Pause Button (32px diameter circular badge)
     let play_resp = ui.interact(play_rect, ui.id().with("bento_dock_play"), egui::Sense::click());
     if play_resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    ui.painter().circle_filled(play_rect.center(), 16.0, palette.accent);
+    ui.painter().circle_filled(play_rect.center(), 16.0, palette.play_btn_bg);
 
     let play_icon = if is_playing { Icon::Pause } else { Icon::Play };
     let play_icon_rect = Rect::from_center_size(play_rect.center(), vec2(14.0, 14.0));
-    paint_icon(ui.painter(), play_icon, play_icon_rect, Color32::WHITE);
+    paint_icon(ui.painter(), play_icon, play_icon_rect, palette.play_btn_fg);
 
     let play_resp = play_resp.on_hover_text(if is_playing { "Pause (Space)" } else { "Play (Space)" });
     if play_resp.clicked() {
@@ -539,7 +535,7 @@ fn render_dock_seekbar(
     let max_dur = if dur > 0.0 { dur } else { 1.0 };
     let bar_h = if is_hovered || is_dragged { 4.5 } else { 3.0 };
     let bar_rect = Rect::from_center_size(rect.center(), vec2(rect.width(), bar_h));
-    let rounding = Rounding::same(bar_h / 2.0);
+    let rounding = Rounding::same(if palette.card_rounding == 0.0 { 0.0 } else { bar_h / 2.0 });
 
     // Scrub handling
     if resp.drag_started() {
@@ -785,7 +781,7 @@ fn render_dock_volume_slider(
 
     let bar_h = if is_hovered || is_dragged { 4.5 } else { 3.0 };
     let bar_rect = Rect::from_center_size(rect.center(), vec2(rect.width(), bar_h));
-    let rounding = Rounding::same(bar_h / 2.0);
+    let rounding = Rounding::same(if palette.card_rounding == 0.0 { 0.0 } else { bar_h / 2.0 });
 
     let effective_vol = if is_dragged || resp.clicked() {
         if let Some(pos) = resp.interact_pointer_pos() {
@@ -802,11 +798,17 @@ fn render_dock_volume_slider(
         vol
     };
 
-    // Dark track rail
-    ui.painter().rect_filled(bar_rect, rounding, palette.bg_card);
+    // Track rail (lifted fill on framed themes so rail remains legible on dark canvas)
+    let rail_color = if palette.frame_border_width > 0.0 {
+        palette.bg_card_hover
+    } else {
+        palette.bg_card
+    };
+    ui.painter().rect_filled(bar_rect, rounding, rail_color);
 
-    // Active volume fill in palette.accent
-    let fill_w = bar_rect.width() * effective_vol;
+    // Active volume fill in palette.accent (0 when muted for clear visual feedback)
+    let display_vol = if player.engine.is_muted() { 0.0 } else { effective_vol };
+    let fill_w = bar_rect.width() * display_vol;
     if fill_w > 0.0 {
         let fill_rect = Rect::from_min_size(bar_rect.min, vec2(fill_w, bar_h));
         ui.painter().rect_filled(fill_rect, rounding, palette.accent);

@@ -224,18 +224,20 @@ pub fn render_playlist_detail(
                     ui.label(RichText::new(format!("No tracks matching \"{}\"", query)).size(15.0).color(theme.text_muted));
                 });
             } else {
-                render_track_table(
-                    ui,
-                    &filtered_tracks,
-                    Some(tracks),
-                    &mut state.selected_track_id,
-                    player,
-                    theme,
-                    art_manager,
-                    on_toggle_fav,
-                    context_menu,
-                    Some(playlist.id),
-                );
+                ui.push_id(("playlist_table", playlist.id), |ui| {
+                    render_track_table(
+                        ui,
+                        &filtered_tracks,
+                        Some(tracks),
+                        &mut state.selected_track_id,
+                        player,
+                        theme,
+                        art_manager,
+                        on_toggle_fav,
+                        context_menu,
+                        Some(playlist.id),
+                    );
+                });
             }
         }
     });
@@ -257,9 +259,9 @@ pub fn render_playlist_hero_header(
         Rounding::same(14.0),
         Color32::from_rgba_premultiplied(16, 15, 22, 175),
     );
-    // Radial ambient glow centered behind the cover art
+    // Radial ambient glow centered behind the cover art, clipped strictly inside header_rect
     let glow_center = pos2(header_rect.min.x + 84.0, header_rect.min.y + 84.0);
-    ui.painter().circle_filled(
+    ui.painter().with_clip_rect(header_rect).circle_filled(
         glow_center,
         110.0,
         Color32::from_rgba_premultiplied(

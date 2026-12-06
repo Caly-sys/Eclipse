@@ -1,6 +1,6 @@
 [package]
 name = "eclipse"
-version = "1.2.8"
+version = "1.2.9"
 edition = "2021"
 description = "Eclipse — music, in the dark. A local-first lossless music player rewritten in Rust."
 authors = ["sadult", "Hype AMD"]
@@ -18,6 +18,7 @@ lofty = "0.21"
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+toml = "0.8"
 ureq = { version = "2.10", features = ["json"] }
 walkdir = "2.5"
 rfd = "0.15"
@@ -40,6 +41,9 @@ velopack = "1.2.161"
 
 [target.'cfg(windows)'.build-dependencies]
 winres = "0.1"
+
+[dev-dependencies]
+tempfile = "3"
 
 [profile.release]
 opt-level = 3

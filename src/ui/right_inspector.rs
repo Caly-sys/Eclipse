@@ -13,8 +13,10 @@ use crate::library::format_time_secs;
 use crate::streams::controller::StreamController;
 use crate::ui::art::AlbumArtManager;
 use crate::ui::bento_theme::BentoPalette;
-use crate::ui::fullscreen_lyrics::FullscreenLyrics;
 use crate::ui::icons::{paint_icon, Icon};
+use crate::ui::lyrics_view::{
+    player_lyrics_has_romaji, render_player_lyrics, LyricsViewAction, LyricsViewConfig,
+};
 use crate::ui::playerbar::current_playback_time;
 use crate::ui::theme::Theme;
 use egui::{pos2, vec2, Color32, Rect, RichText, Rounding, ScrollArea, Stroke};
@@ -121,6 +123,7 @@ pub struct InspectorContext<'a> {
 }
 
 /// Truncate string to `max_chars` with ASCII ellipsis if longer.
+#[cfg(test)]
 fn truncate_str(s: &str, max_chars: usize) -> String {
     if max_chars <= 3 {
         return s.chars().take(max_chars).collect();
@@ -130,6 +133,30 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
         format!("{truncated}...")
     } else {
         s.to_string()
+    }
+}
+
+/// Truncate string cleanly using actual painted pixel width (safe for wide CJK/emoji glyphs).
+fn truncate_to_width(ui: &egui::Ui, s: &str, font_id: &egui::FontId, max_w: f32) -> String {
+    let color = Color32::WHITE;
+    if ui.painter().layout_no_wrap(s.to_string(), font_id.clone(), color).size().x <= max_w {
+        return s.to_string();
+    }
+    let ellipsis = "...";
+    let ell_w = ui.painter().layout_no_wrap(ellipsis.to_string(), font_id.clone(), color).size().x;
+    let budget = (max_w - ell_w).max(0.0);
+    let mut out = String::new();
+    for ch in s.chars() {
+        out.push(ch);
+        if ui.painter().layout_no_wrap(out.clone(), font_id.clone(), color).size().x > budget {
+            out.pop();
+            break;
+        }
+    }
+    if out.is_empty() {
+        ellipsis.to_string()
+    } else {
+        format!("{out}{ellipsis}")
     }
 }
 
@@ -223,15 +250,16 @@ fn render_details_row(ui: &mut egui::Ui, key: &str, val: &str, bg_tint: bool, pa
     // Value label (palette.text_primary, 12.0px)
     let val_x = rect.min.x + key_w + 4.0_f32;
     let val_max_w = (rect.max.x - val_x - 6.0_f32).max(10.0_f32);
-    let val_truncated = truncate_str(val, (val_max_w / 7.0_f32) as usize + 3);
+    let val_font = egui::FontId::proportional(12.0_f32);
+    let val_truncated = truncate_to_width(ui, val, &val_font, val_max_w);
     let val_galley = ui.painter().layout_no_wrap(
-        val_truncated,
-        egui::FontId::proportional(12.0_f32),
+        val_truncated.clone(),
+        val_font,
         palette.text_primary,
     );
     ui.painter().galley(pos2(val_x, rect.min.y + text_pad_y), val_galley, palette.text_primary);
 
-    if val.len() > 16 {
+    if val_truncated != val {
         resp.on_hover_text(val);
     }
 }
@@ -346,14 +374,30 @@ fn render_now_playing_card(
         )
     };
 
-    // Title Row with Heart button
+    // Title Row with Heart button (strictly width-bounded so wide CJK titles cannot widen panel)
+    let heart_reserve = if fav_info.is_some() { 26.0_f32 } else { 0.0_f32 };
+    let title_max_w = (avail_w - heart_reserve).max(60.0_f32);
     ui.horizontal(|ui| {
-        let max_title_chars = ((avail_w - 40.0_f32) / 8.0_f32) as usize + 2;
-        let trunc_title = truncate_str(&title, max_title_chars);
-        let title_label = ui.label(RichText::new(trunc_title).size(14.5_f32).strong().color(palette.text_primary));
-        if title.len() > 18 {
-            title_label.on_hover_text(&title);
-        }
+        ui.allocate_ui_with_layout(
+            vec2(title_max_w, 20.0_f32),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_clip_rect(ui.max_rect());
+                let title_label = ui.add(
+                    egui::Label::new(
+                        RichText::new(&title)
+                            .size(14.5_f32)
+                            .strong()
+                            .color(palette.text_primary),
+                    )
+                    .truncate()
+                    .selectable(false),
+                );
+                if title_label.hovered() {
+                    title_label.on_hover_text(&title);
+                }
+            },
+        );
 
         if let Some((track_id, is_fav)) = fav_info {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -386,12 +430,25 @@ fn render_now_playing_card(
     } else {
         format!("{} • {}", artist, album)
     };
-    let max_sub_chars = ((avail_w - 20.0_f32) / 7.0_f32) as usize + 2;
-    let trunc_sub = truncate_str(&artist_album, max_sub_chars);
-    let sub_label = ui.label(RichText::new(trunc_sub).size(12.0_f32).color(palette.text_secondary));
-    if artist_album.len() > 24 {
-        sub_label.on_hover_text(&artist_album);
-    }
+    ui.allocate_ui_with_layout(
+        vec2(avail_w.max(60.0_f32), 16.0_f32),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_clip_rect(ui.max_rect());
+            let sub_label = ui.add(
+                egui::Label::new(
+                    RichText::new(&artist_album)
+                        .size(12.0_f32)
+                        .color(palette.text_secondary),
+                )
+                .truncate()
+                .selectable(false),
+            );
+            if sub_label.hovered() {
+                sub_label.on_hover_text(&artist_album);
+            }
+        },
+    );
 
     ui.add_space(6.0_f32);
 
@@ -427,7 +484,7 @@ fn render_tab_switcher(ui: &mut egui::Ui, active_tab: InspectorTab, palette: &Be
             pos2(inner_rect.min.x + i as f32 * tab_width, inner_rect.min.y),
             vec2(tab_width, inner_rect.height()),
         );
-        let seg_resp = ui.allocate_rect(seg_rect, egui::Sense::click());
+        let seg_resp = ui.interact(seg_rect, ui.id().with(("inspector_tab", i)), egui::Sense::click());
         let is_active = *tab == active_tab;
         let is_hovered = seg_resp.hovered();
 
@@ -577,17 +634,19 @@ fn render_queue_tab(ui: &mut egui::Ui, ctx: &mut InspectorContext, palette: &Ben
         let text_start_x = mini_x + 34.0_f32;
         let text_max_w = (row_rect.max.x - dur_w - text_start_x - 14.0_f32).max(20.0_f32);
 
-        let title_trunc = truncate_str(track.display_title(), (text_max_w / 7.2_f32) as usize + 2);
-        let artist_trunc = truncate_str(track.display_artist(), (text_max_w / 6.8_f32) as usize + 2);
+        let title_font = egui::FontId::proportional(12.0_f32);
+        let artist_font = egui::FontId::proportional(10.5_f32);
+        let title_trunc = truncate_to_width(ui, track.display_title(), &title_font, text_max_w);
+        let artist_trunc = truncate_to_width(ui, track.display_artist(), &artist_font, text_max_w);
 
         let title_galley = ui.painter().layout_no_wrap(
             title_trunc,
-            egui::FontId::proportional(12.0_f32),
+            title_font,
             palette.text_primary,
         );
         let artist_galley = ui.painter().layout_no_wrap(
             artist_trunc,
-            egui::FontId::proportional(10.5_f32),
+            artist_font,
             palette.text_muted,
         );
 
@@ -601,53 +660,10 @@ fn render_queue_tab(ui: &mut egui::Ui, ctx: &mut InspectorContext, palette: &Ben
     action
 }
 
-/// Render the Lyrics tab content: Synchronized lyrics highlighting, Search LRCLIB button, and interactive seek-to.
+/// Render the Lyrics tab content: Shared word-by-word lyrics viewer, Search LRCLIB button, and interactive seek-to.
 fn render_lyrics_tab(ui: &mut egui::Ui, ctx: &mut InspectorContext, palette: &BentoPalette) -> InspectorAction {
     let mut action = InspectorAction::None;
-
-    // Zero per-frame conversions: Cache FullscreenLyrics in ui.data
-    let fs_lyrics: Option<std::sync::Arc<FullscreenLyrics>> =
-        if let Some(ref lyrics) = ctx.player.lyrics {
-            if !lyrics.lines.is_empty() && lyrics.is_synced {
-                let cache_id = egui::Id::new("right_inspector_cached_fs_lyrics");
-                let cache_hash_id = egui::Id::new("right_inspector_cached_fs_lyrics_hash");
-                let hash = {
-                    use std::hash::{Hash, Hasher};
-                    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                    lyrics.lines.len().hash(&mut hasher);
-                    if let Some(first) = lyrics.lines.first() {
-                        first.timestamp_ms.hash(&mut hasher);
-                        first.text.hash(&mut hasher);
-                    }
-                    hasher.finish()
-                };
-                let last_hash: Option<u64> = ui.data(|d| d.get_temp(cache_hash_id));
-                if last_hash == Some(hash) {
-                    if let Some(cached) = ui.data(|d| d.get_temp::<std::sync::Arc<FullscreenLyrics>>(cache_id)) {
-                        Some(cached)
-                    } else {
-                        let parsed = std::sync::Arc::new(FullscreenLyrics::from_lyrics(lyrics));
-                        ui.data_mut(|d| {
-                            d.insert_temp(cache_id, parsed.clone());
-                            d.insert_temp(cache_hash_id, hash);
-                        });
-                        Some(parsed)
-                    }
-                } else {
-                    let parsed = std::sync::Arc::new(FullscreenLyrics::from_lyrics(lyrics));
-                    ui.data_mut(|d| {
-                        d.insert_temp(cache_id, parsed.clone());
-                        d.insert_temp(cache_hash_id, hash);
-                    });
-                    Some(parsed)
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-    let has_romaji = fs_lyrics.as_ref().map(|l| l.has_romaji()).unwrap_or(false);
+    let has_romaji = player_lyrics_has_romaji(ui, "right_inspector_lyrics_scroll", ctx.player);
 
     // Header bar with compact Search LRCLIB pill button and optional quiet Feishin matte source badge
     ui.horizontal(|ui| {
@@ -660,6 +676,15 @@ fn render_lyrics_tab(ui: &mut egui::Ui, ctx: &mut InspectorContext, palette: &Be
             } else {
                 "Plain"
             };
+            let badge_font = egui::FontId::proportional(11.0_f32);
+            let badge_galley = ui.painter().layout_no_wrap(source_text.to_string(), badge_font, palette.text_secondary);
+            let badge_size = badge_galley.size() + vec2(10.0_f32, 4.0_f32);
+            let (b_rect, _) = ui.allocate_exact_size(badge_size, egui::Sense::hover());
+            ui.painter().rect_filled(b_rect, Rounding::same(6.0_f32), palette.bg_card);
+            ui.painter().rect_stroke(b_rect, Rounding::same(6.0_f32), Stroke::new(1.0_f32, palette.seam));
+            ui.painter().galley(b_rect.min + vec2(5.0_f32, 2.0_f32), badge_galley, palette.text_secondary);
+        } else if let Some(ref synced) = ctx.player.synced_lyrics {
+            let source_text = synced.source.label();
             let badge_font = egui::FontId::proportional(11.0_f32);
             let badge_galley = ui.painter().layout_no_wrap(source_text.to_string(), badge_font, palette.text_secondary);
             let badge_size = badge_galley.size() + vec2(10.0_f32, 4.0_f32);
@@ -743,195 +768,55 @@ fn render_lyrics_tab(ui: &mut egui::Ui, ctx: &mut InspectorContext, palette: &Be
         });
     });
 
-    let Some(ref fs_lyrics) = fs_lyrics else {
-        // Friendly empty state
-        ui.add_space(30.0_f32);
-        ui.vertical_centered(|ui| {
-            let (icon_rect, _) = ui.allocate_exact_size(vec2(36.0_f32, 36.0_f32), egui::Sense::hover());
-            paint_icon(ui.painter(), Icon::Mic, icon_rect, Color32::from_white_alpha(35));
-            ui.add_space(10.0_f32);
-            ui.label(RichText::new("No synced lyrics available").size(13.0_f32).strong().color(palette.text_muted));
-            ui.add_space(4.0_f32);
-            ui.label(RichText::new("Play a song with synchronized LRC lyrics or search LRCLIB").size(11.0_f32).color(palette.text_muted));
-        });
-        return action;
+    ui.add_space(4.0_f32);
+    let romaji_id = egui::Id::new("right_inspector_show_romaji");
+    let show_romaji: bool = ui.data(|d| d.get_temp(romaji_id)).unwrap_or(true);
+    let (pos_secs, _) = current_playback_time(ctx.player, ctx.stream_controller);
+    let pos_ms = (pos_secs * 1000.0).max(0.0) as u64;
+    let is_playing = ctx.player.engine.is_playing() || ctx.player.is_stream_active();
+    let view_cfg = LyricsViewConfig {
+        font_size: (ctx.player.lyrics_font_size * 0.82).clamp(13.0, 20.0),
+        line_spacing: 8.0,
+        autoscroll: ctx.player.synced_autoscroll,
+        word_sync_estimate: ctx.player.word_sync_estimate,
+        show_romaji,
+        alignment: egui::Align::LEFT,
+        show_active_bar: true,
+        show_offset_controls: true,
+        global_offset_ms: ctx.player.global_lyrics_offset_ms,
+        track_offset_ms: ctx.player.lyrics_offset_ms,
+        max_width: None,
     };
 
-    if fs_lyrics.lines.is_empty() {
-        ui.add_space(30.0_f32);
-        ui.vertical_centered(|ui| {
-            let (icon_rect, _) = ui.allocate_exact_size(vec2(36.0_f32, 36.0_f32), egui::Sense::hover());
-            paint_icon(ui.painter(), Icon::Mic, icon_rect, Color32::from_white_alpha(35));
-            ui.add_space(10.0_f32);
-            ui.label(RichText::new("No synced lyrics available").size(13.0_f32).strong().color(palette.text_muted));
-        });
-        return action;
-    }
-
-    let (pos_secs, _) = current_playback_time(ctx.player, ctx.stream_controller);
-    let active_idx = fs_lyrics.active_line_index(pos_secs);
-
-    let auto_scroll_id = ui.id().with("inspector_last_lyric_line");
-    let last_active: Option<usize> = ui.data(|d| d.get_temp(auto_scroll_id));
-    let should_scroll = active_idx.is_some() && active_idx != last_active;
-    if should_scroll {
-        ui.data_mut(|d| d.insert_temp(auto_scroll_id, active_idx));
-    }
-
-    ui.add_space(4.0_f32);
-    ui.spacing_mut().item_spacing = vec2(0.0_f32, 6.0_f32);
-
-    let lyrics_scale = (ctx.player.lyrics_font_size / 18.0).clamp(0.75, 1.6);
-    let synced_autoscroll = ctx.player.synced_autoscroll;
-
-    for (i, line) in fs_lyrics.lines.iter().enumerate() {
-        let is_active = Some(i) == active_idx;
-        let is_past = match active_idx {
-            Some(act) => i < act,
-            None => false,
-        };
-
-        let is_instrumental = line.is_instrumental || line.text.trim().is_empty() || line.text == "...";
-        let display_text = if is_instrumental {
-            "..."
-        } else {
-            line.text.trim()
-        };
-
-        let avail_w = ui.available_width();
-        let wrap_width = (avail_w - 24.0_f32).max(100.0_f32);
-
-        let romaji_id = egui::Id::new("right_inspector_show_romaji");
-        let show_romaji: bool = ui.data(|d| d.get_temp(romaji_id)).unwrap_or(true);
-        let romaji_opt = if show_romaji && !is_instrumental {
-            line.romaji.as_deref()
-        } else {
-            None
-        };
-
-        // Active line: Bold pure crisp white (~14.5px) for 100% legibility (English & CJK)
-        // Inactive upcoming lines: palette.text_secondary
-        // Inactive past lines: palette.text_muted
-        let rich = if is_active {
-            RichText::new(display_text)
-                .size(14.5_f32 * lyrics_scale)
-                .strong()
-                .color(Color32::WHITE)
-        } else if is_past {
-            RichText::new(display_text)
-                .size(13.0_f32 * lyrics_scale)
-                .color(palette.text_muted)
-        } else {
-            RichText::new(display_text)
-                .size(13.0_f32 * lyrics_scale)
-                .color(palette.text_secondary)
-        };
-
-        let widget_text: egui::WidgetText = rich.into();
-        let galley = widget_text.into_galley(
-            ui,
-            Some(egui::TextWrapMode::Wrap),
-            wrap_width,
-            egui::TextStyle::Body,
-        );
-
-        let romaji_galley = romaji_opt.map(|r_text| {
-            let r_color = if is_active {
-                Color32::from_white_alpha(210)
-            } else {
-                palette.text_muted
-            };
-            let r_size = if is_active { 11.0_f32 } else { 10.5_f32 };
-            let r_rich = RichText::new(r_text).size(r_size).color(r_color);
-            let r_widget: egui::WidgetText = r_rich.into();
-            r_widget.into_galley(
-                ui,
-                Some(egui::TextWrapMode::Wrap),
-                wrap_width,
-                egui::TextStyle::Body,
-            )
-        });
-
-        let content_h = if let Some(ref rg) = romaji_galley {
-            galley.size().y + 2.0_f32 + rg.size().y
-        } else {
-            galley.size().y
-        };
-
-        let row_height = (content_h + 10.0_f32).max(28.0_f32);
-        let (row_rect, row_resp) = ui.allocate_exact_size(
-            vec2(avail_w, row_height),
-            egui::Sense::click(),
-        );
-
-        let is_hovered = row_resp.hovered();
-        if is_hovered {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    match render_player_lyrics(
+        ui,
+        "right_inspector_lyrics_scroll",
+        ctx.player,
+        pos_ms,
+        is_playing,
+        ctx.theme,
+        view_cfg,
+    ) {
+        Some(Ok(LyricsViewAction::SeekMs(ms))) => {
+            action = InspectorAction::SeekTo(ms as f64 / 1000.0);
         }
-
-        let rounding = Rounding::same(6.0_f32);
-
-        if is_active {
-            // Subtle low-opacity background tint (rounded 6.0px, Stroke::NONE)
-            ui.painter().rect_filled(row_rect, rounding, palette.accent_soft);
-
-            // Crisp 3.0px vertical accent indicator bar on the left edge
-            let bar_h = (row_rect.height() - 6.0_f32).max(14.0_f32);
-            let bar_rect = Rect::from_min_size(
-                pos2(row_rect.min.x + 2.0_f32, row_rect.min.y + (row_rect.height() - bar_h) * 0.5_f32),
-                vec2(3.0_f32, bar_h),
-            );
-            ui.painter().rect_filled(bar_rect, Rounding::same(1.5_f32), palette.accent);
-        } else if is_hovered {
-            // Inactive row hover background (Stroke::NONE)
-            ui.painter().rect_filled(row_rect, rounding, palette.bg_card_hover);
+        Some(Ok(LyricsViewAction::AdjustOffsetMs(delta))) => {
+            ctx.player.adjust_lyrics_offset_ms(delta);
         }
-
-        let text_x = row_rect.min.x + 12.0_f32;
-        let text_y = row_rect.min.y + (row_height - content_h) * 0.5_f32;
-        let text_pos = pos2(text_x, text_y);
-
-        if !is_active && is_hovered {
-            let hover_rich = RichText::new(display_text)
-                .size(13.0_f32 * lyrics_scale)
-                .color(palette.text_primary);
-            let hover_widget: egui::WidgetText = hover_rich.into();
-            let hover_galley = hover_widget.into_galley(
-                ui,
-                Some(egui::TextWrapMode::Wrap),
-                wrap_width,
-                egui::TextStyle::Body,
-            );
-            ui.painter().galley(text_pos, hover_galley, palette.text_primary);
-        } else {
-            let fallback_color = if is_active {
-                Color32::WHITE
-            } else if is_past {
-                palette.text_muted
-            } else {
-                palette.text_secondary
-            };
-            ui.painter().galley(text_pos, galley, fallback_color);
+        Some(Ok(LyricsViewAction::ResetOffset)) => {
+            ctx.player.set_lyrics_offset_ms(0);
         }
-
-        if let Some(ref rg) = romaji_galley {
-            let romaji_y = text_y + content_h - rg.size().y;
-            let romaji_color = if is_active {
-                Color32::from_white_alpha(210)
-            } else if is_hovered {
-                palette.text_secondary
-            } else {
-                palette.text_muted
-            };
-            ui.painter().galley(pos2(text_x, romaji_y), rg.clone(), romaji_color);
-        }
-
-        if row_resp.clicked() {
-            action = InspectorAction::SeekTo(line.time_secs);
-        }
-
-        if is_active && should_scroll && synced_autoscroll {
-            row_resp.scroll_to_me(Some(egui::Align::Center));
+        Some(Err(())) => {}
+        None => {
+            ui.add_space(30.0_f32);
+            ui.vertical_centered(|ui| {
+                let (icon_rect, _) = ui.allocate_exact_size(vec2(36.0_f32, 36.0_f32), egui::Sense::hover());
+                paint_icon(ui.painter(), Icon::Mic, icon_rect, Color32::from_white_alpha(35));
+                ui.add_space(10.0_f32);
+                ui.label(RichText::new("No synced lyrics available").size(13.0_f32).strong().color(palette.text_muted));
+                ui.add_space(4.0_f32);
+                ui.label(RichText::new("Play a song with synchronized LRC lyrics or search LRCLIB").size(11.0_f32).color(palette.text_muted));
+            });
         }
     }
 
@@ -1013,7 +898,9 @@ pub fn render_right_inspector(
     let palette = ctx.theme.bento_palette();
 
     let panel_w = ui.available_width().clamp(300.0_f32, 320.0_f32);
-    ui.set_width(panel_w);
+    ui.set_min_width(panel_w);
+    ui.set_max_width(panel_w);
+    ui.set_clip_rect(ui.max_rect());
 
     let mut action = InspectorAction::None;
 
@@ -1346,21 +1233,15 @@ mod tests {
     #[test]
     fn test_lyrics_active_past_upcoming_hierarchy() {
         let lrc_text = "[00:02.00] Past or upcoming 1\n[00:05.00] Current active line\n[00:10.00] Upcoming line 2";
-        let parsed = crate::lyrics::lrc::Lyrics::parse(lrc_text, "hierarchy_test");
-        let fs_lyrics = FullscreenLyrics::from_lyrics(&parsed);
+        let synced = crate::lyrics::parse_lyrics(lrc_text, crate::lyrics::LyricsSource::Lrclib);
 
         // Position 1.0s: before any line
-        let act_early = fs_lyrics.active_line_index(1.0);
-        assert_eq!(act_early, None);
+        assert_eq!(synced.active_index(1_000), None);
 
         // Position 5.5s: line 1 is active (index 1)
-        let act_mid = fs_lyrics.active_line_index(5.5);
+        let act_mid = synced.active_index(5_500);
         assert_eq!(act_mid, Some(1));
 
-        // When index 1 is active:
-        // index 0 (< 1) is past
-        // index 1 (== 1) is active
-        // index 2 (> 1) is upcoming
         if let Some(active) = act_mid {
             assert!(0 < active, "line 0 should be past");
             assert_eq!(active, 1, "line 1 should be active");
@@ -1393,5 +1274,46 @@ mod tests {
                 assert_eq!(action, InspectorAction::None);
             });
         });
+    }
+
+    #[test]
+    fn test_right_inspector_wide_cjk_title_respects_width_constraint() {
+        let ctx = egui::Context::default();
+        let cfg = AppConfig::default();
+        let mut player = PlayerController::new(&cfg);
+        let mut art_manager = AlbumArtManager::new();
+        let theme = Theme::crimson_terminal();
+
+        let track = sample_test_track(
+            42,
+            "ビターチョコデコレーション (feat. 宵崎奏&朝比奈まふゆ&東雲絵名&暁山瑞希)",
+            "25時、ナイトコードで。",
+            "FLAC",
+        );
+        player.load_queue(vec![track], 0);
+
+        let mut rendered_w = 0.0_f32;
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let slot = Rect::from_min_size(pos2(0.0, 0.0), vec2(310.0, 800.0));
+                let resp = ui.allocate_new_ui(egui::UiBuilder::new().max_rect(slot), |ui| {
+                    let mut insp_ctx = InspectorContext {
+                        player: &mut player,
+                        stream_controller: None,
+                        art_manager: &mut art_manager,
+                        theme: &theme,
+                        active_tab: InspectorTab::Details,
+                    };
+                    let _ = render_right_inspector(ui, &mut insp_ctx);
+                });
+                rendered_w = resp.response.rect.width();
+            });
+        });
+
+        assert!(
+            rendered_w <= 311.0,
+            "Wide CJK title expanded inspector to {}px (> 310px)",
+            rendered_w
+        );
     }
 }

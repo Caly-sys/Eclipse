@@ -105,9 +105,9 @@ pub fn render_albums(
                         }
 
                         ui.add_space(8.0);
-                        let play_btn = egui::Button::new(RichText::new("Play Album").color(Color32::from_rgb(11, 9, 20)).strong())
+                        let play_btn = egui::Button::new(RichText::new("Play Album").color(theme.accent_text).strong())
                             .fill(theme.accent)
-                            .rounding(Rounding::same(8.0_f32));
+                            .rounding(Rounding::same(theme.button_rounding));
                         if ui.add(play_btn).clicked() {
                             let list: Vec<Track> = album_tracks.iter().map(|&t| t.clone()).collect();
                             player.load_queue(list, 0);
@@ -123,6 +123,7 @@ pub fn render_albums(
                 .id_salt("album_detail_scroll")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    ui.style_mut().interaction.selectable_labels = false;
                     for (i, t) in album_tracks.iter().enumerate() {
                         let row = egui::Frame::none()
                             .fill(theme.card)
@@ -174,17 +175,18 @@ pub fn render_albums(
 
                     for (album_name, album_tracks) in chunk {
                         let artist = album_tracks.first().map(|t| t.display_artist()).unwrap_or("Unknown Artist");
-                        let mut card = theme.card_frame(10.0);
+                        let art_round = Rounding::same(theme.card_rounding);
+                        let mut card = theme.card_frame(theme.card_rounding);
                         card.inner_margin = egui::Margin::same(0.0);
 
                         card.show(ui, |ui| {
                             let (rect, resp) = ui.allocate_exact_size(vec2(card_w, card_h), egui::Sense::click());
                             if resp.hovered() {
                                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                                ui.painter().rect_stroke(rect, Rounding::same(10.0_f32), Stroke::new(1.0_f32, theme.border_accent));
+                                ui.painter().rect_stroke(rect, art_round, Stroke::new(1.0_f32, theme.border_accent));
                             }
 
-                            // 1:1 square aspect ratio cover art with rounded corners
+                            // 1:1 square aspect ratio cover art
                             let art_rect = Rect::from_min_size(rect.min, vec2(card_w, art_size));
                             let mut painted = false;
                             if let Some(first) = album_tracks.first() {
@@ -195,50 +197,57 @@ pub fn render_albums(
                                         Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
                                         Color32::WHITE,
                                     );
-                                    ui.painter().rect_stroke(art_rect, Rounding::same(8.0_f32), Stroke::new(1.0_f32, theme.border_accent));
+                                    ui.painter().rect_stroke(art_rect, art_round, Stroke::new(1.0_f32, theme.border_accent));
                                     painted = true;
                                 }
                             }
 
                             if !painted {
-                                ui.painter().rect_filled(art_rect, Rounding::same(8.0_f32), theme.surface);
-                                ui.painter().rect_stroke(art_rect, Rounding::same(8.0_f32), Stroke::new(1.0_f32, theme.border));
+                                ui.painter().rect_filled(art_rect, art_round, theme.surface);
+                                ui.painter().rect_stroke(art_rect, art_round, Stroke::new(1.0_f32, theme.border));
                                 let icon_box = Rect::from_center_size(art_rect.center(), vec2(art_size * 0.38, art_size * 0.38));
                                 paint_icon(ui.painter(), Icon::Disc, icon_box, theme.accent);
                             }
 
-                            // Title & Artist with truncation to prevent cross-card overlap
-                            let char_limit = ((card_w - 16.0) / 7.5).max(10.0) as usize;
-                            let display_title = truncate_str(album_name, char_limit);
-                            let display_artist = truncate_str(artist, char_limit + 2);
-
-                            let text_x = rect.min.x + 8.0;
-                            let title_pos = pos2(text_x, art_rect.max.y + 8.0);
-                            let artist_pos = pos2(text_x, title_pos.y + 17.0);
-                            let count_pos = pos2(text_x, artist_pos.y + 16.0);
-
-                            ui.painter().text(
-                                title_pos,
-                                egui::Align2::LEFT_TOP,
-                                &display_title,
-                                egui::FontId::proportional(12.5),
-                                theme.text_primary,
+                            // Pixel-width clipped Title, Artist, and track count so wide CJK strings never overflow card bounds
+                            let text_rect = Rect::from_min_max(
+                                pos2(rect.min.x + 8.0, art_rect.max.y + 6.0),
+                                pos2(rect.max.x - 8.0, rect.max.y - 4.0),
                             );
-
-                            ui.painter().text(
-                                artist_pos,
-                                egui::Align2::LEFT_TOP,
-                                &display_artist,
-                                egui::FontId::proportional(11.0),
-                                theme.text_secondary,
-                            );
-
-                            ui.painter().text(
-                                count_pos,
-                                egui::Align2::LEFT_TOP,
-                                format!("{} Tracks", album_tracks.len()),
-                                egui::FontId::proportional(10.0),
-                                theme.text_muted,
+                            ui.allocate_new_ui(
+                                egui::UiBuilder::new()
+                                    .max_rect(text_rect)
+                                    .layout(Layout::top_down(egui::Align::LEFT)),
+                                |ui| {
+                                    ui.set_clip_rect(text_rect);
+                                    ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(album_name.as_str())
+                                                .size(12.5)
+                                                .color(theme.text_primary),
+                                        )
+                                        .truncate()
+                                        .selectable(false),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(artist)
+                                                .size(11.0)
+                                                .color(theme.text_secondary),
+                                        )
+                                        .truncate()
+                                        .selectable(false),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!("{} Tracks", album_tracks.len()))
+                                                .size(10.0)
+                                                .color(theme.text_muted),
+                                        )
+                                        .selectable(false),
+                                    );
+                                },
                             );
 
                             if resp.clicked() {
@@ -251,6 +260,7 @@ pub fn render_albums(
         });
 }
 
+#[cfg(test)]
 fn truncate_str(s: &str, max_chars: usize) -> String {
     if s.chars().count() > max_chars {
         let truncated: String = s.chars().take(max_chars.saturating_sub(1)).collect();

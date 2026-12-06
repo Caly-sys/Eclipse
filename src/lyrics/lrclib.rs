@@ -116,22 +116,31 @@ pub fn sidecar_lrc_path(track_path: &Path) -> Option<PathBuf> {
     }
 }
 
+pub fn record_raw_content(record: &LrclibRecord) -> Option<String> {
+    if let Some(ref synced) = record.synced_lyrics {
+        if !synced.trim().is_empty() {
+            return Some(synced.clone());
+        }
+    }
+    if let Some(ref plain) = record.plain_lyrics {
+        if !plain.trim().is_empty() {
+            return Some(plain.clone());
+        }
+    }
+    if record.instrumental {
+        return Some("[00:00.00] Instrumental\n".to_string());
+    }
+    None
+}
+
 pub fn apply_and_cache_record(
     track_path: &Path,
     record: &LrclibRecord,
     save_lrc_locally: bool,
 ) -> Lyrics {
-    let content = if let Some(ref synced) = record.synced_lyrics {
-        Some(synced.as_str())
-    } else if let Some(ref plain) = record.plain_lyrics {
-        Some(plain.as_str())
-    } else if record.instrumental {
-        Some("[00:00.00] Instrumental\n")
-    } else {
-        None
-    };
+    let content = record_raw_content(record);
 
-    if let Some(text) = content {
+    if let Some(ref text) = content {
         save_to_cache(track_path, text);
         if save_lrc_locally && !text.trim().is_empty() {
             if let Some(sidecar) = sidecar_lrc_path(track_path) {
@@ -178,6 +187,58 @@ pub fn fetch_exact(
     Some(record)
 }
 
+/// Strip common edition/video/feature suffixes (`- Remastered`, `(Official Audio)`, etc.)
+/// so fallback `/api/search` queries find the canonical LRCLIB entry.
+pub fn clean_track_title_for_search(title: &str) -> String {
+    let mut s = title.trim().to_string();
+    loop {
+        let prev_len = s.len();
+        for (open, close) in [('(', ')'), ('[', ']')] {
+            if s.ends_with(close) {
+                if let Some(idx) = s.rfind(open) {
+                    let inner = s[idx + 1..s.len() - 1].to_ascii_lowercase();
+                    let is_noise = [
+                        "remaster",
+                        "official",
+                        "lyric",
+                        "audio",
+                        "video",
+                        "explicit",
+                        "clean",
+                        "feat.",
+                        "ft.",
+                        "feat ",
+                        "ft ",
+                        "hd",
+                        "4k",
+                        "visualizer",
+                    ]
+                    .iter()
+                    .any(|kw| inner.contains(kw));
+                    if is_noise {
+                        s = s[..idx].trim_end().to_string();
+                    }
+                }
+            }
+        }
+        if let Some(dash_idx) = s.rfind(" - ") {
+            let tail = s[dash_idx + 3..].to_ascii_lowercase();
+            if tail.contains("remaster")
+                || tail.contains("official")
+                || tail.contains("explicit")
+                || tail.contains("radio edit")
+                || tail.contains("album version")
+            {
+                s = s[..dash_idx].trim_end().to_string();
+            }
+        }
+        if s.len() == prev_len {
+            break;
+        }
+    }
+    s
+}
+
 // Step C: Fallback smart search
 pub fn fetch_smart_search(
     artist: &str,
@@ -195,27 +256,44 @@ pub fn fetch_smart_search(
         .user_agent(USER_AGENT)
         .build();
 
-    let url1 = format!(
-        "{}/api/search?track_name={}&artist_name={}",
-        LRCLIB_BASE_URL,
-        urlencoding(clean_title),
-        urlencoding(clean_artist)
-    );
+    let mut candidate_titles = vec![clean_title.to_string()];
+    let stripped = clean_track_title_for_search(clean_title);
+    if !stripped.is_empty() && !stripped.eq_ignore_ascii_case(clean_title) {
+        candidate_titles.push(stripped);
+    }
 
-    let mut records: Vec<LrclibRecord> = agent
-        .get(&url1)
-        .call()
-        .ok()
-        .and_then(|r| r.into_json().ok())
-        .unwrap_or_default();
+    let mut records: Vec<LrclibRecord> = Vec::new();
+    for query_title in candidate_titles {
+        let url1 = format!(
+            "{}/api/search?track_name={}&artist_name={}",
+            LRCLIB_BASE_URL,
+            urlencoding(&query_title),
+            urlencoding(clean_artist)
+        );
 
-    if records.is_empty() {
-        let q = format!("{} {}", clean_title, clean_artist);
-        let url2 = format!("{}/api/search?q={}", LRCLIB_BASE_URL, urlencoding(q.trim()));
-        if let Ok(res) = agent.get(&url2).call() {
-            if let Ok(list) = res.into_json::<Vec<LrclibRecord>>() {
-                records = list;
+        let mut batch: Vec<LrclibRecord> = agent
+            .get(&url1)
+            .call()
+            .ok()
+            .and_then(|r| r.into_json().ok())
+            .unwrap_or_default();
+
+        if batch.is_empty() {
+            let q = format!("{} {}", query_title, clean_artist);
+            let url2 = format!("{}/api/search?q={}", LRCLIB_BASE_URL, urlencoding(q.trim()));
+            if let Ok(res) = agent.get(&url2).call() {
+                if let Ok(list) = res.into_json::<Vec<LrclibRecord>>() {
+                    batch = list;
+                }
             }
+        }
+
+        let has_synced = batch
+            .iter()
+            .any(|r| r.synced_lyrics.as_ref().is_some_and(|s| !s.trim().is_empty()));
+        records.extend(batch);
+        if has_synced {
+            break;
         }
     }
 
@@ -258,11 +336,25 @@ pub fn pick_best_record(records: Vec<LrclibRecord>, target_duration: f64) -> Opt
         return Some(synced_matches.remove(0).1);
     }
 
-    // 2. Any record with synced_lyrics
-    if let Some(rec) = records.iter().find(|r| {
-        r.synced_lyrics.as_ref().is_some_and(|s| !s.trim().is_empty())
-    }) {
-        return Some(rec.clone());
+    // 2. Any record with synced_lyrics sorted by closest duration
+    let mut any_synced: Vec<(f64, LrclibRecord)> = records
+        .iter()
+        .filter(|r| {
+            r.synced_lyrics.as_ref().is_some_and(|s| !s.trim().is_empty())
+        })
+        .map(|r| {
+            let diff = if target_duration > 0.0 {
+                r.duration.map(|d| (d - target_duration).abs()).unwrap_or(999.0)
+            } else {
+                0.0
+            };
+            (diff, r.clone())
+        })
+        .collect();
+
+    if !any_synced.is_empty() {
+        any_synced.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        return Some(any_synced.remove(0).1);
     }
 
     // 3. Fallback to plain_lyrics (preferably closest duration)
@@ -290,6 +382,8 @@ pub fn pick_best_record(records: Vec<LrclibRecord>, target_duration: f64) -> Opt
     None
 }
 
+// shortcut: no unauthenticated public word-synced API exists without heavy scraping deps;
+// fetch from LRCLIB and synthesize smooth word-by-word timings via estimate_word_timings.
 pub fn fetch_online_record(
     artist: &str,
     title: &str,
@@ -596,5 +690,48 @@ mod tests {
             std::fs::read_to_string(&sidecar).unwrap(),
             "[00:01.00] Line one"
         );
+    }
+
+    #[test]
+    fn test_clean_track_title_for_search_and_closest_duration_pick() {
+        assert_eq!(
+            clean_track_title_for_search("Midnight City - Remastered 2011"),
+            "Midnight City"
+        );
+        assert_eq!(
+            clean_track_title_for_search("Time (Official Audio) [Explicit]"),
+            "Time"
+        );
+        assert_eq!(
+            clean_track_title_for_search("Starboy (feat. Daft Punk)"),
+            "Starboy"
+        );
+
+        let far = LrclibRecord {
+            id: 1,
+            name: None,
+            track_name: "Track".to_string(),
+            artist_name: "Artist".to_string(),
+            album_name: None,
+            duration: Some(240.0),
+            instrumental: false,
+            plain_lyrics: None,
+            synced_lyrics: Some("[00:10.00] Far".to_string()),
+        };
+        let closest = LrclibRecord {
+            id: 2,
+            duration: Some(201.0),
+            synced_lyrics: Some("[00:10.00] Close".to_string()),
+            ..far.clone()
+        };
+        let plain_exact = LrclibRecord {
+            id: 3,
+            duration: Some(200.0),
+            plain_lyrics: Some("Plain".to_string()),
+            synced_lyrics: None,
+            ..far.clone()
+        };
+        let picked = pick_best_record(vec![far, plain_exact, closest], 200.0).unwrap();
+        assert_eq!(picked.id, 2);
     }
 }

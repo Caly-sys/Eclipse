@@ -65,7 +65,7 @@ impl Track {
     }
 
     pub fn is_hires(&self) -> bool {
-        self.sample_rate >= 88200 || self.bitrate_kbps > 1500
+        self.is_lossless() && (self.sample_rate >= 88200 || self.bitrate_kbps > 1500)
     }
 
     pub fn bit_depth_sample_rate_str(&self) -> String {
@@ -73,7 +73,15 @@ impl Track {
             if self.format.trim().is_empty() {
                 "AUDIO".to_string()
             } else {
-                self.format.to_uppercase()
+                self.format.trim().to_uppercase()
+            }
+        } else if !self.is_lossless() {
+            if self.bitrate_kbps > 0 {
+                format!("{} kbps", self.bitrate_kbps)
+            } else if self.format.trim().is_empty() {
+                "AUDIO".to_string()
+            } else {
+                self.format.trim().to_uppercase()
             }
         } else {
             let khz_str = if self.sample_rate.is_multiple_of(1000) {
@@ -83,8 +91,35 @@ impl Track {
             } else {
                 format!("{:.2} kHz", self.sample_rate as f64 / 1000.0)
             };
-            let bits = if self.is_hires() || self.sample_rate >= 88200 { 24 } else { 16 };
+            let bits = if self.is_hires() { 24 } else { 16 };
             format!("{}-bit / {}", bits, khz_str)
+        }
+    }
+
+    /// Compact single-pill badge shared across player bar and compact surfaces: `(label, is_hires)`.
+    pub fn compact_quality_badge(&self) -> (String, bool) {
+        let fmt = if self.format.trim().is_empty() {
+            "AUDIO".to_string()
+        } else {
+            self.format.trim().to_uppercase()
+        };
+        if self.is_lossless() {
+            let is_hires = self.is_hires();
+            if self.sample_rate > 0 {
+                let khz = if self.sample_rate.is_multiple_of(1000) {
+                    format!("{}", self.sample_rate / 1000)
+                } else {
+                    format!("{:.1}", self.sample_rate as f64 / 1000.0)
+                };
+                let bits = if is_hires { 24 } else { 16 };
+                (format!("{fmt} {bits}/{khz}"), is_hires)
+            } else {
+                (fmt, false)
+            }
+        } else if self.bitrate_kbps > 0 {
+            (format!("{fmt} {}k", self.bitrate_kbps), false)
+        } else {
+            (fmt, false)
         }
     }
 
@@ -346,6 +381,31 @@ mod tests {
 
         track.format = "AAC".to_string();
         assert_eq!(track.quality_badge_text(), "AUDIO");
+    }
+
+    #[test]
+    fn test_compact_quality_badge_matches_real_metadata() {
+        let mut track = sample_track();
+        track.format = "FLAC".to_string();
+        track.sample_rate = 48000;
+        track.bitrate_kbps = 1800;
+        assert!(track.is_hires());
+        assert_eq!(track.compact_quality_badge(), ("FLAC 24/48".to_string(), true));
+
+        track.sample_rate = 44100;
+        track.bitrate_kbps = 900;
+        assert!(!track.is_hires());
+        assert_eq!(track.compact_quality_badge(), ("FLAC 16/44.1".to_string(), false));
+
+        track.sample_rate = 0;
+        assert_eq!(track.compact_quality_badge(), ("FLAC".to_string(), false));
+
+        track.format = "MP3".to_string();
+        track.sample_rate = 48000;
+        track.bitrate_kbps = 1600;
+        assert!(!track.is_hires());
+        assert_eq!(track.bit_depth_sample_rate_str(), "1600 kbps");
+        assert_eq!(track.compact_quality_badge(), ("MP3 1600k".to_string(), false));
     }
 
     #[test]
