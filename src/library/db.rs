@@ -99,7 +99,8 @@ impl Database {
                 origin TEXT DEFAULT '',
                 link TEXT DEFAULT '',
                 thumb TEXT DEFAULT '',
-                synced REAL DEFAULT 0.0
+                synced REAL DEFAULT 0.0,
+                cover_path TEXT DEFAULT NULL
             );
 
             CREATE TABLE IF NOT EXISTS playlist_items (
@@ -156,6 +157,16 @@ impl Database {
             .collect();
         if cols.iter().any(|c| c == "ts") && !cols.iter().any(|c| c == "timestamp") {
             conn.execute_batch("ALTER TABLE history RENAME COLUMN ts TO timestamp;")?;
+        }
+
+        // Safely add `cover_path` column to legacy `playlists` tables if missing.
+        let mut pl_stmt = conn.prepare("PRAGMA table_info(playlists)")?;
+        let pl_cols: Vec<String> = pl_stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .filter_map(|r| r.ok())
+            .collect();
+        if !pl_cols.is_empty() && !pl_cols.iter().any(|c| c == "cover_path") {
+            conn.execute_batch("ALTER TABLE playlists ADD COLUMN cover_path TEXT DEFAULT NULL;")?;
         }
         Ok(())
     }
@@ -425,6 +436,23 @@ impl Database {
         Ok(())
     }
 
+    pub fn update_track_metadata(
+        &self,
+        track_id: i64,
+        title: &str,
+        artist: &str,
+        has_art: bool,
+        file_size: u64,
+        mtime: f64,
+    ) -> Result<()> {
+        let conn = self.lock_conn();
+        conn.execute(
+            "UPDATE tracks SET title = ?1, artist = ?2, has_art = ?3, filesize = ?4, mtime = ?5 WHERE id = ?6",
+            params![title, artist, has_art as i32, file_size, mtime, track_id],
+        )?;
+        Ok(())
+    }
+
     pub fn get_tracks_with_missing_genre(&self) -> Result<Vec<Track>> {
         let conn = self.lock_conn();
         let mut stmt = conn.prepare(
@@ -500,7 +528,8 @@ impl Database {
         let conn = self.lock_conn();
         let mut stmt = conn.prepare(
             "SELECT p.id, p.name, COALESCE(p.created, 0.0), COALESCE(p.description, ''),
-                    COUNT(pi.track_id) as track_count
+                    COUNT(pi.track_id) as track_count,
+                    p.cover_path
              FROM playlists p
              LEFT JOIN playlist_items pi ON p.id = pi.playlist_id
              GROUP BY p.id
@@ -508,12 +537,15 @@ impl Database {
         )?;
 
         let rows = stmt.query_map([], |row| {
+            let cover_raw: Option<String> = row.get(5)?;
+            let cover_path = cover_raw.filter(|s| !s.trim().is_empty());
             Ok(Playlist {
                 id: row.get(0)?,
                 name: row.get(1)?,
                 created: row.get(2)?,
                 description: row.get(3)?,
                 track_count: row.get::<_, i64>(4)? as usize,
+                cover_path,
             })
         })?;
 
@@ -542,6 +574,25 @@ impl Database {
         conn.execute("DELETE FROM playlist_items WHERE playlist_id = ?1", params![id])?;
         conn.execute("DELETE FROM playlists WHERE id = ?1", params![id])?;
         Ok(())
+    }
+
+    pub fn update_playlist(&self, id: i64, name: &str, cover_path: Option<&str>) -> Result<()> {
+        let conn = self.lock_conn();
+        conn.execute(
+            "UPDATE playlists SET name = ?1, cover_path = ?2 WHERE id = ?3",
+            params![name, cover_path, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_playlist_cover_path(&self, id: i64) -> Result<Option<String>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare("SELECT cover_path FROM playlists WHERE id = ?1")?;
+        let cover: Option<String> = stmt
+            .query_row(params![id], |row| row.get(0))
+            .ok()
+            .flatten();
+        Ok(cover.filter(|s| !s.trim().is_empty()))
     }
 
     pub fn add_to_playlist(&self, playlist_id: i64, track_id: i64) -> Result<()> {
@@ -1593,6 +1644,57 @@ pub struct StreamMatchRecord {
     pub updated_at: f64,
 }
 
+pub fn playlist_covers_dir() -> std::path::PathBuf {
+    crate::config::app_data_dir().join("playlist_covers")
+}
+
+pub fn delete_playlist_cover_files(covers_dir: &std::path::Path, playlist_id: i64) {
+    for ext in ["png", "jpg", "jpeg", "webp"] {
+        let candidate = covers_dir.join(format!("{playlist_id}.{ext}"));
+        let _ = std::fs::remove_file(candidate);
+    }
+}
+
+pub fn save_playlist_cover_to_dir(
+    covers_dir: &std::path::Path,
+    playlist_id: i64,
+    source_image: &std::path::Path,
+) -> std::result::Result<std::path::PathBuf, String> {
+    let raw = std::fs::read(source_image).map_err(|e| format!("Failed to read image: {e}"))?;
+    let dyn_img =
+        image::load_from_memory(&raw).map_err(|e| format!("Unsupported or corrupt image: {e}"))?;
+    std::fs::create_dir_all(covers_dir)
+        .map_err(|e| format!("Failed to create cover directory: {e}"))?;
+
+    delete_playlist_cover_files(covers_dir, playlist_id);
+
+    let ext = source_image
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let max_dim = 1024_u32;
+    let needs_resize = dyn_img.width() > max_dim || dyn_img.height() > max_dim;
+
+    if !needs_resize && matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp") {
+        let dest_ext = if ext == "jpeg" { "jpg" } else { ext.as_str() };
+        let dest = covers_dir.join(format!("{playlist_id}.{dest_ext}"));
+        std::fs::write(&dest, &raw).map_err(|e| format!("Failed to store cover image: {e}"))?;
+        return Ok(dest);
+    }
+
+    let resized = if needs_resize {
+        dyn_img.resize(max_dim, max_dim, image::imageops::FilterType::Triangle)
+    } else {
+        dyn_img
+    };
+    let dest = covers_dir.join(format!("{playlist_id}.png"));
+    resized
+        .save_with_format(&dest, image::ImageFormat::Png)
+        .map_err(|e| format!("Failed to save normalized cover: {e}"))?;
+    Ok(dest)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2626,6 +2728,59 @@ mod tests {
         db.increment_play_count(1)?;
         let after = db.get_smart_recently_played(10)?;
         assert_eq!(after.iter().map(|t| t.id).collect::<Vec<_>>(), vec![1, 2]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_playlist_cover_path_migration_crud_and_storage() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::TempDir::new()?;
+        let db_path = dir.path().join("legacy_pl.db");
+        {
+            let raw = Connection::open(&db_path)?;
+            raw.execute_batch(
+                "CREATE TABLE playlists (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    created REAL DEFAULT 0.0,
+                    description TEXT DEFAULT ''
+                );
+                INSERT INTO playlists (id, name, created, description) VALUES (7, 'Legacy Mix', 100.0, '');",
+            )?;
+        }
+
+        let db = Database::open_at(&db_path)?;
+        let pls = db.get_playlists()?;
+        assert_eq!(pls.len(), 1);
+        assert_eq!(pls[0].name, "Legacy Mix");
+        assert!(pls[0].cover_path.is_none());
+
+        // Save custom cover copy into isolated TempDir
+        let covers_dir = dir.path().join("playlist_covers");
+        let src_img = dir.path().join("source.png");
+        let mut img = image::RgbaImage::new(16, 16);
+        for p in img.pixels_mut() {
+            *p = image::Rgba([140, 90, 240, 255]);
+        }
+        img.save(&src_img)?;
+
+        let saved_cover = save_playlist_cover_to_dir(&covers_dir, 7, &src_img)?;
+        assert!(saved_cover.is_file());
+        let saved_str = saved_cover.to_string_lossy().to_string();
+        db.update_playlist(7, "Renamed Mix", Some(&saved_str))?;
+
+        let updated = db.get_playlists()?;
+        assert_eq!(updated[0].name, "Renamed Mix");
+        assert_eq!(updated[0].cover_path.as_deref(), Some(saved_str.as_str()));
+
+        // Replacing with JPG cleans up old .png cover
+        let src_jpg = dir.path().join("source2.jpg");
+        image::DynamicImage::ImageRgba8(img).to_rgb8().save(&src_jpg)?;
+        let saved_jpg = save_playlist_cover_to_dir(&covers_dir, 7, &src_jpg)?;
+        assert!(saved_jpg.is_file());
+        assert!(!saved_cover.exists(), "old png extension file should be removed");
+
+        delete_playlist_cover_files(&covers_dir, 7);
+        assert!(!saved_jpg.exists());
         Ok(())
     }
 }

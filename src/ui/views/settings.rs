@@ -427,6 +427,9 @@ pub fn render_settings(
                     entry.needs_refresh = true;
                 });
             }
+            if current_tab != SettingsTab::Shortcuts {
+                clear_shortcut_capture_state(ui.ctx());
+            }
             ui.ctx().data_mut(|d| d.insert_temp(prev_tab_id, current_tab));
 
             // 3. Tab Contents
@@ -455,7 +458,7 @@ pub fn render_settings(
                     render_streaming_tab(ui, cfg, theme, db, on_refresh_library);
                 }
                 SettingsTab::Shortcuts => {
-                    render_shortcuts_tab(ui, theme);
+                    render_shortcuts_tab(ui, cfg, theme);
                 }
             }
         });
@@ -574,7 +577,7 @@ fn render_appearance_tab(
                             egui::Align2::CENTER_CENTER,
                             "CLI",
                             egui::FontId::monospace(9.5),
-                            preset.accent_text,
+                            crate::ui::theme::contrast_text_for(preset.accent_muted),
                         );
                     }
 
@@ -821,6 +824,8 @@ fn render_appearance_tab(
             if segmented_pill_group(ui, &options, &mut cur_anchor, theme) {
                 cfg.appearance.overlay_anchor =
                     crate::config::OverlayAnchor::from_str_value(&cur_anchor);
+                cfg.appearance.overlay_pos_x = None;
+                cfg.appearance.overlay_pos_y = None;
             }
         },
     );
@@ -1052,7 +1057,10 @@ fn render_audio_tab(ui: &mut Ui, cfg: &mut AppConfig, theme: &Theme) {
                 .show_ui(ui, |ui| {
                     for dev in &devices {
                         let is_sel = cfg.audio.output_device == *dev;
-                        if ui.selectable_label(is_sel, dev).clicked() {
+                        if ui
+                            .selectable_label(is_sel, RichText::new(dev).color(theme.text_primary))
+                            .clicked()
+                        {
                             cfg.audio.output_device = dev.clone();
                         }
                     }
@@ -1785,28 +1793,303 @@ fn render_streaming_tab(
     });
 }
 
-fn render_shortcuts_tab(ui: &mut Ui, theme: &Theme) {
-    section_header(ui, "GLOBAL KEYBOARD SHORTCUTS", theme);
+use crate::config::{KeyBinding, ShortcutAction};
+use crate::ui::theme::contrast_text_for;
 
-    let shortcuts = [
-        ("Play / Pause", "Toggle track playback or resume paused track", "Space"),
-        ("Next Track", "Skip forward to next audio track in play queue", "Ctrl + Right"),
-        ("Previous Track", "Return to previous track or track start", "Ctrl + Left"),
-        ("Volume Up / Down", "Increase or decrease audio output master volume", "Ctrl + Up / Down"),
-        ("Mute Audio", "Instant master audio output mute toggle", "M"),
-        ("Toggle Shuffle", "Randomize queue playback order", "S"),
-        ("Cycle Repeat", "Switch between Off, Repeat All, and Repeat One", "R"),
-        ("Focus Search", "Instantly highlight top global search bar", "Ctrl + K"),
-        ("Toggle Sidebar", "Collapse or expand left navigation sidebar", "Ctrl + B"),
-        ("Toggle Fullscreen", "Enter or exit frameless borderless fullscreen", "F11"),
-        ("Toggle Lyrics", "Open or close synchronized lyrics drawer", "L"),
-    ];
+const SHORTCUT_CAPTURE_STATE_ID: &str = "eclipse_shortcut_capture_state";
 
-    for (action, desc, keys) in shortcuts {
-        setting_row_card(ui, theme, action, desc, |ui| {
-            kbd_badge(ui, keys, theme);
+#[derive(Clone, Default)]
+struct ShortcutCaptureState {
+    capturing: Option<ShortcutAction>,
+    conflict: Option<ShortcutConflict>,
+}
+
+#[derive(Clone)]
+struct ShortcutConflict {
+    target: ShortcutAction,
+    existing: ShortcutAction,
+    binding: KeyBinding,
+}
+
+pub fn is_capturing_shortcut(ctx: &egui::Context) -> bool {
+    ctx.data(|d| {
+        d.get_temp::<ShortcutCaptureState>(egui::Id::new(SHORTCUT_CAPTURE_STATE_ID))
+            .is_some_and(|s| s.capturing.is_some())
+    })
+}
+
+fn clear_shortcut_capture_state(ctx: &egui::Context) {
+    ctx.data_mut(|d| {
+        d.remove::<ShortcutCaptureState>(egui::Id::new(SHORTCUT_CAPTURE_STATE_ID));
+    });
+}
+
+fn compact_action_chip(ui: &mut Ui, label: &str, theme: &Theme, emphasized: bool) -> egui::Response {
+    let palette = theme.bento_palette();
+    let font_id = theme.ui_font(11.5);
+    let fg = if emphasized {
+        contrast_text_for(palette.accent)
+    } else {
+        palette.text_secondary
+    };
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font_id, fg);
+    let desired = vec2(galley.size().x + 16.0, 26.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let bg = if emphasized {
+            if resp.hovered() {
+                palette.accent_muted
+            } else {
+                palette.accent
+            }
+        } else if resp.hovered() {
+            palette.bg_card_hover
+        } else {
+            palette.bg_sidebar
+        };
+        let border = if emphasized {
+            palette.accent
+        } else if resp.hovered() {
+            palette.accent_soft
+        } else {
+            palette.seam
+        };
+        let rounding = if palette.frame_border_width > 0.0 {
+            Rounding::same(palette.button_rounding)
+        } else {
+            Rounding::same(6.0)
+        };
+        ui.painter().rect_filled(rect, rounding, bg);
+        ui.painter()
+            .rect_stroke(rect, rounding, Stroke::new(1.0_f32, border));
+        let text_pos = egui::pos2(
+            rect.center().x - galley.size().x / 2.0,
+            rect.center().y - galley.size().y / 2.0,
+        );
+        ui.painter().galley(text_pos, galley, fg);
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+fn render_shortcuts_tab(ui: &mut Ui, cfg: &mut AppConfig, theme: &Theme) {
+    let palette = theme.bento_palette();
+    let state_id = egui::Id::new(SHORTCUT_CAPTURE_STATE_ID);
+    let mut state = ui
+        .ctx()
+        .data(|d| d.get_temp::<ShortcutCaptureState>(state_id))
+        .unwrap_or_default();
+
+    if let Some(target_action) = state.capturing {
+        let key_events: Vec<(egui::Key, egui::Modifiers)> = ui.input(|i| {
+            i.events
+                .iter()
+                .filter_map(|e| match e {
+                    egui::Event::Key {
+                        key,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } => Some((*key, *modifiers)),
+                    _ => None,
+                })
+                .collect()
+        });
+
+        for (key, modifiers) in key_events {
+            if key == egui::Key::Escape {
+                state.capturing = None;
+                break;
+            }
+            if let Some(binding) = KeyBinding::from_event(key, modifiers) {
+                if let Some(existing) = cfg.keybindings.find_conflict(target_action, &binding) {
+                    state.conflict = Some(ShortcutConflict {
+                        target: target_action,
+                        existing,
+                        binding,
+                    });
+                } else {
+                    cfg.keybindings.set(target_action, Some(binding));
+                    state.conflict = None;
+                }
+                state.capturing = None;
+                break;
+            }
+        }
+    }
+
+    ui.horizontal(|ui| {
+        section_header(ui, "GLOBAL KEYBOARD SHORTCUTS", theme);
+        if cfg.keybindings.has_any_modified() {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if compact_action_chip(ui, "Reset All Defaults", theme, false).clicked() {
+                    cfg.keybindings.reset_all();
+                    state.capturing = None;
+                    state.conflict = None;
+                }
+            });
+        }
+    });
+
+    if let Some(conflict) = state.conflict.clone() {
+        let rounding = if palette.frame_border_width > 0.0 {
+            Rounding::same(palette.card_rounding)
+        } else {
+            Rounding::same(8.0)
+        };
+        egui::Frame::none()
+            .fill(palette.bg_card)
+            .stroke(Stroke::new(1.0_f32, palette.accent))
+            .rounding(rounding)
+            .inner_margin(egui::Margin::symmetric(14.0, 10.0))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} is already assigned to {}. Swap or reassign?",
+                            conflict.binding.display_label(),
+                            conflict.existing.label()
+                        ))
+                        .size(12.5)
+                        .color(palette.text_primary),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if compact_action_chip(ui, "Dismiss", theme, false).clicked() {
+                            state.conflict = None;
+                        }
+                        if compact_action_chip(ui, "Reassign", theme, true).clicked() {
+                            cfg.keybindings.set(conflict.existing, None);
+                            cfg.keybindings
+                                .set(conflict.target, Some(conflict.binding.clone()));
+                            state.conflict = None;
+                        }
+                        if compact_action_chip(ui, "Swap", theme, false).clicked() {
+                            let previous_target_binding = cfg.keybindings.get(conflict.target);
+                            cfg.keybindings
+                                .set(conflict.existing, previous_target_binding);
+                            cfg.keybindings
+                                .set(conflict.target, Some(conflict.binding.clone()));
+                            state.conflict = None;
+                        }
+                    });
+                });
+            });
+        ui.add_space(6.0);
+    }
+
+    for action in ShortcutAction::ALL {
+        let current_binding = cfg.keybindings.get(action);
+        let is_capturing_row = state.capturing == Some(action);
+        let is_modified = cfg.keybindings.is_modified(action);
+
+        setting_row_card(ui, theme, action.label(), action.description(), |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+
+            if is_modified && compact_action_chip(ui, "Reset", theme, false).clicked() {
+                cfg.keybindings.reset(action);
+                if state.capturing == Some(action) {
+                    state.capturing = None;
+                }
+                if state
+                    .conflict
+                    .as_ref()
+                    .is_some_and(|c| c.target == action || c.existing == action)
+                {
+                    state.conflict = None;
+                }
+            }
+
+            if current_binding.is_some()
+                && compact_action_chip(ui, "Unbind", theme, false).clicked()
+            {
+                cfg.keybindings.set(action, None);
+                if state.capturing == Some(action) {
+                    state.capturing = None;
+                }
+                if state
+                    .conflict
+                    .as_ref()
+                    .is_some_and(|c| c.target == action || c.existing == action)
+                {
+                    state.conflict = None;
+                }
+            }
+
+            let pill_label = if is_capturing_row {
+                "Press any key...".to_string()
+            } else {
+                current_binding
+                    .as_ref()
+                    .map(KeyBinding::display_label)
+                    .unwrap_or_else(|| "Unbound".to_string())
+            };
+            let font_id = if is_capturing_row || current_binding.is_none() {
+                theme.ui_font(11.5)
+            } else {
+                egui::FontId::monospace(11.5)
+            };
+            let fg = if is_capturing_row {
+                contrast_text_for(palette.accent)
+            } else if current_binding.is_some() {
+                palette.text_primary
+            } else {
+                palette.text_muted
+            };
+            let galley = ui.painter().layout_no_wrap(pill_label, font_id, fg);
+            let desired = vec2((galley.size().x + 20.0).max(76.0), 26.0);
+            let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click());
+            if ui.is_rect_visible(rect) {
+                let bg = if is_capturing_row {
+                    palette.accent
+                } else if resp.hovered() {
+                    palette.bg_card_hover
+                } else {
+                    palette.bg_sidebar
+                };
+                let border = if is_capturing_row || resp.hovered() {
+                    palette.accent
+                } else {
+                    palette.seam
+                };
+                let rounding = if palette.frame_border_width > 0.0 {
+                    Rounding::same(palette.button_rounding)
+                } else {
+                    Rounding::same(6.0)
+                };
+                ui.painter().rect_filled(rect, rounding, bg);
+                ui.painter()
+                    .rect_stroke(rect, rounding, Stroke::new(1.0_f32, border));
+                let text_pos = egui::pos2(
+                    rect.center().x - galley.size().x / 2.0,
+                    rect.center().y - galley.size().y / 2.0,
+                );
+                ui.painter().galley(text_pos, galley, fg);
+            }
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if resp.clicked() {
+                ui.memory_mut(|m| m.surrender_focus(resp.id));
+                if is_capturing_row {
+                    state.capturing = None;
+                } else {
+                    state.capturing = Some(action);
+                    state.conflict = None;
+                }
+            }
         });
     }
+
+    ui.ctx().data_mut(|d| {
+        if state.capturing.is_none() && state.conflict.is_none() {
+            d.remove::<ShortcutCaptureState>(state_id);
+        } else {
+            d.insert_temp(state_id, state);
+        }
+    });
 }
 
 #[cfg(test)]
@@ -1938,7 +2221,8 @@ mod tests {
         let _ = ctx.run(Default::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let theme = Theme::from_name("Eclipse", None);
-                render_shortcuts_tab(ui, &theme);
+                let mut cfg = AppConfig::default();
+                render_shortcuts_tab(ui, &mut cfg, &theme);
             });
         });
     }

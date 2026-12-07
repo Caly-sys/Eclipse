@@ -266,16 +266,37 @@ pub fn render_track_table(
 
     ui.add_space(4.0);
 
-    // Track Rows in ScrollArea (independent playlist_scroll ID salt so it never couples with sidebar)
-    ScrollArea::vertical()
-        .id_salt("playlist_scroll")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            // Prevent label text selection from intercepting row clicks and right-click menus
-            ui.style_mut().interaction.selectable_labels = false;
-            ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+    // Track Rows in ScrollArea (virtualized via show_rows; independent playlist_scroll ID salt)
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+        ScrollArea::vertical()
+            .id_salt("playlist_scroll")
+            .auto_shrink([false, false])
+            .show_rows(ui, 48.0, tracks.len() + 2, |ui, row_range| {
+                // Prevent label text selection from intercepting row clicks and right-click menus
+                ui.style_mut().interaction.selectable_labels = false;
 
-            for (idx, track) in tracks.iter().enumerate() {
+                // Prefetch ±3 rows BEFORE rendering visible rows so visible rows stay on top of LIFO queue
+                let pre_start = row_range.start.saturating_sub(3);
+                for idx in pre_start..row_range.start {
+                    if let Some(t) = tracks.get(idx) {
+                        art_manager.prefetch_thumb(ui.ctx(), &t.path);
+                    }
+                }
+                let post_start = row_range.end.min(tracks.len());
+                let post_end = (row_range.end + 3).min(tracks.len());
+                for idx in post_start..post_end {
+                    if let Some(t) = tracks.get(idx) {
+                        art_manager.prefetch_thumb(ui.ctx(), &t.path);
+                    }
+                }
+
+                for idx in row_range {
+                    let Some(track) = tracks.get(idx) else {
+                        // Trailing 2 spacer rows = 96px scroll breathing room
+                        let _ = ui.allocate_exact_size(vec2(total_width, 48.0), egui::Sense::hover());
+                        continue;
+                    };
                 let is_current = player.current_track().map(|t| t.id) == Some(track.id);
                 let is_selected = *selected_track_id == Some(track.id);
 
@@ -334,7 +355,7 @@ pub fn render_track_table(
                 );
 
                 let mut painted_thumb = false;
-                if let Some(tex) = art_manager.get_or_load(ui.ctx(), &track.path) {
+                if let Some(tex) = art_manager.get_or_load_thumb(ui.ctx(), &track.path) {
                     let img = egui::Image::new(tex).rounding(Rounding::same(6.0));
                     img.paint_at(ui, thumb_rect);
                     painted_thumb = true;
@@ -482,10 +503,8 @@ pub fn render_track_table(
                     *selected_track_id = Some(track.id);
                 }
             }
-
-            // Independent bottom padding so all tracks can scroll freely to the end
-            ui.add_space(96.0);
         });
+    });
 }
 
 #[cfg(test)]
@@ -718,5 +737,101 @@ mod tests {
                 );
             });
         });
+    }
+
+    #[test]
+    fn test_rapid_scroll_virtualizes_and_loads_visible_thumbs() {
+        use image::{ImageBuffer, Rgba};
+        use std::time::{Duration, Instant};
+
+        let cache_dir = tempfile::TempDir::new().expect("cache dir");
+        let music_dir = tempfile::TempDir::new().expect("music dir");
+
+        let mut img: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::new(16, 16);
+        for p in img.pixels_mut() {
+            *p = Rgba([90, 180, 255, 255]);
+        }
+        let mut buf = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut buf, image::ImageFormat::Png).unwrap();
+        let png = buf.into_inner();
+
+        let tracks: Vec<Track> = (0..200)
+            .map(|i| {
+                let sub = music_dir.path().join(format!("alb_{i}"));
+                std::fs::create_dir_all(&sub).unwrap();
+                let track_file = sub.join(format!("track_{i}.flac"));
+                std::fs::write(&track_file, format!("audio-{i}")).unwrap();
+                std::fs::write(sub.join("cover.jpg"), &png).unwrap();
+                let mut t = sample_track(i as i64 + 1, &format!("Track {i}"), "Artist", "Album");
+                t.path = track_file.to_string_lossy().to_string();
+                t
+            })
+            .collect();
+
+        let ctx = egui::Context::default();
+        let theme = Theme::from_name("Eclipse", None);
+        let cfg = AppConfig::default();
+        let mut player = PlayerController::new(&cfg);
+        let mut art_manager = AlbumArtManager::with_cache_dir(cache_dir.path().to_path_buf());
+        let mut selected_id = None;
+        let mut on_toggle_fav = None;
+        let mut context_menu = None;
+
+        let mut render_frame = |wheel_dy: f32, time: f64, art_mgr: &mut AlbumArtManager| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 500.0))),
+                time: Some(time),
+                ..Default::default()
+            };
+            input.events.push(egui::Event::PointerMoved(pos2(400.0, 260.0)));
+            if wheel_dy != 0.0 {
+                input.events.push(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0.0, wheel_dy),
+                    modifiers: Default::default(),
+                });
+            }
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_track_table(
+                        ui,
+                        &tracks,
+                        None,
+                        &mut selected_id,
+                        &mut player,
+                        &theme,
+                        art_mgr,
+                        &mut on_toggle_fav,
+                        &mut context_menu,
+                        None,
+                    );
+                });
+            });
+        };
+
+        // Frame 0: scroll rapidly down ~4500px (~row 90) so deep rows become visible without loading row 50
+        render_frame(-4500.0, 0.0, &mut art_manager);
+        let start = Instant::now();
+        let mut t = 0.016;
+        while start.elapsed() < Duration::from_secs(2) {
+            render_frame(0.0, t, &mut art_manager);
+            t += 0.016;
+            if (90..98).all(|i| art_manager.get(&tracks[i].path).is_some()) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Visible rows ~90..98 must have loaded thumbnails quickly, while unvisited row 185 was never requested
+        for (i, t) in tracks.iter().enumerate().take(98).skip(90) {
+            assert!(
+                art_manager.get(&t.path).is_some(),
+                "visible track {i} should have loaded thumbnail"
+            );
+        }
+        assert!(
+            art_manager.get(&tracks[185].path).is_none(),
+            "off-screen row 185 should not have been requested or cached"
+        );
     }
 }

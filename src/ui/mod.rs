@@ -28,9 +28,9 @@ pub mod views;
 pub use bento_player_bar::{render_bento_player_dock, BentoPlayerDockAction};
 pub use bento_sidebar::{render_bento_sidebar, BentoSidebarAction};
 pub use bento_theme::{
-    apply_bento_visuals, bento_dock_frame, bento_panel_frame, BG_BAR, BG_CANVAS, BG_CARD,
-    BG_CENTER, BG_DOCK, BG_PANEL, BG_SIDEBAR, BENTO_GAP, BENTO_RADIUS, BORDER_SUBTLE, SEAM_DARK,
-    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    apply_bento_visuals, bento_dock_frame, bento_panel_frame, BentoPalette, BG_BAR, BG_CANVAS,
+    BG_CARD, BG_CENTER, BG_DOCK, BG_PANEL, BG_SIDEBAR, BENTO_GAP, BENTO_RADIUS, BORDER_SUBTLE,
+    SEAM_DARK, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 pub use context_menu::{render_track_context_menu, TrackContextMenuAction, TrackContextMenuState};
 pub use playerbar::{current_playback_time, seek_to};
@@ -42,7 +42,7 @@ use crate::audio::PlayerController;
 use crate::config::AppConfig;
 use crate::library::db::Database;
 use crate::library::model::{Playlist, Track};
-use crate::ui::icons::{render_icon, Icon};
+use crate::ui::icons::{paint_icon, render_icon, Icon};
 use crate::ui::sidebar::NavTab;
 use crate::ui::theme::Theme;
 use crate::ui::views::*;
@@ -90,6 +90,8 @@ pub struct EclipseApp {
     pub track_context_menu: Option<TrackContextMenuState>,
     pub pending_delete_track: Option<crate::library::model::Track>,
     pub pending_delete_opened_frame: Option<u64>,
+    pub tag_editor_modal: Option<TagEditorModalState>,
+    pub playlist_editor_modal: Option<PlaylistEditorModalState>,
     pub library_watcher: Option<crate::library::LibraryWatcher>,
     pub tray_manager: Option<tray::TrayManager>,
     pub is_window_visible: bool,
@@ -111,6 +113,119 @@ pub struct EclipseApp {
 }
 
 const MAX_CONSECUTIVE_STREAM_FAILURES: u32 = 3;
+
+pub struct TagEditorModalState {
+    pub track: crate::library::model::Track,
+    pub title: String,
+    pub artist: String,
+    pub existing_cover_bytes: Option<Vec<u8>>,
+    pub cover_edit: crate::library::tag_editor::CoverEdit,
+    pub preview_texture: Option<egui::TextureHandle>,
+    pub preview_dims: Option<(u32, u32)>,
+    pub preview_dirty: bool,
+    pub error: Option<String>,
+    pub opened_frame: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlaylistCoverEdit {
+    Keep,
+    Replace(std::path::PathBuf),
+    Remove,
+}
+
+pub struct PlaylistEditorModalState {
+    pub playlist_id: i64,
+    pub name: String,
+    pub existing_cover_path: Option<String>,
+    pub cover_edit: PlaylistCoverEdit,
+    pub preview_texture: Option<egui::TextureHandle>,
+    pub preview_dirty: bool,
+    pub error: Option<String>,
+    pub opened_frame: u64,
+}
+
+fn same_audio_path(a: &std::path::Path, b: &std::path::Path) -> bool {
+    if cfg!(windows) {
+        a.to_string_lossy()
+            .replace('/', "\\")
+            .eq_ignore_ascii_case(&b.to_string_lossy().replace('/', "\\"))
+    } else {
+        a == b
+    }
+}
+
+fn render_modal_shell<R>(
+    ctx: &egui::Context,
+    area_id: &'static str,
+    theme: &Theme,
+    opened_frame: u64,
+    card_w: f32,
+    approx_h: f32,
+    add_contents: impl FnOnce(&mut egui::Ui, &BentoPalette) -> R,
+) -> (Option<R>, bool) {
+    let allow_dismiss = ctx.cumulative_pass_nr() > opened_frame;
+    if allow_dismiss && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        return (None, true);
+    }
+
+    let screen_rect = ctx.screen_rect();
+    let palette = theme.bento_palette();
+    let mut output = None;
+    let mut outside_clicked = false;
+
+    egui::Area::new(egui::Id::new(area_id))
+        .order(egui::Order::Foreground)
+        .fixed_pos(screen_rect.min)
+        .interactable(true)
+        .show(ctx, |ui| {
+            let bg_resp = ui.allocate_rect(screen_rect, egui::Sense::click());
+            ui.painter()
+                .rect_filled(screen_rect, Rounding::ZERO, Color32::from_black_alpha(155));
+
+            let cw = card_w.min(screen_rect.width() - 32.0).max(280.0_f32);
+            let cx = screen_rect.min.x + (screen_rect.width() - cw) * 0.5_f32;
+            let cy = screen_rect.min.y
+                + ((screen_rect.height() - approx_h) * 0.42_f32).max(16.0_f32);
+            let card_rect = Rect::from_min_size(pos2(cx, cy), vec2(cw, screen_rect.height() - cy));
+
+            let card_bg = Color32::from_rgb(palette.bg_card.r(), palette.bg_card.g(), palette.bg_card.b());
+            let card_frame = egui::Frame::none()
+                .fill(card_bg)
+                .stroke(Stroke::new(1.0_f32, Color32::from_white_alpha(28)))
+                .rounding(Rounding::same(12.0_f32))
+                .shadow(egui::epaint::Shadow {
+                    offset: vec2(0.0, 10.0),
+                    blur: 24.0,
+                    spread: 0.0,
+                    color: Color32::from_black_alpha(140),
+                })
+                .inner_margin(egui::Margin::symmetric(24.0_f32, 20.0_f32));
+
+            let mut card_content_rect = Rect::ZERO;
+            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(card_rect), |card_ui| {
+                let frame_resp = card_frame.show(card_ui, |ui| {
+                    ui.set_width(cw - 48.0_f32);
+                    output = Some(add_contents(ui, &palette));
+                });
+                card_content_rect = frame_resp.response.rect;
+            });
+
+            if allow_dismiss {
+                let backdrop_clicked = bg_resp.clicked() || ctx.input(|i| i.pointer.any_click());
+                if backdrop_clicked {
+                    let clicked_outside = ctx
+                        .input(|i| i.pointer.interact_pos().or(i.pointer.latest_pos()))
+                        .is_some_and(|pos| !card_content_rect.contains(pos));
+                    if clicked_outside {
+                        outside_clicked = true;
+                    }
+                }
+            }
+        });
+
+    (output, outside_clicked)
+}
 
 /// Returns `true` when playback should auto-skip to the next track after a stream failure.
 /// Increments `consecutive_failures` and stops skipping once the failure limit is reached.
@@ -259,6 +374,8 @@ impl EclipseApp {
             cli_mode_active,
             cli_state: cli_mode::CliModeState::default(),
             overlay_art: cli_mode::OverlayArtState::default(),
+            tag_editor_modal: None,
+            playlist_editor_modal: None,
             cli_wallpaper: cli_mode::WallpaperState::default(),
         };
 
@@ -458,6 +575,700 @@ impl EclipseApp {
             true
         } else {
             false
+        }
+    }
+
+    pub fn open_tag_editor(&mut self, ctx: &egui::Context, track: crate::library::model::Track) {
+        let path = std::path::Path::new(&track.path);
+        match crate::library::tag_editor::read_editable_tags(path) {
+            Ok(tags) => {
+                let title = if tags.title.trim().is_empty() {
+                    track.title.clone()
+                } else {
+                    tags.title
+                };
+                let artist = if tags.artist.trim().is_empty() {
+                    track.artist.clone()
+                } else {
+                    tags.artist
+                };
+                self.tag_editor_modal = Some(TagEditorModalState {
+                    track,
+                    title,
+                    artist,
+                    existing_cover_bytes: tags.cover_bytes,
+                    cover_edit: crate::library::tag_editor::CoverEdit::Keep,
+                    preview_texture: None,
+                    preview_dims: tags.cover_dims,
+                    preview_dirty: true,
+                    error: None,
+                    opened_frame: ctx.cumulative_pass_nr(),
+                });
+            }
+            Err(err) => {
+                self.tag_editor_modal = Some(TagEditorModalState {
+                    title: track.title.clone(),
+                    artist: track.artist.clone(),
+                    track,
+                    existing_cover_bytes: None,
+                    cover_edit: crate::library::tag_editor::CoverEdit::Keep,
+                    preview_texture: None,
+                    preview_dims: None,
+                    preview_dirty: false,
+                    error: Some(err),
+                    opened_frame: ctx.cumulative_pass_nr(),
+                });
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    pub fn render_tag_editor_modal(&mut self, ctx: &egui::Context) {
+        let Some(mut state) = self.tag_editor_modal.take() else {
+            return;
+        };
+
+        if state.preview_dirty {
+            let preview_bytes: Option<&[u8]> = match &state.cover_edit {
+                crate::library::tag_editor::CoverEdit::Keep => {
+                    state.existing_cover_bytes.as_deref()
+                }
+                crate::library::tag_editor::CoverEdit::Replace { bytes, .. } => Some(bytes.as_slice()),
+                crate::library::tag_editor::CoverEdit::Remove => None,
+            };
+            state.preview_texture = preview_bytes
+                .and_then(art::decode_image_bytes)
+                .map(|img| ctx.load_texture("tag_editor_preview", img, egui::TextureOptions::LINEAR));
+            if matches!(state.cover_edit, crate::library::tag_editor::CoverEdit::Remove) {
+                state.preview_dims = None;
+            }
+            state.preview_dirty = false;
+        }
+
+        let mut close_modal = false;
+        let mut save_requested = false;
+
+        let (inner_res, outside_closed) = render_modal_shell(
+            ctx,
+            "tag_editor_modal_area",
+            &self.theme,
+            state.opened_frame,
+            490.0,
+            290.0,
+            |ui, palette| {
+                ui.spacing_mut().item_spacing = vec2(0.0, 12.0);
+                let mut do_save = false;
+                let mut do_cancel = false;
+
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
+                    render_icon(ui, Icon::Edit, 18.0_f32, palette.accent);
+                    ui.label(
+                        RichText::new("Edit Track Tags")
+                            .size(16.0_f32)
+                            .strong()
+                            .color(palette.text_primary),
+                    );
+                });
+
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(16.0, 0.0);
+
+                    // Left: Cover art preview + Change / Remove
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(0.0, 8.0);
+                        let (art_rect, _) =
+                            ui.allocate_exact_size(vec2(110.0, 110.0), egui::Sense::hover());
+                        if let Some(ref tex) = state.preview_texture {
+                            egui::Image::new(tex)
+                                .rounding(Rounding::same(8.0_f32))
+                                .paint_at(ui, art_rect);
+                        } else {
+                            ui.painter().rect_filled(
+                                art_rect,
+                                Rounding::same(8.0_f32),
+                                palette.bg_sidebar,
+                            );
+                            let icon_r =
+                                Rect::from_center_size(art_rect.center(), vec2(32.0, 32.0));
+                            paint_icon(ui.painter(), Icon::Music, icon_r, palette.text_muted);
+                        }
+                        ui.painter().rect_stroke(
+                            art_rect,
+                            Rounding::same(8.0_f32),
+                            Stroke::new(1.0_f32, palette.seam),
+                        );
+
+                        if let Some((w, h)) = state.preview_dims {
+                            ui.label(
+                                RichText::new(format!("{w}×{h}"))
+                                    .size(10.5_f32)
+                                    .color(palette.text_muted),
+                            );
+                        }
+
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Change Art...")
+                                            .size(11.0_f32)
+                                            .color(palette.text_primary),
+                                    )
+                                    .fill(palette.bg_card_hover)
+                                    .stroke(Stroke::new(1.0_f32, palette.seam))
+                                    .rounding(Rounding::same(6.0_f32)),
+                                )
+                                .clicked()
+                            {
+                                if let Some(img_path) = rfd::FileDialog::new()
+                                    .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
+                                    .pick_file()
+                                {
+                                    match crate::library::tag_editor::load_cover_image_file(
+                                        &img_path,
+                                    ) {
+                                        Ok(loaded) => {
+                                            state.cover_edit =
+                                                crate::library::tag_editor::CoverEdit::Replace {
+                                                    bytes: loaded.bytes,
+                                                    mime: loaded.mime,
+                                                };
+                                            state.preview_dims = Some(loaded.dims);
+                                            state.preview_dirty = true;
+                                            state.error = None;
+                                        }
+                                        Err(err) => {
+                                            state.error = Some(err);
+                                        }
+                                    }
+                                }
+                            }
+
+                            let has_any_art = match &state.cover_edit {
+                                crate::library::tag_editor::CoverEdit::Keep => {
+                                    state.existing_cover_bytes.is_some()
+                                }
+                                crate::library::tag_editor::CoverEdit::Replace { .. } => true,
+                                crate::library::tag_editor::CoverEdit::Remove => false,
+                            };
+                            if has_any_art
+                                && ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("Remove")
+                                                .size(11.0_f32)
+                                                .color(Color32::from_rgb(240, 110, 118)),
+                                        )
+                                        .fill(Color32::TRANSPARENT)
+                                        .stroke(Stroke::new(1.0_f32, palette.seam))
+                                        .rounding(Rounding::same(6.0_f32)),
+                                    )
+                                    .clicked()
+                            {
+                                state.cover_edit =
+                                    crate::library::tag_editor::CoverEdit::Remove;
+                                state.preview_dirty = true;
+                            }
+                        });
+                    });
+
+                    // Right: Title + Artist single-line inputs
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(0.0, 6.0);
+                        let field_w = ui.available_width().max(160.0_f32);
+
+                        ui.label(
+                            RichText::new("Title")
+                                .size(11.5_f32)
+                                .color(palette.text_secondary),
+                        );
+                        let title_resp = ui.add(
+                            egui::TextEdit::singleline(&mut state.title)
+                                .desired_width(field_w)
+                                .text_color(palette.text_primary),
+                        );
+
+                        ui.add_space(6.0_f32);
+                        ui.label(
+                            RichText::new("Artist")
+                                .size(11.5_f32)
+                                .color(palette.text_secondary),
+                        );
+                        let artist_resp = ui.add(
+                            egui::TextEdit::singleline(&mut state.artist)
+                                .desired_width(field_w)
+                                .text_color(palette.text_primary),
+                        );
+
+                        if (title_resp.lost_focus() || artist_resp.lost_focus())
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                        {
+                            do_save = true;
+                        }
+
+                        ui.add_space(6.0_f32);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&state.track.path)
+                                    .size(10.0_f32)
+                                    .color(palette.text_muted),
+                            )
+                            .truncate(),
+                        );
+                    });
+                });
+
+                if let Some(ref err) = state.error {
+                    egui::Frame::none()
+                        .fill(Color32::from_rgba_unmultiplied(239, 68, 68, 28))
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            Color32::from_rgba_unmultiplied(239, 68, 68, 120),
+                        ))
+                        .rounding(Rounding::same(6.0_f32))
+                        .inner_margin(egui::Margin::symmetric(10.0_f32, 6.0_f32))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(err)
+                                    .size(11.5_f32)
+                                    .color(Color32::from_rgb(254, 202, 202)),
+                            );
+                        });
+                }
+
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
+                        let save_fg = theme::contrast_text_for(palette.accent);
+                        let save_btn = egui::Button::new(
+                            RichText::new("Save")
+                                .size(12.5_f32)
+                                .strong()
+                                .color(save_fg),
+                        )
+                        .fill(palette.accent)
+                        .stroke(Stroke::NONE)
+                        .rounding(Rounding::same(8.0_f32))
+                        .min_size(vec2(84.0_f32, 30.0_f32));
+                        if ui.add(save_btn).clicked() {
+                            do_save = true;
+                        }
+
+                        let cancel_btn = egui::Button::new(
+                            RichText::new("Cancel")
+                                .size(12.5_f32)
+                                .color(palette.text_primary),
+                        )
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::new(1.0_f32, palette.seam))
+                        .rounding(Rounding::same(8.0_f32))
+                        .min_size(vec2(72.0_f32, 30.0_f32));
+                        if ui.add(cancel_btn).clicked() {
+                            do_cancel = true;
+                        }
+                    });
+                });
+
+                (do_save, do_cancel)
+            },
+        );
+
+        if outside_closed {
+            close_modal = true;
+        } else if let Some((do_save, do_cancel)) = inner_res {
+            save_requested = do_save;
+            close_modal = do_cancel;
+        }
+
+        if close_modal {
+            return;
+        }
+
+        if save_requested {
+            let new_title = state.title.trim().to_string();
+            let new_artist = state.artist.trim().to_string();
+            let track_path = std::path::PathBuf::from(&state.track.path);
+
+            let was_active = self
+                .player
+                .engine
+                .current_path()
+                .is_some_and(|p| same_audio_path(p, &track_path));
+            let (was_playing, saved_pos, saved_dur) = if was_active {
+                let playing = self.player.engine.is_playing();
+                let pos = self.player.engine.position();
+                let dur = state.track.duration_secs;
+                self.player.engine.stop();
+                (playing, pos, dur)
+            } else {
+                (false, Duration::ZERO, state.track.duration_secs)
+            };
+
+            let edit = crate::library::tag_editor::TrackTagEdit {
+                title: new_title.clone(),
+                artist: new_artist.clone(),
+                cover: state.cover_edit.clone(),
+            };
+            let write_res = crate::library::tag_editor::write_track_tags(&track_path, &edit);
+
+            if was_active && self.player.engine.play_file(&track_path, saved_dur).is_ok() {
+                if saved_pos > Duration::ZERO {
+                    self.player.engine.seek(saved_pos);
+                }
+                if !was_playing {
+                    self.player.engine.pause_immediate();
+                }
+            }
+
+            match write_res {
+                Ok(()) => {
+                    let has_art = match &state.cover_edit {
+                        crate::library::tag_editor::CoverEdit::Keep => {
+                            state.existing_cover_bytes.is_some() || state.track.has_art
+                        }
+                        crate::library::tag_editor::CoverEdit::Replace { .. } => true,
+                        crate::library::tag_editor::CoverEdit::Remove => false,
+                    };
+                    let meta = std::fs::metadata(&track_path).ok();
+                    let file_size = meta.as_ref().map(|m| m.len()).unwrap_or(state.track.file_size);
+                    let mtime_secs = meta
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs_f64())
+                        .unwrap_or(0.0);
+
+                    if let Err(e) = self.db.update_track_metadata(
+                        state.track.id,
+                        &new_title,
+                        &new_artist,
+                        has_art,
+                        file_size,
+                        mtime_secs,
+                    ) {
+                        state.error = Some(format!("Tags saved to file, but DB update failed: {e}"));
+                        self.tag_editor_modal = Some(state);
+                        return;
+                    }
+
+                    if let Some(t) = self.tracks.iter_mut().find(|t| t.id == state.track.id) {
+                        t.title = new_title.clone();
+                        t.artist = new_artist.clone();
+                        t.has_art = has_art;
+                        t.file_size = file_size;
+                    }
+                    self.player.update_track_metadata_in_queue(
+                        state.track.id,
+                        &new_title,
+                        &new_artist,
+                        has_art,
+                    );
+                    self.art_manager.invalidate_path(&state.track.path);
+
+                    let shown = if new_title.is_empty() {
+                        state.track.display_title().to_string()
+                    } else {
+                        new_title
+                    };
+                    self.set_status(&format!("Saved tags for '{shown}'"));
+                    ctx.request_repaint();
+                }
+                Err(err) => {
+                    state.error = Some(err);
+                    self.tag_editor_modal = Some(state);
+                }
+            }
+        } else {
+            self.tag_editor_modal = Some(state);
+        }
+    }
+
+    pub fn open_playlist_editor(&mut self, ctx: &egui::Context, playlist_id: i64) {
+        let Some(pl) = self.playlists.iter().find(|p| p.id == playlist_id).cloned() else {
+            return;
+        };
+        self.playlist_editor_modal = Some(PlaylistEditorModalState {
+            playlist_id: pl.id,
+            name: pl.name,
+            existing_cover_path: pl.cover_path,
+            cover_edit: PlaylistCoverEdit::Keep,
+            preview_texture: None,
+            preview_dirty: true,
+            error: None,
+            opened_frame: ctx.cumulative_pass_nr(),
+        });
+        ctx.request_repaint();
+    }
+
+    pub fn render_playlist_editor_modal(&mut self, ctx: &egui::Context) {
+        let Some(mut state) = self.playlist_editor_modal.take() else {
+            return;
+        };
+
+        if state.preview_dirty {
+            let preview_path: Option<std::path::PathBuf> = match &state.cover_edit {
+                PlaylistCoverEdit::Keep => state.existing_cover_path.as_ref().map(std::path::PathBuf::from),
+                PlaylistCoverEdit::Replace(p) => Some(p.clone()),
+                PlaylistCoverEdit::Remove => None,
+            };
+            state.preview_texture = preview_path
+                .as_deref()
+                .filter(|p| p.is_file())
+                .and_then(|p| std::fs::read(p).ok())
+                .and_then(|b| art::decode_image_bytes(&b))
+                .map(|img| {
+                    ctx.load_texture("playlist_editor_preview", img, egui::TextureOptions::LINEAR)
+                });
+            state.preview_dirty = false;
+        }
+
+        let mut close_modal = false;
+        let mut save_requested = false;
+
+        let (inner_res, outside_closed) = render_modal_shell(
+            ctx,
+            "playlist_editor_modal_area",
+            &self.theme,
+            state.opened_frame,
+            460.0,
+            260.0,
+            |ui, palette| {
+                ui.spacing_mut().item_spacing = vec2(0.0, 12.0);
+                let mut do_save = false;
+                let mut do_cancel = false;
+
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
+                    render_icon(ui, Icon::Edit, 18.0_f32, palette.accent);
+                    ui.label(
+                        RichText::new("Edit Playlist")
+                            .size(16.0_f32)
+                            .strong()
+                            .color(palette.text_primary),
+                    );
+                });
+
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(16.0, 0.0);
+
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(0.0, 8.0);
+                        let (art_rect, _) =
+                            ui.allocate_exact_size(vec2(110.0, 110.0), egui::Sense::hover());
+                        if let Some(ref tex) = state.preview_texture {
+                            egui::Image::new(tex)
+                                .rounding(Rounding::same(8.0_f32))
+                                .paint_at(ui, art_rect);
+                        } else {
+                            ui.painter().rect_filled(
+                                art_rect,
+                                Rounding::same(8.0_f32),
+                                palette.bg_sidebar,
+                            );
+                            let icon_r =
+                                Rect::from_center_size(art_rect.center(), vec2(32.0, 32.0));
+                            paint_icon(ui.painter(), Icon::Playlist, icon_r, palette.text_muted);
+                        }
+                        ui.painter().rect_stroke(
+                            art_rect,
+                            Rounding::same(8.0_f32),
+                            Stroke::new(1.0_f32, palette.seam),
+                        );
+
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Choose Image...")
+                                            .size(11.0_f32)
+                                            .color(palette.text_primary),
+                                    )
+                                    .fill(palette.bg_card_hover)
+                                    .stroke(Stroke::new(1.0_f32, palette.seam))
+                                    .rounding(Rounding::same(6.0_f32)),
+                                )
+                                .clicked()
+                            {
+                                if let Some(img_path) = rfd::FileDialog::new()
+                                    .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
+                                    .pick_file()
+                                {
+                                    state.cover_edit = PlaylistCoverEdit::Replace(img_path);
+                                    state.preview_dirty = true;
+                                    state.error = None;
+                                }
+                            }
+
+                            let has_cover = match &state.cover_edit {
+                                PlaylistCoverEdit::Keep => state
+                                    .existing_cover_path
+                                    .as_ref()
+                                    .is_some_and(|s| !s.trim().is_empty()),
+                                PlaylistCoverEdit::Replace(_) => true,
+                                PlaylistCoverEdit::Remove => false,
+                            };
+                            if has_cover
+                                && ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("Remove")
+                                                .size(11.0_f32)
+                                                .color(Color32::from_rgb(240, 110, 118)),
+                                        )
+                                        .fill(Color32::TRANSPARENT)
+                                        .stroke(Stroke::new(1.0_f32, palette.seam))
+                                        .rounding(Rounding::same(6.0_f32)),
+                                    )
+                                    .clicked()
+                            {
+                                state.cover_edit = PlaylistCoverEdit::Remove;
+                                state.preview_dirty = true;
+                            }
+                        });
+                    });
+
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(0.0, 6.0);
+                        let field_w = ui.available_width().max(160.0_f32);
+                        ui.label(
+                            RichText::new("Playlist Name")
+                                .size(11.5_f32)
+                                .color(palette.text_secondary),
+                        );
+                        let name_resp = ui.add(
+                            egui::TextEdit::singleline(&mut state.name)
+                                .desired_width(field_w)
+                                .text_color(palette.text_primary),
+                        );
+                        if name_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            do_save = true;
+                        }
+                    });
+                });
+
+                if let Some(ref err) = state.error {
+                    egui::Frame::none()
+                        .fill(Color32::from_rgba_unmultiplied(239, 68, 68, 28))
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            Color32::from_rgba_unmultiplied(239, 68, 68, 120),
+                        ))
+                        .rounding(Rounding::same(6.0_f32))
+                        .inner_margin(egui::Margin::symmetric(10.0_f32, 6.0_f32))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(err)
+                                    .size(11.5_f32)
+                                    .color(Color32::from_rgb(254, 202, 202)),
+                            );
+                        });
+                }
+
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
+                        let save_fg = theme::contrast_text_for(palette.accent);
+                        let save_btn = egui::Button::new(
+                            RichText::new("Save")
+                                .size(12.5_f32)
+                                .strong()
+                                .color(save_fg),
+                        )
+                        .fill(palette.accent)
+                        .stroke(Stroke::NONE)
+                        .rounding(Rounding::same(8.0_f32))
+                        .min_size(vec2(84.0_f32, 30.0_f32));
+                        if ui.add(save_btn).clicked() {
+                            do_save = true;
+                        }
+
+                        let cancel_btn = egui::Button::new(
+                            RichText::new("Cancel")
+                                .size(12.5_f32)
+                                .color(palette.text_primary),
+                        )
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::new(1.0_f32, palette.seam))
+                        .rounding(Rounding::same(8.0_f32))
+                        .min_size(vec2(72.0_f32, 30.0_f32));
+                        if ui.add(cancel_btn).clicked() {
+                            do_cancel = true;
+                        }
+                    });
+                });
+
+                (do_save, do_cancel)
+            },
+        );
+
+        if outside_closed {
+            close_modal = true;
+        } else if let Some((do_save, do_cancel)) = inner_res {
+            save_requested = do_save;
+            close_modal = do_cancel;
+        }
+
+        if close_modal {
+            return;
+        }
+
+        if save_requested {
+            let trimmed_name = state.name.trim().to_string();
+            if trimmed_name.is_empty() {
+                state.error = Some("Playlist name cannot be empty.".to_string());
+                self.playlist_editor_modal = Some(state);
+                return;
+            }
+
+            let covers_dir = crate::library::db::playlist_covers_dir();
+            let final_cover: Option<String> = match &state.cover_edit {
+                PlaylistCoverEdit::Keep => state.existing_cover_path.clone(),
+                PlaylistCoverEdit::Remove => {
+                    crate::library::db::delete_playlist_cover_files(&covers_dir, state.playlist_id);
+                    if let Some(ref old_p) = state.existing_cover_path {
+                        self.art_manager.invalidate_path(old_p);
+                    }
+                    None
+                }
+                PlaylistCoverEdit::Replace(src) => {
+                    match crate::library::db::save_playlist_cover_to_dir(
+                        &covers_dir,
+                        state.playlist_id,
+                        src,
+                    ) {
+                        Ok(dest) => {
+                            if let Some(ref old_p) = state.existing_cover_path {
+                                self.art_manager.invalidate_path(old_p);
+                            }
+                            let dest_str = dest.to_string_lossy().to_string();
+                            self.art_manager.invalidate_path(&dest_str);
+                            Some(dest_str)
+                        }
+                        Err(err) => {
+                            state.error = Some(err);
+                            self.playlist_editor_modal = Some(state);
+                            return;
+                        }
+                    }
+                }
+            };
+
+            if let Err(e) =
+                self.db
+                    .update_playlist(state.playlist_id, &trimmed_name, final_cover.as_deref())
+            {
+                state.error = Some(format!("Failed to update playlist: {e}"));
+                self.playlist_editor_modal = Some(state);
+                return;
+            }
+
+            self.reload_data();
+            self.set_status(&format!("Updated playlist '{trimmed_name}'"));
+            ctx.request_repaint();
+        } else {
+            self.playlist_editor_modal = Some(state);
         }
     }
 
@@ -1360,7 +2171,10 @@ impl App for EclipseApp {
         let resize_state = handle_frameless_resize(
             ctx,
             self.is_cinematic_fullscreen,
-            self.pending_delete_track.is_some() || self.updater.show_modal,
+            self.pending_delete_track.is_some()
+                || self.tag_editor_modal.is_some()
+                || self.playlist_editor_modal.is_some()
+                || self.updater.show_modal,
         );
         apply_bento_visuals(ctx, &palette);
 
@@ -1381,13 +2195,13 @@ impl App for EclipseApp {
         }
 
         if self.theme.supports_cli_mode {
-            let toggle_cli = ctx.input(|i| (i.modifiers.ctrl || i.modifiers.command) && i.modifiers.shift && i.key_pressed(egui::Key::T));
-            if toggle_cli {
-                self.cli_mode_active = !self.cli_mode_active;
-            } else if !self.cli_mode_active
+            if !self.cli_mode_active
                 && !self.is_cinematic_fullscreen
                 && self.pending_delete_track.is_none()
+                && self.tag_editor_modal.is_none()
+                && self.playlist_editor_modal.is_none()
                 && !self.updater.show_modal
+                && !crate::ui::views::settings::is_capturing_shortcut(ctx)
                 && !ctx.wants_keyboard_input()
                 && ctx.input(|i| i.key_pressed(egui::Key::Escape))
             {
@@ -1630,7 +2444,18 @@ impl App for EclipseApp {
         }
 
         // Keyboard shortcuts listener
-        let shortcut = shortcuts::handle_shortcuts(ctx, &mut self.player, Some(&self.stream_controller));
+        let suppress_global = self.pending_delete_track.is_some()
+            || self.tag_editor_modal.is_some()
+            || self.playlist_editor_modal.is_some()
+            || self.updater.show_modal
+            || crate::ui::views::settings::is_capturing_shortcut(ctx);
+        let shortcut = shortcuts::handle_shortcuts(
+            ctx,
+            &mut self.player,
+            Some(&self.stream_controller),
+            &self.cfg.keybindings,
+            suppress_global,
+        );
         if shortcut.exit_app {
             self.allow_exit = true;
             self.is_exiting = true;
@@ -1643,13 +2468,38 @@ impl App for EclipseApp {
         if shortcut.focus_search {
             self.focus_search = true;
         }
-
-        // Hotkey Handling: F11 toggles Cinematic Fullscreen, Escape exits
-        if ctx.input(|i| i.key_pressed(egui::Key::F11)) {
+        if shortcut.toggle_sidebar {
+            self.sidebar_collapsed = !self.sidebar_collapsed;
+            self.cfg.appearance.compact_sidebar = self.sidebar_collapsed;
+            let _ = self.cfg.save();
+        }
+        if shortcut.toggle_fullscreen {
             self.is_cinematic_fullscreen = !self.is_cinematic_fullscreen;
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.is_cinematic_fullscreen));
         }
-        if self.is_cinematic_fullscreen && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if shortcut.toggle_lyrics {
+            if self.cli_mode_active && self.theme.supports_cli_mode {
+                self.cli_state.show_lyrics = !self.cli_state.show_lyrics;
+            } else if self.right_inspector_open && self.right_inspector_tab == InspectorTab::Lyrics {
+                self.right_inspector_open = false;
+            } else {
+                self.right_inspector_open = true;
+                self.right_inspector_tab = InspectorTab::Lyrics;
+            }
+        }
+        if shortcut.toggle_mini_player {
+            self.cfg.pip.enabled = !self.cfg.pip.enabled;
+            let _ = self.cfg.save();
+        }
+        if shortcut.toggle_cli_mode && self.theme.supports_cli_mode {
+            self.cli_mode_active = !self.cli_mode_active;
+        }
+
+        // Escape exits Cinematic Fullscreen
+        if !suppress_global
+            && self.is_cinematic_fullscreen
+            && ctx.input(|i| i.key_pressed(egui::Key::Escape))
+        {
             self.is_cinematic_fullscreen = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
         }
@@ -1750,6 +2600,7 @@ impl App for EclipseApp {
         // Check if background scanning finished
         if let Ok((total, updated)) = self.scan_rx.try_recv() {
             self.is_scanning = false;
+            self.art_manager.clear_missing();
             let music_roots: Vec<std::path::PathBuf> = self.cfg.music_folders.iter().map(std::path::PathBuf::from).collect();
             let _ = self.db.relocate_missing_tracks(&music_roots);
             let _ = self.db.prune_missing_local_tracks(&music_roots);
@@ -1777,6 +2628,7 @@ impl App for EclipseApp {
         let mut on_toggle_fav = None;
         let mut on_play_track = None;
         let mut on_create_playlist = None;
+        let mut on_edit_playlist = None;
         let mut on_delete_playlist = None;
         let mut on_refresh_library = false;
         let toggle_now_playing = false;
@@ -1832,51 +2684,46 @@ impl App for EclipseApp {
 
             let is_cli_mode = self.theme.supports_cli_mode && self.cli_mode_active;
 
-            // 1. TOP TITLEBAR
-            let avail_w = ui.available_width();
-            let h_pad = if avail_w < 700.0 { 8.0 } else { 14.0 };
-            let titlebar_fill = if is_cli_mode {
-                self.theme.bg_vignette_top
-            } else {
-                palette.bg_bar
-            };
-            let titlebar_resp = egui::Frame::none()
-                .fill(titlebar_fill)
-                .inner_margin(egui::Margin { left: h_pad, right: h_pad, top: 5.0, bottom: 5.0 })
-                .show(ui, |ui| {
-                    if resize_state.resize_claimed_pointer {
-                        let search_rect_id = ui.id().with("titlebar_search_rect_cache");
-                        ui.data_mut(|d| d.insert_temp(search_rect_id, Rect::EVERYTHING));
-                    }
-                    let update_badge = self.updater.badge_label();
-                    let mut on_open_update = false;
-                    titlebar::render_titlebar(
-                        ui,
-                        &self.theme,
-                        &mut self.search_query,
-                        &mut on_scan,
-                        &mut self.focus_search,
-                        can_back,
-                        can_fwd,
-                        &mut on_back,
-                        &mut on_forward,
-                        &mut on_close,
-                        self.stream_controller.active_downloads_count(),
-                        &mut self.show_downloads,
-                        update_badge.as_deref(),
-                        &mut on_open_update,
-                        is_cli_mode,
-                        self.theme.supports_cli_mode,
-                        &mut on_cli_back,
-                    );
-                    if on_open_update {
-                        self.updater.show_modal = true;
-                        self.updater.modal_opened_frame = Some(ctx.cumulative_pass_nr());
-                    }
-                });
-
-            let titlebar_rect = titlebar_resp.response.rect;
+            // 1. TOP TITLEBAR (hidden completely in CLI Mode for an edge-to-edge canvas)
             if !is_cli_mode {
+                let avail_w = ui.available_width();
+                let h_pad = if avail_w < 700.0 { 8.0 } else { 14.0 };
+                let titlebar_resp = egui::Frame::none()
+                    .fill(palette.bg_bar)
+                    .inner_margin(egui::Margin { left: h_pad, right: h_pad, top: 5.0, bottom: 5.0 })
+                    .show(ui, |ui| {
+                        if resize_state.resize_claimed_pointer {
+                            let search_rect_id = ui.id().with("titlebar_search_rect_cache");
+                            ui.data_mut(|d| d.insert_temp(search_rect_id, Rect::EVERYTHING));
+                        }
+                        let update_badge = self.updater.badge_label();
+                        let mut on_open_update = false;
+                        titlebar::render_titlebar(
+                            ui,
+                            &self.theme,
+                            &mut self.search_query,
+                            &mut on_scan,
+                            &mut self.focus_search,
+                            can_back,
+                            can_fwd,
+                            &mut on_back,
+                            &mut on_forward,
+                            &mut on_close,
+                            self.stream_controller.active_downloads_count(),
+                            &mut self.show_downloads,
+                            update_badge.as_deref(),
+                            &mut on_open_update,
+                            is_cli_mode,
+                            self.theme.supports_cli_mode,
+                            &mut on_cli_back,
+                        );
+                        if on_open_update {
+                            self.updater.show_modal = true;
+                            self.updater.modal_opened_frame = Some(ctx.cumulative_pass_nr());
+                        }
+                    });
+
+                let titlebar_rect = titlebar_resp.response.rect;
                 let top_seam = Rect::from_min_max(
                     pos2(titlebar_rect.min.x, titlebar_rect.max.y - 1.0_f32),
                     pos2(titlebar_rect.max.x, titlebar_rect.max.y),
@@ -1941,7 +2788,7 @@ impl App for EclipseApp {
 
             if is_cli_mode {
                 let mut cli_action = cli_mode::CliModeAction::default();
-                ui.allocate_ui_with_layout(
+                let cli_resp = ui.allocate_ui_with_layout(
                     vec2(ui.available_width(), workspace_height),
                     Layout::top_down(egui::Align::Min),
                     |ui| {
@@ -1958,6 +2805,25 @@ impl App for EclipseApp {
                         );
                     },
                 );
+                // Keep the frameless window draggable / maximizable from the top edge without a visible bar
+                if !resize_state.resize_claimed_pointer {
+                    let canvas_rect = cli_resp.response.rect;
+                    let drag_rect = Rect::from_min_size(
+                        canvas_rect.min,
+                        vec2(canvas_rect.width(), 22.0_f32.min(canvas_rect.height())),
+                    );
+                    let drag_resp = ui.interact(
+                        drag_rect,
+                        ui.id().with("cli_mode_window_drag"),
+                        egui::Sense::click_and_drag(),
+                    );
+                    if drag_resp.double_clicked() {
+                        let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_max));
+                    } else if drag_resp.drag_started_by(egui::PointerButton::Primary) {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                    }
+                }
                 if cli_action.exit_cli {
                     self.cli_mode_active = false;
                 }
@@ -2100,6 +2966,17 @@ impl App for EclipseApp {
                     self.cli_wallpaper.sync(ctx, None);
                     self.cli_state.set_output_text("CLI wallpaper disabled");
                 }
+                if cli_action.overlay_reset {
+                    self.cfg.appearance.overlay_anchor = crate::config::OverlayAnchor::BottomRight;
+                    self.cfg.appearance.overlay_pos_x = None;
+                    self.cfg.appearance.overlay_pos_y = None;
+                    self.cfg.appearance.overlay_scale = 1.0;
+                    if let Err(e) = self.cfg.save() {
+                        eprintln!("[WARN] Failed to save config: {e}");
+                    }
+                    self.cli_state
+                        .set_output_text("Overlay position & scale reset to default");
+                }
                 if let Some(dim) = cli_action.wallpaper_dim {
                     self.cfg.appearance.cli_wallpaper_dim = dim.clamp(0.0, 0.90);
                     if let Err(e) = self.cfg.save() {
@@ -2178,6 +3055,9 @@ impl App for EclipseApp {
                 if reapply_colors {
                     self.theme = resolve_active_theme(&self.cfg, &self.custom_themes);
                 }
+                if cli_action.config_changed {
+                    self.player.apply_lyrics_settings(&self.cfg.lyrics);
+                }
                 if reapply_colors || cli_action.config_changed {
                     if let Err(e) = self.cfg.save() {
                         eprintln!("[WARN] Failed to save config: {e}");
@@ -2214,6 +3094,7 @@ impl App for EclipseApp {
                                         self.playlists.len(),
                                         self.cfg.streaming.enable_streaming && self.cfg.streaming.show_spotify,
                                         self.cfg.streaming.enable_streaming && self.cfg.streaming.show_youtube_music,
+                                        Some(&mut self.art_manager),
                                     );
                                 },
                             );
@@ -2485,6 +3366,7 @@ impl App for EclipseApp {
                                         &mut self.art_manager,
                                         &mut on_toggle_fav,
                                         &mut on_create_playlist,
+                                        &mut on_edit_playlist,
                                         &mut on_delete_playlist,
                                         &mut self.track_context_menu,
                                     );
@@ -2503,6 +3385,7 @@ impl App for EclipseApp {
                                             created: 0.0,
                                             description: String::new(),
                                             track_count: playlist_tracks.len(),
+                                            cover_path: None,
                                         });
 
                                     render_playlist_detail(
@@ -2515,6 +3398,7 @@ impl App for EclipseApp {
                                         &self.theme,
                                         &mut self.art_manager,
                                         &mut on_toggle_fav,
+                                        &mut on_edit_playlist,
                                         &mut on_delete_playlist,
                                         &mut self.track_context_menu,
                                     );
@@ -2807,7 +3691,18 @@ impl App for EclipseApp {
             }
         }
 
+        if let Some(id) = on_edit_playlist {
+            self.open_playlist_editor(ctx, id);
+        }
+
         if let Some(id) = on_delete_playlist {
+            if let Ok(Some(old_cover)) = self.db.get_playlist_cover_path(id) {
+                self.art_manager.invalidate_path(&old_cover);
+            }
+            crate::library::db::delete_playlist_cover_files(
+                &crate::library::db::playlist_covers_dir(),
+                id,
+            );
             let _ = self.db.delete_playlist(id);
             self.reload_data();
             if self.playlists_state.selected_playlist_id == Some(id) {
@@ -2922,6 +3817,10 @@ impl App for EclipseApp {
                 TrackContextMenuAction::ShowInExplorer(path_str) => {
                     crate::ui::file_ops::reveal_in_file_explorer(std::path::Path::new(&path_str));
                 }
+                TrackContextMenuAction::EditTags(track) => {
+                    self.track_context_menu = None;
+                    self.open_tag_editor(ctx, track);
+                }
                 TrackContextMenuAction::RequestDelete(track) => {
                     self.track_context_menu = None;
                     self.pending_delete_track = Some(track);
@@ -2934,6 +3833,16 @@ impl App for EclipseApp {
         // Render Delete Song Confirmation Modal (Order::Foreground)
         if self.pending_delete_track.is_some() {
             self.render_delete_confirmation_modal(ctx);
+        }
+
+        // Render Track Tag Editor Modal (Order::Foreground)
+        if self.tag_editor_modal.is_some() {
+            self.render_tag_editor_modal(ctx);
+        }
+
+        // Render Playlist Editor Modal (Order::Foreground)
+        if self.playlist_editor_modal.is_some() {
+            self.render_playlist_editor_modal(ctx);
         }
 
         // Render Software Update Modal (Order::Foreground)
@@ -3159,6 +4068,8 @@ mod tests {
             cli_mode_active: false,
             cli_state: cli_mode::CliModeState::default(),
             overlay_art: cli_mode::OverlayArtState::default(),
+            tag_editor_modal: None,
+            playlist_editor_modal: None,
             cli_wallpaper: cli_mode::WallpaperState::default(),
         };
 
@@ -3279,6 +4190,8 @@ mod tests {
             cli_mode_active: false,
             cli_state: cli_mode::CliModeState::default(),
             overlay_art: cli_mode::OverlayArtState::default(),
+            tag_editor_modal: None,
+            playlist_editor_modal: None,
             cli_wallpaper: cli_mode::WallpaperState::default(),
         };
 
@@ -3375,6 +4288,8 @@ mod tests {
             cli_mode_active: false,
             cli_state: cli_mode::CliModeState::default(),
             overlay_art: cli_mode::OverlayArtState::default(),
+            tag_editor_modal: None,
+            playlist_editor_modal: None,
             cli_wallpaper: cli_mode::WallpaperState::default(),
         };
 
@@ -3440,6 +4355,8 @@ mod tests {
             cli_mode_active: false,
             cli_state: cli_mode::CliModeState::default(),
             overlay_art: cli_mode::OverlayArtState::default(),
+            tag_editor_modal: None,
+            playlist_editor_modal: None,
             cli_wallpaper: cli_mode::WallpaperState::default(),
         };
 
@@ -3514,6 +4431,8 @@ mod tests {
             cli_mode_active: false,
             cli_state: cli_mode::CliModeState::default(),
             overlay_art: cli_mode::OverlayArtState::default(),
+            tag_editor_modal: None,
+            playlist_editor_modal: None,
             cli_wallpaper: cli_mode::WallpaperState::default(),
         };
 
@@ -3812,6 +4731,8 @@ mod tests {
             cli_mode_active: false,
             cli_state: cli_mode::CliModeState::default(),
             overlay_art: cli_mode::OverlayArtState::default(),
+            tag_editor_modal: None,
+            playlist_editor_modal: None,
             cli_wallpaper: cli_mode::WallpaperState::default(),
         };
         app.player.queue = vec![track.clone()];
@@ -3889,6 +4810,8 @@ mod tests {
             cli_mode_active: false,
             cli_state: cli_mode::CliModeState::default(),
             overlay_art: cli_mode::OverlayArtState::default(),
+            tag_editor_modal: None,
+            playlist_editor_modal: None,
             cli_wallpaper: cli_mode::WallpaperState::default(),
         };
 
@@ -3973,6 +4896,8 @@ mod tests {
             cli_mode_active: false,
             cli_state: cli_mode::CliModeState::default(),
             overlay_art: cli_mode::OverlayArtState::default(),
+            tag_editor_modal: None,
+            playlist_editor_modal: None,
             cli_wallpaper: cli_mode::WallpaperState::default(),
         };
 
@@ -4075,6 +5000,8 @@ mod tests {
             cli_mode_active: false,
             cli_state: cli_mode::CliModeState::default(),
             overlay_art: cli_mode::OverlayArtState::default(),
+            tag_editor_modal: None,
+            playlist_editor_modal: None,
             cli_wallpaper: cli_mode::WallpaperState::default(),
         };
 
@@ -4240,6 +5167,8 @@ mod tests {
             cli_mode_active: false,
             cli_state: cli_mode::CliModeState::default(),
             overlay_art: cli_mode::OverlayArtState::default(),
+            tag_editor_modal: None,
+            playlist_editor_modal: None,
             cli_wallpaper: cli_mode::WallpaperState::default(),
         };
         app.reload_data();

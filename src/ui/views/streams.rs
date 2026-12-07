@@ -430,7 +430,18 @@ fn render_imported_header(
                     ui.separator();
                     for fmt in crate::streams::DownloadFormat::ALL {
                         let is_sel = current_format == fmt;
-                        if ui.selectable_label(is_sel, fmt.label()).clicked() {
+                        let fill = if is_sel { theme.accent } else { Color32::TRANSPARENT };
+                        let fg = if is_sel {
+                            crate::ui::theme::contrast_text_for(theme.accent)
+                        } else {
+                            theme.text_primary
+                        };
+                        let item = egui::Button::new(RichText::new(fmt.label()).color(fg).strong())
+                            .fill(fill)
+                            .stroke(Stroke::NONE)
+                            .rounding(Rounding::same(theme.button_rounding.max(4.0)))
+                            .min_size(vec2(140.0, 26.0));
+                        if ui.add(item).clicked() {
                             stream_controller.set_download_format(fmt);
                             ui.close_menu();
                         }
@@ -632,16 +643,18 @@ fn render_imported_track_table(
                 );
 
                 let mut painted_thumb = false;
-                if let Some(ref art_url) = track.art_url {
-                    if let Some(tex) = art_manager.get_or_load(ui.ctx(), art_url) {
-                        let img = egui::Image::new(tex).rounding(Rounding::same(6.0));
-                        img.paint_at(ui, thumb_rect);
-                        ui.painter().rect_stroke(
-                            thumb_rect,
-                            Rounding::same(6.0),
-                            Stroke::new(1.0_f32, Color32::from_rgba_premultiplied(255, 255, 255, 15)),
-                        );
-                        painted_thumb = true;
+                if ui.is_rect_visible(thumb_rect) {
+                    if let Some(ref art_url) = track.art_url {
+                        if let Some(tex) = art_manager.get_or_load_thumb(ui.ctx(), art_url) {
+                            let img = egui::Image::new(tex).rounding(Rounding::same(6.0));
+                            img.paint_at(ui, thumb_rect);
+                            ui.painter().rect_stroke(
+                                thumb_rect,
+                                Rounding::same(6.0),
+                                Stroke::new(1.0_f32, Color32::from_rgba_premultiplied(255, 255, 255, 15)),
+                            );
+                            painted_thumb = true;
+                        }
                     }
                 }
 

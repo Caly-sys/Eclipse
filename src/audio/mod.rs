@@ -1313,6 +1313,22 @@ impl PlayerController {
         self.remove_tracks_where(|t| t.id == track_id)
     }
 
+    pub fn update_track_metadata_in_queue(
+        &mut self,
+        track_id: i64,
+        title: &str,
+        artist: &str,
+        has_art: bool,
+    ) {
+        for q in &mut self.queue {
+            if q.id == track_id {
+                q.title = title.to_string();
+                q.artist = artist.to_string();
+                q.has_art = has_art;
+            }
+        }
+    }
+
     /// Returns a snapshot of the current queue state for UI display.
     pub fn get_queue_view(&self) -> QueueView<'_> {
         let now_playing = self.current_index.and_then(|idx| self.queue.get(idx));

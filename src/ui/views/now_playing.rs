@@ -1199,6 +1199,7 @@ fn render_synced_lyrics_with_view(
         global_offset_ms: player.global_lyrics_offset_ms,
         track_offset_ms: player.lyrics_offset_ms,
         max_width: None,
+        ..Default::default()
     };
     if let Some(Ok(action)) = render_player_lyrics(
         ui,

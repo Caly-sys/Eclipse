@@ -1,5 +1,5 @@
 use egui::{Color32, FontId, Frame, Margin, Response, Rounding, Sense, Stroke, Ui, Vec2};
-use crate::ui::theme::Theme;
+use crate::ui::theme::{contrast_text_for, Theme};
 
 // ============================================================================
 // 1. Dynamic BentoPalette Engine (Settings Theme & Accent Driven)
@@ -53,6 +53,7 @@ pub struct BentoPalette {
     pub button_rounding: f32,
     pub frame_border_width: f32,
     pub use_monospace_ui: bool,
+    pub supports_cli_mode: bool,
 }
 
 impl BentoPalette {
@@ -156,6 +157,7 @@ impl BentoPalette {
             button_rounding: CARD_RADIUS,
             frame_border_width: 0.0,
             use_monospace_ui: false,
+            supports_cli_mode: false,
         }
     }
 
@@ -197,6 +199,7 @@ impl BentoPalette {
             button_rounding: theme.button_rounding,
             frame_border_width: theme.frame_border_width,
             use_monospace_ui: theme.use_monospace_ui,
+            supports_cli_mode: theme.supports_cli_mode,
         }
     }
 
@@ -431,9 +434,9 @@ pub fn apply_bento_visuals(ctx: &egui::Context, palette: &BentoPalette) {
     visuals.widgets.open.bg_stroke = border_stroke;
     visuals.widgets.open.rounding = widget_rounding;
 
-    // Muted brand selection colors
+    // Muted brand selection colors (non-none stroke keeps SelectableLabel text opaque/visible)
     visuals.selection.bg_fill = palette.accent_soft;
-    visuals.selection.stroke = Stroke::NONE;
+    visuals.selection.stroke = Stroke::new(1.0_f32, palette.text_primary);
 
     ctx.set_visuals(visuals);
 
@@ -472,17 +475,27 @@ pub fn apply_bento_visuals_default(ctx: &egui::Context) {
 /// - Else (standard lossless / format): accent-tinted soft glass with Stroke::NONE.
 /// - Text font: proportional 9.5px bold, rounding 5.0px.
 pub fn quality_badge_pill(ui: &mut Ui, label: &str, is_hires: bool, palette: &BentoPalette) -> Response {
-    let (bg, border_stroke, text_col) = if is_hires {
+    let (bg, border_stroke, text_col, radius) = if palette.supports_cli_mode {
+        let fg = contrast_text_for(palette.bg_player_bar);
+        (
+            Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 22),
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 64)),
+            Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 225),
+            palette.button_rounding.clamp(1.0, 3.0),
+        )
+    } else if is_hires {
         (
             BADGE_HIRES_BG,
             Stroke::new(1.0_f32, BADGE_HIRES_BORDER),
             BADGE_HIRES_TEXT,
+            5.0_f32,
         )
     } else {
         (
             palette.accent_soft,
             Stroke::NONE,
             Color32::from_rgb(220, 200, 255),
+            5.0_f32,
         )
     };
 
@@ -500,7 +513,7 @@ pub fn quality_badge_pill(ui: &mut Ui, label: &str, is_hires: bool, palette: &Be
     let (rect, response) = ui.allocate_exact_size(pill_size, Sense::hover());
 
     if ui.is_rect_visible(rect) {
-        let rounding = Rounding::same(5.0_f32);
+        let rounding = Rounding::same(radius);
         ui.painter().rect_filled(rect, rounding, bg);
         if border_stroke != Stroke::NONE {
             ui.painter().rect_stroke(rect, rounding, border_stroke);
@@ -781,7 +794,7 @@ mod tests {
         assert_eq!(visuals.widgets.hovered.weak_bg_fill, palette.bg_card_hover);
         assert_eq!(visuals.widgets.hovered.bg_fill, palette.bg_card_hover);
         assert_eq!(visuals.selection.bg_fill, palette.accent_soft);
-        assert_eq!(visuals.selection.stroke, Stroke::NONE);
+        assert_eq!(visuals.selection.stroke, Stroke::new(1.0_f32, palette.text_primary));
 
         let spacing = ctx.style().spacing.clone();
         assert_eq!(spacing.scroll.bar_width, 6.0_f32);

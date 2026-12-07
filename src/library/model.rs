@@ -249,6 +249,8 @@ pub struct Playlist {
     pub created: f64,
     pub description: String,
     pub track_count: usize,
+    #[serde(default)]
+    pub cover_path: Option<String>,
 }
 
 impl Playlist {

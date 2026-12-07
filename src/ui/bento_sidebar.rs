@@ -6,6 +6,7 @@
 //! - Zero panics, 100% vector icons, zero Unicode emojis.
 
 use crate::library::model::Playlist;
+use crate::ui::art::AlbumArtManager;
 use crate::ui::bento_theme::BentoPalette;
 use crate::ui::icons::{paint_icon, Icon};
 use crate::ui::sidebar::NavTab;
@@ -41,6 +42,7 @@ pub fn render_bento_sidebar(
     total_playlists: usize,
     show_spotify: bool,
     show_youtube: bool,
+    mut art_manager: Option<&mut AlbumArtManager>,
 ) -> BentoSidebarAction {
     let palette = theme.bento_palette();
 
@@ -133,11 +135,17 @@ pub fn render_bento_sidebar(
 
                     for pl in user_playlists {
                         let target = NavTab::Playlist(pl.id);
-                        render_nav_item(
+                        let custom_thumb = pl.cover_path.as_deref().and_then(|p| {
+                            art_manager
+                                .as_deref_mut()
+                                .and_then(|am| am.get_or_load_thumb(ui.ctx(), p))
+                        });
+                        render_nav_item_with_art(
                             ui,
                             current_tab,
                             target,
                             Icon::Playlist,
+                            custom_thumb,
                             &pl.name,
                             is_collapsed,
                             Some(pl.track_count),
@@ -301,12 +309,59 @@ fn render_nav_item(
     palette: &BentoPalette,
     action: &mut BentoSidebarAction,
 ) {
+    render_nav_item_with_art(
+        ui,
+        current_tab,
+        target,
+        icon,
+        None,
+        label,
+        is_collapsed,
+        count,
+        palette,
+        action,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_nav_item_with_art(
+    ui: &mut Ui,
+    current_tab: NavTab,
+    target: NavTab,
+    icon: Icon,
+    custom_thumb: Option<&egui::TextureHandle>,
+    label: &str,
+    is_collapsed: bool,
+    count: Option<usize>,
+    palette: &BentoPalette,
+    action: &mut BentoSidebarAction,
+) {
     let is_selected = current_tab == target;
 
     if is_collapsed {
-        render_nav_item_collapsed(ui, is_selected, target, icon, label, count, palette, action);
+        render_nav_item_collapsed(
+            ui,
+            is_selected,
+            target,
+            icon,
+            custom_thumb,
+            label,
+            count,
+            palette,
+            action,
+        );
     } else {
-        render_nav_item_expanded(ui, is_selected, target, icon, label, count, palette, action);
+        render_nav_item_expanded(
+            ui,
+            is_selected,
+            target,
+            icon,
+            custom_thumb,
+            label,
+            count,
+            palette,
+            action,
+        );
     }
 }
 
@@ -317,6 +372,7 @@ fn render_nav_item_expanded(
     is_selected: bool,
     target: NavTab,
     icon: Icon,
+    custom_thumb: Option<&egui::TextureHandle>,
     label: &str,
     count: Option<usize>,
     palette: &BentoPalette,
@@ -360,12 +416,18 @@ fn render_nav_item_expanded(
         ui.painter().rect_filled(bar_rect, Rounding::same(1.5), palette.accent);
     }
 
-    // Icon (16x16)
+    // Icon / Thumbnail (16x16)
     let icon_rect = Rect::from_center_size(
         pos2(rect.min.x + 18.0, rect.center().y),
         vec2(16.0, 16.0),
     );
-    paint_icon(ui.painter(), icon, icon_rect, icon_color);
+    if let Some(tex) = custom_thumb {
+        egui::Image::new(tex)
+            .rounding(Rounding::same(3.0))
+            .paint_at(ui, icon_rect);
+    } else {
+        paint_icon(ui.painter(), icon, icon_rect, icon_color);
+    }
 
     // Optional count text on right
     let count_w = if let Some(c) = count {
@@ -432,6 +494,7 @@ fn render_nav_item_collapsed(
     is_selected: bool,
     target: NavTab,
     icon: Icon,
+    custom_thumb: Option<&egui::TextureHandle>,
     label: &str,
     count: Option<usize>,
     palette: &BentoPalette,
@@ -467,9 +530,15 @@ fn render_nav_item_collapsed(
         ui.painter().rect_filled(bar_rect, Rounding::same(1.5), palette.accent);
     }
 
-    // Centered 16px icon
+    // Centered 16px icon / thumbnail
     let icon_rect = Rect::from_center_size(pill_rect.center(), vec2(16.0, 16.0));
-    paint_icon(ui.painter(), icon, icon_rect, icon_color);
+    if let Some(tex) = custom_thumb {
+        egui::Image::new(tex)
+            .rounding(Rounding::same(3.0))
+            .paint_at(ui, icon_rect);
+    } else {
+        paint_icon(ui.painter(), icon, icon_rect, icon_color);
+    }
 
     // Tooltip showing label and count if any
     let tooltip_text = if let Some(c) = count {
@@ -666,6 +735,7 @@ mod tests {
                         created: 0.0,
                         description: String::new(),
                         track_count: 42,
+                        cover_path: None,
                     },
                 ];
 
@@ -679,6 +749,7 @@ mod tests {
                     1,
                     true,
                     true,
+                    None,
                 );
 
                 assert_eq!(action, BentoSidebarAction::default());
@@ -704,6 +775,7 @@ mod tests {
                     0,
                     false,
                     false,
+                    None,
                 );
 
                 assert_eq!(action, BentoSidebarAction::default());

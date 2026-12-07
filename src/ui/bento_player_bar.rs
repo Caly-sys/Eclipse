@@ -15,7 +15,7 @@ use crate::ui::art::AlbumArtManager;
 use crate::ui::bento_theme::{quality_badge_pill, BentoPalette};
 use crate::ui::icons::{paint_icon, Icon};
 use crate::ui::playerbar::{current_playback_time, seek_to, SeekbarDragState};
-use crate::ui::theme::Theme;
+use crate::ui::theme::{contrast_text_for, Theme};
 use egui::{pos2, vec2, Color32, FontId, Layout, Rect, RichText, Rounding, Stroke, Ui};
 use std::time::Duration;
 
@@ -63,7 +63,15 @@ pub fn render_bento_player_dock(
         // (Queue/Lyrics, Mini-Player, Fullscreen, Inspector toggle) + Volume icon NEVER clip off the right edge of the window!
         // - If total_w >= 960.0: full volume slider (~80px) + all utility icons.
         // - If total_w < 960.0: compact volume slider (~44px) + all utility icons (or hide just the slider track below 820.0px, keeping the mute/volume icon + all utility icons 100% visible).
-        let (right_w, slider_w) = if total_w >= 960.0 {
+        let (right_w, slider_w) = if palette.supports_cli_mode {
+            if total_w >= 960.0 {
+                (290.0_f32, Some(80.0_f32))
+            } else if total_w >= 820.0 {
+                (252.0_f32, Some(44.0_f32))
+            } else {
+                (168.0_f32, None)
+            }
+        } else if total_w >= 960.0 {
             (252.0_f32, Some(80.0_f32))
         } else if total_w >= 820.0 {
             (216.0_f32, Some(44.0_f32))
@@ -211,7 +219,14 @@ fn render_zone1_metadata(
         }
 
         let heart_icon = if is_fav { Icon::Heart } else { Icon::HeartOutline };
-        let heart_color = if is_fav { palette.accent } else { palette.text_muted };
+        let heart_color = if is_fav {
+            palette.accent
+        } else if palette.supports_cli_mode {
+            let fg = contrast_text_for(palette.bg_player_bar);
+            Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 165)
+        } else {
+            palette.text_muted
+        };
         let icon_box = Rect::from_center_size(heart_rect.center(), vec2(15.0, 15.0));
         paint_icon(ui.painter(), heart_icon, icon_box, heart_color);
 
@@ -243,15 +258,26 @@ fn render_title_artist_column(
             ui.set_clip_rect(ui.max_rect());
             ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
 
+            let bar_fg = if palette.supports_cli_mode {
+                contrast_text_for(palette.bg_player_bar)
+            } else {
+                palette.text_primary
+            };
+            let bar_sub = if palette.supports_cli_mode {
+                Color32::from_rgba_unmultiplied(bar_fg.r(), bar_fg.g(), bar_fg.b(), 195)
+            } else {
+                palette.text_secondary
+            };
+
             // Title - single-line ellipsis truncation
             let title_font = FontId::proportional(12.5);
-            let truncated_title = truncate_string(ui, title, title_font, palette.text_primary, max_w);
+            let truncated_title = truncate_string(ui, title, title_font, bar_fg, max_w);
             ui.add(
                 egui::Label::new(
                     RichText::new(truncated_title)
                         .size(12.5)
                         .strong()
-                        .color(palette.text_primary),
+                        .color(bar_fg),
                 )
                 .truncate(),
             );
@@ -265,7 +291,7 @@ fn render_title_artist_column(
                         .layout_no_wrap(
                             badge.to_string(),
                             FontId::proportional(9.5),
-                            palette.text_primary,
+                            bar_fg,
                         )
                         .size()
                         .x
@@ -275,12 +301,12 @@ fn render_title_artist_column(
                     max_w
                 };
                 let artist_font = FontId::proportional(11.0);
-                let truncated_artist = truncate_string(ui, artist, artist_font, palette.text_secondary, artist_max_w);
+                let truncated_artist = truncate_string(ui, artist, artist_font, bar_sub, artist_max_w);
                 ui.add(
                     egui::Label::new(
                         RichText::new(truncated_artist)
                             .size(11.0)
-                            .color(palette.text_secondary),
+                            .color(bar_sub),
                     )
                     .truncate(),
                 );
@@ -358,13 +384,24 @@ fn render_zone2_transport(
     let next_rect = Rect::from_center_size(pos2(cx + 44.0, center_y), vec2(28.0, 28.0));
     let repeat_rect = Rect::from_center_size(pos2(cx + 88.0, center_y), vec2(28.0, 28.0));
 
+    let bar_fg = if palette.supports_cli_mode {
+        contrast_text_for(palette.bg_player_bar)
+    } else {
+        palette.text_primary
+    };
+    let bar_muted = if palette.supports_cli_mode {
+        Color32::from_rgba_unmultiplied(bar_fg.r(), bar_fg.g(), bar_fg.b(), 155)
+    } else {
+        palette.text_muted
+    };
+
     // 1. Shuffle Button
     let shuffle_resp = ui.interact(shuffle_rect, ui.id().with("bento_dock_shuffle"), egui::Sense::click());
     if shuffle_resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         ui.painter().rect_filled(shuffle_rect, Rounding::same(6.0), palette.bg_card_hover);
     }
-    let shuffle_color = if !is_stream && player.shuffle { palette.accent } else { palette.text_muted };
+    let shuffle_color = if !is_stream && player.shuffle { palette.accent } else { bar_muted };
     paint_icon(ui.painter(), Icon::Shuffle, Rect::from_center_size(shuffle_rect.center(), vec2(14.0, 14.0)), shuffle_color);
     let shuffle_resp = shuffle_resp.on_hover_text("Shuffle (S)");
     if shuffle_resp.clicked() && !is_stream {
@@ -377,22 +414,29 @@ fn render_zone2_transport(
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         ui.painter().rect_filled(prev_rect, Rounding::same(6.0), palette.bg_card_hover);
     }
-    paint_icon(ui.painter(), Icon::SkipBack, Rect::from_center_size(prev_rect.center(), vec2(15.0, 15.0)), palette.text_primary);
+    paint_icon(ui.painter(), Icon::SkipBack, Rect::from_center_size(prev_rect.center(), vec2(15.0, 15.0)), bar_fg);
     let prev_resp = prev_resp.on_hover_text("Previous (B)");
     if prev_resp.clicked() {
         player.prev();
     }
 
-    // 3. Play / Pause Button (32px diameter circular badge)
+    // 3. Play / Pause Button (sharp square block on Terminal themes, circle on Bento themes)
     let play_resp = ui.interact(play_rect, ui.id().with("bento_dock_play"), egui::Sense::click());
     if play_resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    ui.painter().circle_filled(play_rect.center(), 16.0, palette.play_btn_bg);
+    let play_fg = if palette.supports_cli_mode {
+        let r = Rounding::same(palette.button_rounding.clamp(1.0, 2.0));
+        ui.painter().rect_filled(play_rect, r, palette.play_btn_bg);
+        contrast_text_for(palette.play_btn_bg)
+    } else {
+        ui.painter().circle_filled(play_rect.center(), 16.0, palette.play_btn_bg);
+        palette.play_btn_fg
+    };
 
     let play_icon = if is_playing { Icon::Pause } else { Icon::Play };
     let play_icon_rect = Rect::from_center_size(play_rect.center(), vec2(14.0, 14.0));
-    paint_icon(ui.painter(), play_icon, play_icon_rect, palette.play_btn_fg);
+    paint_icon(ui.painter(), play_icon, play_icon_rect, play_fg);
 
     let play_resp = play_resp.on_hover_text(if is_playing { "Pause (Space)" } else { "Play (Space)" });
     if play_resp.clicked() {
@@ -420,7 +464,7 @@ fn render_zone2_transport(
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         ui.painter().rect_filled(next_rect, Rounding::same(6.0), palette.bg_card_hover);
     }
-    paint_icon(ui.painter(), Icon::SkipForward, Rect::from_center_size(next_rect.center(), vec2(15.0, 15.0)), palette.text_primary);
+    paint_icon(ui.painter(), Icon::SkipForward, Rect::from_center_size(next_rect.center(), vec2(15.0, 15.0)), bar_fg);
     let next_resp = next_resp.on_hover_text("Next (N)");
     if next_resp.clicked() {
         player.next();
@@ -434,12 +478,12 @@ fn render_zone2_transport(
     }
     let (rep_icon, rep_color) = if !is_stream {
         match player.repeat {
-            RepeatMode::Off => (Icon::Repeat, palette.text_muted),
+            RepeatMode::Off => (Icon::Repeat, bar_muted),
             RepeatMode::All => (Icon::Repeat, palette.accent),
             RepeatMode::One => (Icon::RepeatOne, palette.accent),
         }
     } else {
-        (Icon::Repeat, palette.text_muted)
+        (Icon::Repeat, bar_muted)
     };
     paint_icon(ui.painter(), rep_icon, Rect::from_center_size(repeat_rect.center(), vec2(14.0, 14.0)), rep_color);
     let repeat_resp = repeat_resp.on_hover_text("Repeat (R)");
@@ -482,7 +526,7 @@ fn render_zone2_transport(
         // Elapsed timestamp
         ui.label(
             RichText::new(format_time_secs(display_pos))
-                .color(palette.text_muted)
+                .color(bar_muted)
                 .size(11.0),
         );
 
@@ -503,7 +547,7 @@ fn render_zone2_transport(
         // Total duration timestamp
         ui.label(
             RichText::new(format_time_secs(dur))
-                .color(palette.text_muted)
+                .color(bar_muted)
                 .size(11.0),
         );
     });
@@ -633,6 +677,17 @@ fn render_zone3_controls(
 ) {
     ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
 
+    let bar_fg = if palette.supports_cli_mode {
+        contrast_text_for(palette.bg_player_bar)
+    } else {
+        palette.text_primary
+    };
+    let bar_sec = if palette.supports_cli_mode {
+        Color32::from_rgba_unmultiplied(bar_fg.r(), bar_fg.g(), bar_fg.b(), 205)
+    } else {
+        palette.text_secondary
+    };
+
     // 1. Right Inspector toggle icon button (far right)
     let (insp_rect, insp_resp) = ui.allocate_exact_size(vec2(28.0, 28.0), egui::Sense::click());
     let is_insp_hovered = insp_resp.hovered();
@@ -645,9 +700,9 @@ fn render_zone3_controls(
     let insp_color = if is_inspector_open {
         palette.accent
     } else if is_insp_hovered {
-        palette.text_primary
+        bar_fg
     } else {
-        palette.text_secondary
+        bar_sec
     };
     paint_panel_right(ui.painter(), Rect::from_center_size(insp_rect.center(), vec2(16.0, 16.0)), insp_color);
     let insp_resp = insp_resp.on_hover_text("Toggle Inspector");
@@ -663,7 +718,7 @@ fn render_zone3_controls(
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         ui.painter().rect_filled(fs_rect, Rounding::same(6.0), palette.bg_card_hover);
     }
-    let fs_color = if is_fs_hovered { palette.text_primary } else { palette.text_secondary };
+    let fs_color = if is_fs_hovered { bar_fg } else { bar_sec };
     paint_icon(ui.painter(), Icon::Maximize, Rect::from_center_size(fs_rect.center(), vec2(15.0, 15.0)), fs_color);
     let fs_resp = fs_resp.on_hover_text("Cinematic Fullscreen (F11)");
     if fs_resp.clicked() {
@@ -678,7 +733,7 @@ fn render_zone3_controls(
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         ui.painter().rect_filled(pip_rect, Rounding::same(6.0), palette.bg_card_hover);
     }
-    let pip_color = if is_pip_hovered { palette.text_primary } else { palette.text_secondary };
+    let pip_color = if is_pip_hovered { bar_fg } else { bar_sec };
     paint_icon(ui.painter(), Icon::PictureInPicture, Rect::from_center_size(pip_rect.center(), vec2(15.0, 15.0)), pip_color);
     let pip_resp = pip_resp.on_hover_text("Mini Player & Pop-out (P)");
     if pip_resp.clicked() {
@@ -693,21 +748,30 @@ fn render_zone3_controls(
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         ui.painter().rect_filled(lyr_rect, Rounding::same(6.0), palette.bg_card_hover);
     }
-    let lyr_color = if is_lyr_hovered { palette.text_primary } else { palette.text_secondary };
+    let lyr_color = if is_lyr_hovered { bar_fg } else { bar_sec };
     paint_file_text(ui.painter(), Rect::from_center_size(lyr_rect.center(), vec2(16.0, 16.0)), lyr_color);
     let lyr_resp = lyr_resp.on_hover_text("Synced Lyrics (L)");
     if lyr_resp.clicked() {
         *action = BentoPlayerDockAction::JumpToLyrics;
     }
 
-    // 5. Slim Volume Slider (rendered if slider_w is Some, hidden below 820.0px)
+    // 5. Slim Volume Slider + optional % readout on Terminal themes
     let vol = player.engine.volume();
+    let is_muted = player.engine.is_muted();
+    if palette.supports_cli_mode && slider_w.is_some() {
+        let pct = if is_muted { 0 } else { (vol * 100.0).round() as u32 };
+        ui.label(
+            RichText::new(format!("{pct}%"))
+                .monospace()
+                .size(10.5)
+                .color(bar_sec),
+        );
+    }
     if let Some(desired_w) = slider_w {
         render_dock_volume_slider(ui, vol, desired_w, player, palette);
     }
 
     // 6. Volume Mute Icon Button (always 100% visible)
-    let is_muted = player.engine.is_muted();
     let vol_icon = if is_muted || vol <= 0.001 {
         Icon::VolumeMute
     } else if vol < 0.4 {
@@ -739,9 +803,9 @@ fn render_zone3_controls(
     let vol_btn_color = if is_muted {
         Color32::from_rgb(220, 38, 38)
     } else if is_mute_hovered {
-        palette.text_primary
+        bar_fg
     } else {
-        palette.text_secondary
+        bar_sec
     };
     paint_icon(ui.painter(), vol_icon, Rect::from_center_size(mute_rect.center(), vec2(15.0, 15.0)), vol_btn_color);
     let mute_resp = mute_resp.on_hover_text("Mute / Unmute (M)");

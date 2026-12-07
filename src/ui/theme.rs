@@ -183,6 +183,16 @@ impl Default for Theme {
     }
 }
 
+/// Returns crisp off-white or near-black foreground text depending on background perceived luminance.
+pub fn contrast_text_for(bg: Color32) -> Color32 {
+    let lum = 0.299_f32 * bg.r() as f32 + 0.587_f32 * bg.g() as f32 + 0.114_f32 * bg.b() as f32;
+    if lum >= 150.0 {
+        Color32::from_rgb(17, 17, 20)
+    } else {
+        Color32::from_rgb(244, 244, 246)
+    }
+}
+
 impl Theme {
     /// Synchronizes legacy compatibility fields from the semantic token fields.
     pub fn sync_compat_fields(&mut self) {
@@ -253,6 +263,7 @@ impl Theme {
                     (g as f32 * 0.78).round() as u8,
                     (b as f32 * 0.78).round() as u8,
                 );
+                self.accent_text = contrast_text_for(self.accent_muted);
             }
             if let Some([r, g, b]) = terminal.border {
                 self.border_frame = Color32::from_rgb(r, g, b);
@@ -286,11 +297,12 @@ impl Theme {
         lower.is_empty() || lower == "eclipse" || lower == "eclipse dark"
     }
 
-    /// Returns the 5 curated built-in presets in display order.
+    /// Returns the 6 curated built-in presets in display order.
     pub fn builtin_presets() -> Vec<Self> {
         vec![
             Self::eclipse_dark(None),
             Self::crimson_terminal(),
+            Self::slate_blue_terminal(),
             Self::obsidian_mono(),
             Self::gruvbox_warm(),
             Self::nord_frost(),
@@ -344,6 +356,42 @@ impl Theme {
         };
         t.sync_compat_fields();
         t.surface_hover = Color32::from_rgb(42, 18, 20);
+        t
+    }
+
+    pub fn slate_blue_terminal() -> Self {
+        let accent_muted = Color32::from_rgb(70, 101, 132); // #466584
+        let mut t = Self {
+            name: "Slate Blue Terminal".to_string(),
+            bg_canvas: Color32::from_rgb(11, 13, 16),          // #0B0D10
+            bg_cli_canvas: Color32::from_rgb(18, 23, 30),      // #12171E
+            bg_vignette_top: Color32::from_rgb(10, 13, 18),    // #0A0D12
+            bg_sidebar: Color32::from_rgb(11, 13, 16),         // #0B0D10
+            bg_surface: Color32::from_rgb(20, 23, 27),         // #14171B
+            bg_player_bar: Color32::from_rgb(20, 23, 27),      // #14171B
+            border_frame: Color32::from_rgb(39, 50, 64),       // #273240
+            text_primary: Color32::from_rgb(232, 238, 245),    // #E8EEF5
+            text_secondary: Color32::from_rgb(169, 184, 201),  // #A9B8C9
+            text_muted: Color32::from_rgb(108, 125, 146),      // #6C7D92
+            accent: Color32::from_rgb(90, 127, 163),           // #5A7FA3
+            accent_muted,
+            accent_text: contrast_text_for(accent_muted),
+            chip_active_bg: Color32::from_rgb(232, 238, 245),  // #E8EEF5
+            chip_active_fg: Color32::from_rgb(11, 13, 16),     // #0B0D10
+            play_btn_bg: Color32::from_rgb(232, 238, 245),     // #E8EEF5
+            play_btn_fg: Color32::from_rgb(17, 17, 20),        // #111114
+            lyric_active: Color32::from_rgb(111, 163, 216),    // #6FA3D8
+            lyric_near: Color32::from_rgb(169, 184, 201),      // #A9B8C9
+            lyric_far: Color32::from_rgb(78, 94, 113),         // #4E5E71
+            card_rounding: 0.0,
+            button_rounding: 1.0,
+            frame_border_width: 1.0,
+            use_monospace_ui: true,
+            supports_cli_mode: true,
+            ..Self::default()
+        };
+        t.sync_compat_fields();
+        t.surface_hover = Color32::from_rgb(28, 35, 44);
         t
     }
 
@@ -455,6 +503,7 @@ impl Theme {
 
         match lower.as_str() {
             "crimson terminal" | "crimson" => Self::crimson_terminal(),
+            "slate blue terminal" | "slate blue" | "slate" => Self::slate_blue_terminal(),
             "obsidian mono" => Self::obsidian_mono(),
             "gruvbox warm" | "gruvbox" => Self::gruvbox_warm(),
             "nord frost" | "nord" => Self::nord_frost(),
@@ -803,12 +852,19 @@ mod tests {
     #[test]
     fn test_builtin_presets_and_crimson_terminal_tokens() {
         let presets = Theme::builtin_presets();
-        assert_eq!(presets.len(), 5);
+        assert_eq!(presets.len(), 6);
         assert_eq!(presets[0].name, "Eclipse Dark");
         assert_eq!(presets[1].name, "Crimson Terminal");
-        assert_eq!(presets[2].name, "Obsidian Mono");
-        assert_eq!(presets[3].name, "Gruvbox Warm");
-        assert_eq!(presets[4].name, "Nord Frost");
+        assert_eq!(presets[2].name, "Slate Blue Terminal");
+        assert_eq!(presets[3].name, "Obsidian Mono");
+        assert_eq!(presets[4].name, "Gruvbox Warm");
+        assert_eq!(presets[5].name, "Nord Frost");
+
+        let slate = &presets[2];
+        assert!(slate.supports_cli_mode);
+        assert_eq!(slate.accent, Color32::from_rgb(90, 127, 163));
+        assert_eq!(slate.bg_player_bar, Color32::from_rgb(20, 23, 27));
+        assert_eq!(slate.lyric_active, Color32::from_rgb(111, 163, 216));
 
         let crimson = &presets[1];
         assert!(crimson.supports_cli_mode);
@@ -904,5 +960,17 @@ accent = "#F59E0B"
         assert_eq!(theme.lyric_active, Color32::from_rgb(255, 255, 255));
         assert_eq!(theme.lyric_upcoming, Some(Color32::from_rgb(150, 150, 160)));
         assert_eq!(theme.lyric_near, Color32::from_rgb(100, 100, 110));
+    }
+
+    #[test]
+    fn test_contrast_text_for_dark_and_light_backgrounds() {
+        let light = Color32::from_rgb(244, 244, 246);
+        let dark = Color32::from_rgb(17, 17, 20);
+        // Dark crimson (#7A1F1F) & slate blue (#4D6E91) -> crisp off-white
+        assert_eq!(contrast_text_for(Color32::from_rgb(0x7A, 0x1F, 0x1F)), light);
+        assert_eq!(contrast_text_for(Color32::from_rgb(0x4D, 0x6E, 0x91)), light);
+        // Warm gold (#E5B552) & cream (#F2ECE4) -> near-black
+        assert_eq!(contrast_text_for(Color32::from_rgb(0xE5, 0xB5, 0x52)), dark);
+        assert_eq!(contrast_text_for(Color32::from_rgb(0xF2, 0xEC, 0xE4)), dark);
     }
 }

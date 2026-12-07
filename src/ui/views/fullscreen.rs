@@ -757,6 +757,7 @@ fn render_right_lyrics_column(
         global_offset_ms: player.global_lyrics_offset_ms,
         track_offset_ms: player.lyrics_offset_ms,
         max_width: None,
+        ..Default::default()
     };
 
     match render_player_lyrics(

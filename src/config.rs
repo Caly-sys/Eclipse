@@ -157,6 +157,14 @@ impl OverlayAnchor {
             _ => OverlayAnchor::BottomRight,
         }
     }
+
+    pub fn default_normalized_pos(self) -> (f32, f32) {
+        match self {
+            OverlayAnchor::BottomLeft => (0.0, 1.0),
+            OverlayAnchor::Center => (0.5, 1.0),
+            OverlayAnchor::BottomRight => (1.0, 1.0),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -232,11 +240,14 @@ pub struct AppearanceSettings {
     pub overlay_opacity: f32,
     pub overlay_scale: f32,
     pub overlay_anchor: OverlayAnchor,
+    pub overlay_pos_x: Option<f32>,
+    pub overlay_pos_y: Option<f32>,
     pub overlay_in_full_ui: bool,
     pub cli_wallpaper_enabled: bool,
     pub cli_wallpaper_path: Option<PathBuf>,
     pub cli_wallpaper_dim: f32,
     pub cli_wallpaper_fit: WallpaperFit,
+    pub cli_show_header_title: bool,
     pub terminal_colors: TerminalColorOverrides,
 }
 
@@ -254,13 +265,40 @@ impl Default for AppearanceSettings {
             overlay_opacity: 0.95,
             overlay_scale: 1.0,
             overlay_anchor: OverlayAnchor::BottomRight,
+            overlay_pos_x: None,
+            overlay_pos_y: None,
             overlay_in_full_ui: false,
             cli_wallpaper_enabled: false,
             cli_wallpaper_path: None,
             cli_wallpaper_dim: 0.60,
             cli_wallpaper_fit: WallpaperFit::Cover,
+            cli_show_header_title: false,
             terminal_colors: TerminalColorOverrides::default(),
         }
+    }
+}
+
+impl AppearanceSettings {
+    pub fn resolved_overlay_pos(&self) -> (f32, f32) {
+        let (def_x, def_y) = self.overlay_anchor.default_normalized_pos();
+        (
+            self.overlay_pos_x.unwrap_or(def_x),
+            self.overlay_pos_y.unwrap_or(def_y),
+        )
+    }
+
+    pub fn matched_overlay_snap(&self) -> Option<OverlayAnchor> {
+        let (x, y) = self.resolved_overlay_pos();
+        [
+            OverlayAnchor::BottomLeft,
+            OverlayAnchor::Center,
+            OverlayAnchor::BottomRight,
+        ]
+        .into_iter()
+        .find(|anchor| {
+            let (ax, ay) = anchor.default_normalized_pos();
+            (x - ax).abs() <= 0.015 && (y - ay).abs() <= 0.015
+        })
     }
 }
 
@@ -419,7 +457,416 @@ pub struct AppConfig {
     pub lyrics: LyricsSettings,
     pub streaming: StreamingSettings,
     pub shortcuts: ShortcutsSettings,
+    #[serde(default)]
+    pub keybindings: KeybindingsConfig,
     pub pip: PipSettings,
+}
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+pub enum ShortcutAction {
+    PlayPause,
+    NextTrack,
+    PreviousTrack,
+    SeekForward,
+    SeekBackward,
+    VolumeUp,
+    VolumeDown,
+    Mute,
+    ToggleShuffle,
+    CycleRepeat,
+    FocusSearch,
+    ToggleSidebar,
+    ToggleFullscreen,
+    ToggleLyrics,
+    ToggleMiniPlayer,
+    ToggleCliMode,
+    QuitApp,
+}
+
+impl ShortcutAction {
+    pub const ALL: [ShortcutAction; 17] = [
+        ShortcutAction::PlayPause,
+        ShortcutAction::NextTrack,
+        ShortcutAction::PreviousTrack,
+        ShortcutAction::SeekForward,
+        ShortcutAction::SeekBackward,
+        ShortcutAction::VolumeUp,
+        ShortcutAction::VolumeDown,
+        ShortcutAction::Mute,
+        ShortcutAction::ToggleShuffle,
+        ShortcutAction::CycleRepeat,
+        ShortcutAction::FocusSearch,
+        ShortcutAction::ToggleSidebar,
+        ShortcutAction::ToggleFullscreen,
+        ShortcutAction::ToggleLyrics,
+        ShortcutAction::ToggleMiniPlayer,
+        ShortcutAction::ToggleCliMode,
+        ShortcutAction::QuitApp,
+    ];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            ShortcutAction::PlayPause => "Play / Pause",
+            ShortcutAction::NextTrack => "Next Track",
+            ShortcutAction::PreviousTrack => "Previous Track",
+            ShortcutAction::SeekForward => "Seek Forward (+5s)",
+            ShortcutAction::SeekBackward => "Seek Backward (-5s)",
+            ShortcutAction::VolumeUp => "Volume Up",
+            ShortcutAction::VolumeDown => "Volume Down",
+            ShortcutAction::Mute => "Mute Audio",
+            ShortcutAction::ToggleShuffle => "Toggle Shuffle",
+            ShortcutAction::CycleRepeat => "Cycle Repeat",
+            ShortcutAction::FocusSearch => "Focus Search",
+            ShortcutAction::ToggleSidebar => "Toggle Sidebar",
+            ShortcutAction::ToggleFullscreen => "Toggle Fullscreen",
+            ShortcutAction::ToggleLyrics => "Toggle Lyrics",
+            ShortcutAction::ToggleMiniPlayer => "Toggle Mini Player",
+            ShortcutAction::ToggleCliMode => "Toggle Terminal Mode",
+            ShortcutAction::QuitApp => "Quit Eclipse",
+        }
+    }
+
+    pub fn description(&self) -> &'static str {
+        match self {
+            ShortcutAction::PlayPause => "Toggle track playback or resume paused track",
+            ShortcutAction::NextTrack => "Skip forward to next track in queue",
+            ShortcutAction::PreviousTrack => "Return to previous track or track start",
+            ShortcutAction::SeekForward => "Seek forward 5 seconds",
+            ShortcutAction::SeekBackward => "Seek backward 5 seconds",
+            ShortcutAction::VolumeUp => "Increase master output volume by 5%",
+            ShortcutAction::VolumeDown => "Decrease master output volume by 5%",
+            ShortcutAction::Mute => "Toggle master audio output mute",
+            ShortcutAction::ToggleShuffle => "Randomize queue playback order",
+            ShortcutAction::CycleRepeat => "Switch between Off, Repeat All, and Repeat One",
+            ShortcutAction::FocusSearch => "Highlight top global search bar",
+            ShortcutAction::ToggleSidebar => "Collapse or expand left navigation sidebar",
+            ShortcutAction::ToggleFullscreen => "Enter or exit cinematic fullscreen view",
+            ShortcutAction::ToggleLyrics => "Open or toggle lyrics visibility",
+            ShortcutAction::ToggleMiniPlayer => "Open or close floating mini player",
+            ShortcutAction::ToggleCliMode => "Switch between Terminal view and Full UI on terminal themes",
+            ShortcutAction::QuitApp => "Save state and exit Eclipse",
+        }
+    }
+
+    pub fn allow_when_typing(&self) -> bool {
+        matches!(self, ShortcutAction::FocusSearch | ShortcutAction::QuitApp)
+    }
+
+    pub fn default_binding(&self) -> KeyBinding {
+        match self {
+            ShortcutAction::PlayPause => KeyBinding::new("Space", false, false, false),
+            ShortcutAction::NextTrack => KeyBinding::new("Right", true, false, false),
+            ShortcutAction::PreviousTrack => KeyBinding::new("Left", true, false, false),
+            ShortcutAction::SeekForward => KeyBinding::new("Right", false, false, false),
+            ShortcutAction::SeekBackward => KeyBinding::new("Left", false, false, false),
+            ShortcutAction::VolumeUp => KeyBinding::new("Up", false, false, false),
+            ShortcutAction::VolumeDown => KeyBinding::new("Down", false, false, false),
+            ShortcutAction::Mute => KeyBinding::new("M", false, false, false),
+            ShortcutAction::ToggleShuffle => KeyBinding::new("S", false, false, false),
+            ShortcutAction::CycleRepeat => KeyBinding::new("R", false, false, false),
+            ShortcutAction::FocusSearch => KeyBinding::new("K", true, false, false),
+            ShortcutAction::ToggleSidebar => KeyBinding::new("B", true, false, false),
+            ShortcutAction::ToggleFullscreen => KeyBinding::new("F11", false, false, false),
+            ShortcutAction::ToggleLyrics => KeyBinding::new("L", false, false, false),
+            ShortcutAction::ToggleMiniPlayer => KeyBinding::new("M", true, true, false),
+            ShortcutAction::ToggleCliMode => KeyBinding::new("T", true, true, false),
+            ShortcutAction::QuitApp => KeyBinding::new("Q", true, false, false),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct KeyBinding {
+    pub key: String,
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+}
+
+impl KeyBinding {
+    pub fn new(key: &str, ctrl: bool, shift: bool, alt: bool) -> Self {
+        Self {
+            key: key.to_string(),
+            ctrl,
+            shift,
+            alt,
+        }
+    }
+
+    pub fn unbound() -> Self {
+        Self::default()
+    }
+
+    pub fn is_unbound(&self) -> bool {
+        self.key.trim().is_empty()
+    }
+
+    pub fn modifier_count(&self) -> u8 {
+        (self.ctrl as u8) + (self.shift as u8) + (self.alt as u8)
+    }
+
+    /// Formats the shortcut strictly with modifiers first (e.g. `Ctrl + Shift + M`, `Ctrl + Right`, `Space`).
+    pub fn display_label(&self) -> String {
+        if self.is_unbound() {
+            return "Unbound".to_string();
+        }
+        let mut parts: Vec<&str> = Vec::new();
+        if self.ctrl {
+            parts.push("Ctrl");
+        }
+        if self.shift {
+            parts.push("Shift");
+        }
+        if self.alt {
+            parts.push("Alt");
+        }
+        parts.push(self.key.trim());
+        parts.join(" + ")
+    }
+
+    pub fn matches_modifiers(&self, mods: egui::Modifiers) -> bool {
+        let ctrl_down = mods.ctrl || mods.command;
+        ctrl_down == self.ctrl && mods.shift == self.shift && mods.alt == self.alt
+    }
+
+    pub fn egui_key(&self) -> Option<egui::Key> {
+        use egui::Key;
+        match self.key.trim().to_ascii_lowercase().as_str() {
+            "a" => Some(Key::A),
+            "b" => Some(Key::B),
+            "c" => Some(Key::C),
+            "d" => Some(Key::D),
+            "e" => Some(Key::E),
+            "f" => Some(Key::F),
+            "g" => Some(Key::G),
+            "h" => Some(Key::H),
+            "i" => Some(Key::I),
+            "j" => Some(Key::J),
+            "k" => Some(Key::K),
+            "l" => Some(Key::L),
+            "m" => Some(Key::M),
+            "n" => Some(Key::N),
+            "o" => Some(Key::O),
+            "p" => Some(Key::P),
+            "q" => Some(Key::Q),
+            "r" => Some(Key::R),
+            "s" => Some(Key::S),
+            "t" => Some(Key::T),
+            "u" => Some(Key::U),
+            "v" => Some(Key::V),
+            "w" => Some(Key::W),
+            "x" => Some(Key::X),
+            "y" => Some(Key::Y),
+            "z" => Some(Key::Z),
+            "0" => Some(Key::Num0),
+            "1" => Some(Key::Num1),
+            "2" => Some(Key::Num2),
+            "3" => Some(Key::Num3),
+            "4" => Some(Key::Num4),
+            "5" => Some(Key::Num5),
+            "6" => Some(Key::Num6),
+            "7" => Some(Key::Num7),
+            "8" => Some(Key::Num8),
+            "9" => Some(Key::Num9),
+            "f1" => Some(Key::F1),
+            "f2" => Some(Key::F2),
+            "f3" => Some(Key::F3),
+            "f4" => Some(Key::F4),
+            "f5" => Some(Key::F5),
+            "f6" => Some(Key::F6),
+            "f7" => Some(Key::F7),
+            "f8" => Some(Key::F8),
+            "f9" => Some(Key::F9),
+            "f10" => Some(Key::F10),
+            "f11" => Some(Key::F11),
+            "f12" => Some(Key::F12),
+            "space" => Some(Key::Space),
+            "enter" => Some(Key::Enter),
+            "tab" => Some(Key::Tab),
+            "backspace" => Some(Key::Backspace),
+            "delete" => Some(Key::Delete),
+            "insert" => Some(Key::Insert),
+            "home" => Some(Key::Home),
+            "end" => Some(Key::End),
+            "pageup" => Some(Key::PageUp),
+            "pagedown" => Some(Key::PageDown),
+            "up" | "arrowup" => Some(Key::ArrowUp),
+            "down" | "arrowdown" => Some(Key::ArrowDown),
+            "left" | "arrowleft" => Some(Key::ArrowLeft),
+            "right" | "arrowright" => Some(Key::ArrowRight),
+            "plus" | "=" => Some(Key::Plus),
+            "minus" | "-" => Some(Key::Minus),
+            "comma" | "," => Some(Key::Comma),
+            "period" | "." => Some(Key::Period),
+            "slash" | "/" => Some(Key::Slash),
+            "backslash" | "\\" => Some(Key::Backslash),
+            "[" => Some(Key::OpenBracket),
+            "]" => Some(Key::CloseBracket),
+            ";" => Some(Key::Semicolon),
+            "'" => Some(Key::Quote),
+            "`" => Some(Key::Backtick),
+            _ => None,
+        }
+    }
+
+    pub fn from_egui_key(key: egui::Key) -> Option<&'static str> {
+        use egui::Key;
+        match key {
+            Key::A => Some("A"),
+            Key::B => Some("B"),
+            Key::C => Some("C"),
+            Key::D => Some("D"),
+            Key::E => Some("E"),
+            Key::F => Some("F"),
+            Key::G => Some("G"),
+            Key::H => Some("H"),
+            Key::I => Some("I"),
+            Key::J => Some("J"),
+            Key::K => Some("K"),
+            Key::L => Some("L"),
+            Key::M => Some("M"),
+            Key::N => Some("N"),
+            Key::O => Some("O"),
+            Key::P => Some("P"),
+            Key::Q => Some("Q"),
+            Key::R => Some("R"),
+            Key::S => Some("S"),
+            Key::T => Some("T"),
+            Key::U => Some("U"),
+            Key::V => Some("V"),
+            Key::W => Some("W"),
+            Key::X => Some("X"),
+            Key::Y => Some("Y"),
+            Key::Z => Some("Z"),
+            Key::Num0 => Some("0"),
+            Key::Num1 => Some("1"),
+            Key::Num2 => Some("2"),
+            Key::Num3 => Some("3"),
+            Key::Num4 => Some("4"),
+            Key::Num5 => Some("5"),
+            Key::Num6 => Some("6"),
+            Key::Num7 => Some("7"),
+            Key::Num8 => Some("8"),
+            Key::Num9 => Some("9"),
+            Key::F1 => Some("F1"),
+            Key::F2 => Some("F2"),
+            Key::F3 => Some("F3"),
+            Key::F4 => Some("F4"),
+            Key::F5 => Some("F5"),
+            Key::F6 => Some("F6"),
+            Key::F7 => Some("F7"),
+            Key::F8 => Some("F8"),
+            Key::F9 => Some("F9"),
+            Key::F10 => Some("F10"),
+            Key::F11 => Some("F11"),
+            Key::F12 => Some("F12"),
+            Key::Space => Some("Space"),
+            Key::Enter => Some("Enter"),
+            Key::Tab => Some("Tab"),
+            Key::Backspace => Some("Backspace"),
+            Key::Delete => Some("Delete"),
+            Key::Insert => Some("Insert"),
+            Key::Home => Some("Home"),
+            Key::End => Some("End"),
+            Key::PageUp => Some("PageUp"),
+            Key::PageDown => Some("PageDown"),
+            Key::ArrowUp => Some("Up"),
+            Key::ArrowDown => Some("Down"),
+            Key::ArrowLeft => Some("Left"),
+            Key::ArrowRight => Some("Right"),
+            Key::Plus => Some("="),
+            Key::Minus => Some("-"),
+            Key::Comma => Some(","),
+            Key::Period => Some("."),
+            Key::Slash => Some("/"),
+            Key::Backslash => Some("\\"),
+            Key::OpenBracket => Some("["),
+            Key::CloseBracket => Some("]"),
+            Key::Semicolon => Some(";"),
+            Key::Quote => Some("'"),
+            Key::Backtick => Some("`"),
+            _ => None,
+        }
+    }
+
+    pub fn from_event(key: egui::Key, mods: egui::Modifiers) -> Option<Self> {
+        let name = Self::from_egui_key(key)?;
+        Some(Self::new(name, mods.ctrl || mods.command, mods.shift, mods.alt))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct KeybindingsConfig {
+    pub bindings: std::collections::BTreeMap<ShortcutAction, KeyBinding>,
+}
+
+impl KeybindingsConfig {
+    pub fn get(&self, action: ShortcutAction) -> Option<KeyBinding> {
+        match self.bindings.get(&action) {
+            None => Some(action.default_binding()),
+            Some(b) if b.is_unbound() => None,
+            Some(b) => Some(b.clone()),
+        }
+    }
+
+    pub fn set(&mut self, action: ShortcutAction, binding: Option<KeyBinding>) {
+        match binding {
+            None => {
+                self.bindings.insert(action, KeyBinding::unbound());
+            }
+            Some(b) if b.is_unbound() => {
+                self.bindings.insert(action, KeyBinding::unbound());
+            }
+            Some(b) if b == action.default_binding() => {
+                self.bindings.remove(&action);
+            }
+            Some(b) => {
+                self.bindings.insert(action, b);
+            }
+        }
+    }
+
+    pub fn reset(&mut self, action: ShortcutAction) {
+        self.bindings.remove(&action);
+    }
+
+    pub fn reset_all(&mut self) {
+        self.bindings.clear();
+    }
+
+    pub fn is_modified(&self, action: ShortcutAction) -> bool {
+        self.bindings.contains_key(&action)
+    }
+
+    pub fn has_any_modified(&self) -> bool {
+        !self.bindings.is_empty()
+    }
+
+    pub fn find_conflict(&self, action: ShortcutAction, candidate: &KeyBinding) -> Option<ShortcutAction> {
+        if candidate.is_unbound() {
+            return None;
+        }
+        let cand_key = candidate.egui_key()?;
+        for other in ShortcutAction::ALL {
+            if other == action {
+                continue;
+            }
+            if let Some(other_b) = self.get(other) {
+                if other_b.egui_key() == Some(cand_key)
+                    && other_b.ctrl == candidate.ctrl
+                    && other_b.shift == candidate.shift
+                    && other_b.alt == candidate.alt
+                {
+                    return Some(other);
+                }
+            }
+        }
+        None
+    }
 }
 
 pub type AppSettings = AppConfig;
@@ -483,6 +930,7 @@ impl Default for AppConfig {
             lyrics: LyricsSettings::default(),
             streaming: StreamingSettings::default(),
             shortcuts: ShortcutsSettings::default(),
+            keybindings: KeybindingsConfig::default(),
             pip: PipSettings::default(),
         }
     }
@@ -1116,7 +1564,21 @@ mod tests {
         assert!((legacy.overlay_opacity - 0.95).abs() < 1e-6);
         assert!((legacy.overlay_scale - 1.0).abs() < 1e-6);
         assert_eq!(legacy.overlay_anchor, OverlayAnchor::BottomRight);
+        assert_eq!(legacy.overlay_pos_x, None);
+        assert_eq!(legacy.overlay_pos_y, None);
+        assert_eq!(legacy.resolved_overlay_pos(), (1.0, 1.0));
         assert!(!legacy.overlay_in_full_ui);
+
+        let legacy_center: AppearanceSettings =
+            serde_json::from_str(r#"{"overlay_anchor":"Center"}"#).expect("legacy center");
+        assert_eq!(legacy_center.overlay_pos_x, None);
+        assert_eq!(legacy_center.overlay_pos_y, None);
+        assert_eq!(legacy_center.resolved_overlay_pos(), (0.5, 1.0));
+        assert_eq!(legacy_center.matched_overlay_snap(), Some(OverlayAnchor::Center));
+
+        let legacy_left: AppearanceSettings =
+            serde_json::from_str(r#"{"overlay_anchor":"BottomLeft"}"#).expect("legacy left");
+        assert_eq!(legacy_left.resolved_overlay_pos(), (0.0, 1.0));
 
         let mut cfg = AppConfig::default();
         cfg.appearance.overlay_enabled = true;
@@ -1124,6 +1586,8 @@ mod tests {
         cfg.appearance.overlay_opacity = 0.75;
         cfg.appearance.overlay_scale = 1.25;
         cfg.appearance.overlay_anchor = OverlayAnchor::Center;
+        cfg.appearance.overlay_pos_x = Some(0.25);
+        cfg.appearance.overlay_pos_y = Some(0.40);
         cfg.appearance.overlay_in_full_ui = true;
 
         let json = serde_json::to_string(&cfg).expect("serialize overlay config");
@@ -1133,6 +1597,9 @@ mod tests {
         assert!((decoded.appearance.overlay_opacity - 0.75).abs() < 1e-6);
         assert!((decoded.appearance.overlay_scale - 1.25).abs() < 1e-6);
         assert_eq!(decoded.appearance.overlay_anchor, OverlayAnchor::Center);
+        assert_eq!(decoded.appearance.overlay_pos_x, Some(0.25));
+        assert_eq!(decoded.appearance.overlay_pos_y, Some(0.40));
+        assert_eq!(decoded.appearance.matched_overlay_snap(), None);
         assert!(decoded.appearance.overlay_in_full_ui);
     }
 
@@ -1196,5 +1663,66 @@ mod tests {
         assert_eq!(decoded.lyrics.global_lyrics_offset_ms, 350);
         assert_eq!(decoded.lyrics.lyrics_colors.active_color, Some([255, 255, 255]));
         assert_eq!(decoded.lyrics.lyrics_colors.upcoming_color, Some([160, 140, 140]));
+    }
+
+    #[test]
+    fn test_keybindings_serde_defaults_unbound_and_unknown_key_safe() {
+        // Legacy TOML without `[keybindings]` falls back cleanly to defaults
+        let legacy: AppConfig = toml::from_str("theme = \"Eclipse\"\n").expect("legacy parse");
+        assert_eq!(
+            legacy.keybindings.get(ShortcutAction::PlayPause),
+            Some(KeyBinding::new("Space", false, false, false))
+        );
+
+        // Unbound action + custom combo round-trip via TOML
+        let mut cfg = AppConfig::default();
+        cfg.keybindings.set(ShortcutAction::Mute, None);
+        cfg.keybindings.set(
+            ShortcutAction::PlayPause,
+            Some(KeyBinding::new("P", true, true, false)),
+        );
+        let serialized = toml::to_string(&cfg).expect("toml serialize");
+        let parsed: AppConfig = toml::from_str(&serialized).expect("toml parse");
+        assert_eq!(parsed.keybindings.get(ShortcutAction::Mute), None);
+        assert_eq!(
+            parsed.keybindings.get(ShortcutAction::PlayPause),
+            Some(KeyBinding::new("P", true, true, false))
+        );
+
+        // Unknown key string in config never panics
+        let unknown = KeyBinding::new("MediaMagic99", false, false, false);
+        assert!(unknown.egui_key().is_none());
+    }
+
+    #[test]
+    fn test_keybinding_display_label_modifiers_first_and_conflicts() {
+        assert_eq!(
+            KeyBinding::new("Right", true, false, false).display_label(),
+            "Ctrl + Right"
+        );
+        assert_eq!(
+            KeyBinding::new("M", true, true, false).display_label(),
+            "Ctrl + Shift + M"
+        );
+        assert_eq!(
+            KeyBinding::new("Space", false, false, false).display_label(),
+            "Space"
+        );
+        assert_eq!(KeyBinding::unbound().display_label(), "Unbound");
+
+        let kb = KeybindingsConfig::default();
+        // Default `Mute` is `M`; binding PlayPause to `M` collides with `Mute`
+        assert_eq!(
+            kb.find_conflict(ShortcutAction::PlayPause, &KeyBinding::new("M", false, false, false)),
+            Some(ShortcutAction::Mute)
+        );
+        // `Ctrl + Right` collides with `NextTrack` (not `SeekForward`, which is bare `Right`)
+        assert_eq!(
+            kb.find_conflict(
+                ShortcutAction::PlayPause,
+                &KeyBinding::new("Right", true, false, false),
+            ),
+            Some(ShortcutAction::NextTrack)
+        );
     }
 }

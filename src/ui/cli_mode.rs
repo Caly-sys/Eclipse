@@ -1,14 +1,17 @@
 use crate::audio::PlayerController;
-use crate::config::{AppearanceSettings, LyricsSettings, OverlayAnchor, RepeatMode, WallpaperFit};
+use crate::config::{
+    AppearanceSettings, LyricsSettings, OverlayAnchor, RepeatMode, TerminalColorOverrides,
+    WallpaperFit,
+};
 use crate::library::model::{Playlist, Track};
 use crate::streams::controller::StreamController;
 use crate::ui::icons::{paint_icon, Icon};
 use crate::ui::lyrics_view::{render_player_lyrics, LyricsViewAction, LyricsViewConfig};
 use crate::ui::playerbar::current_playback_time;
-use crate::ui::theme::Theme;
-use egui::epaint::{Mesh, Vertex};
+use crate::ui::theme::{contrast_text_for, Theme};
+use crate::ui::views::settings::pill_toggle_switch;
 use egui::{
-    pos2, vec2, Align, Color32, ColorImage, Context, CursorIcon, FontId, Key, Layout, Rect,
+    pos2, vec2, Align, Color32, ColorImage, Context, CursorIcon, FontId, Key, Layout, Margin, Rect,
     RichText, Rounding, ScrollArea, Sense, Stroke, TextureHandle, TextureOptions, Ui, UiBuilder,
 };
 use std::path::{Path, PathBuf};
@@ -78,6 +81,111 @@ impl CachedImageTexture {
     }
 }
 
+pub const OVERLAY_POS_MIN: f32 = -0.15;
+pub const OVERLAY_POS_MAX: f32 = 1.15;
+
+fn compute_overlay_draw_size(canvas: Rect, img_size: egui::Vec2, scale: f32) -> egui::Vec2 {
+    let scale = scale.clamp(0.1, 3.0);
+    let mut draw_size = img_size * scale;
+    let max_w = (canvas.width() * 0.65).max(32.0);
+    let max_h = (canvas.height() * 0.75).max(32.0);
+    let fit_ratio = (max_w / draw_size.x.max(1.0))
+        .min(max_h / draw_size.y.max(1.0))
+        .min(1.0);
+    draw_size *= fit_ratio;
+    draw_size
+}
+
+fn overlay_visible_min_bounds(canvas: Rect, draw_size: egui::Vec2) -> (f32, f32, f32, f32) {
+    let min_vis_x = (draw_size.x * 0.25)
+        .max(24.0)
+        .min(draw_size.x)
+        .min(canvas.width());
+    let min_vis_y = (draw_size.y * 0.25)
+        .max(24.0)
+        .min(draw_size.y)
+        .min(canvas.height());
+    (
+        canvas.min.x - (draw_size.x - min_vis_x),
+        canvas.max.x - min_vis_x,
+        canvas.min.y - (draw_size.y - min_vis_y),
+        canvas.max.y - min_vis_y,
+    )
+}
+
+/// Maps normalized `(pos_x, pos_y)` to a canvas-relative overlay rectangle while
+/// guaranteeing at least 25% of the image remains visible and grabbable inside `canvas`.
+pub fn compute_overlay_rect(
+    canvas: Rect,
+    img_size: egui::Vec2,
+    scale: f32,
+    pos_x: f32,
+    pos_y: f32,
+) -> Rect {
+    let draw_size = compute_overlay_draw_size(canvas, img_size, scale);
+    let travel_x = (canvas.width() - draw_size.x).max(0.0);
+    let travel_y = (canvas.height() - draw_size.y).max(0.0);
+    let px = pos_x.clamp(OVERLAY_POS_MIN, OVERLAY_POS_MAX);
+    let py = pos_y.clamp(OVERLAY_POS_MIN, OVERLAY_POS_MAX);
+    let (min_x, max_x, min_y, max_y) = overlay_visible_min_bounds(canvas, draw_size);
+    let x = (canvas.min.x + px * travel_x).clamp(min_x, max_x);
+    let y = (canvas.min.y + py * travel_y).clamp(min_y, max_y);
+    Rect::from_min_size(pos2(x, y), draw_size)
+}
+
+/// Applies a pixel drag delta and returns clamped normalized `(pos_x, pos_y)` coordinates.
+pub fn apply_overlay_drag_delta(
+    canvas: Rect,
+    img_size: egui::Vec2,
+    scale: f32,
+    pos: (f32, f32),
+    delta: egui::Vec2,
+) -> (f32, f32) {
+    let rect = compute_overlay_rect(canvas, img_size, scale, pos.0, pos.1);
+    let draw_size = rect.size();
+    let (min_x, max_x, min_y, max_y) = overlay_visible_min_bounds(canvas, draw_size);
+    let next_x = (rect.min.x + delta.x).clamp(min_x, max_x);
+    let next_y = (rect.min.y + delta.y).clamp(min_y, max_y);
+    let travel_x = (canvas.width() - draw_size.x).max(0.0);
+    let travel_y = (canvas.height() - draw_size.y).max(0.0);
+    let norm_x = if travel_x > 1.0 {
+        ((next_x - canvas.min.x) / travel_x).clamp(OVERLAY_POS_MIN, OVERLAY_POS_MAX)
+    } else {
+        pos.0
+    };
+    let norm_y = if travel_y > 1.0 {
+        ((next_y - canvas.min.y) / travel_y).clamp(OVERLAY_POS_MIN, OVERLAY_POS_MAX)
+    } else {
+        pos.1
+    };
+    (norm_x, norm_y)
+}
+
+fn paint_dashed_rect(painter: &egui::Painter, rect: Rect, stroke: Stroke) {
+    let corners = [
+        (rect.left_top(), rect.right_top()),
+        (rect.right_top(), rect.right_bottom()),
+        (rect.right_bottom(), rect.left_bottom()),
+        (rect.left_bottom(), rect.left_top()),
+    ];
+    let dash = 6.0_f32;
+    let gap = 4.0_f32;
+    for (start, end) in corners {
+        let delta = end - start;
+        let len = delta.length();
+        if len <= f32::EPSILON {
+            continue;
+        }
+        let dir = delta / len;
+        let mut t = 0.0_f32;
+        while t < len {
+            let t_end = (t + dash).min(len);
+            painter.line_segment([start + dir * t, start + dir * t_end], stroke);
+            t += dash + gap;
+        }
+    }
+}
+
 /// Cached foreground overlay texture loaded only when the configured path changes.
 pub struct OverlayArtState {
     inner: CachedImageTexture,
@@ -96,6 +204,11 @@ impl OverlayArtState {
         self.inner.sync(ctx, path);
     }
 
+    pub fn size(&self) -> Option<egui::Vec2> {
+        let size = self.inner.size;
+        (self.inner.texture.is_some() && size.x > 0.0 && size.y > 0.0).then_some(size)
+    }
+
     pub fn paint(&self, ui: &Ui, canvas_rect: Rect, appearance: &AppearanceSettings) {
         if !appearance.overlay_enabled {
             return;
@@ -109,29 +222,14 @@ impl OverlayArtState {
             return;
         }
 
-        let scale = appearance.overlay_scale.clamp(0.1, 3.0);
-        let mut draw_size = size * scale;
-        let max_w = (canvas_rect.width() * 0.65).max(32.0);
-        let max_h = (canvas_rect.height() * 0.75).max(32.0);
-        let fit_ratio = (max_w / draw_size.x).min(max_h / draw_size.y).min(1.0);
-        draw_size *= fit_ratio;
-
-        let margin = 16.0_f32;
-        let dest_min = match appearance.overlay_anchor {
-            OverlayAnchor::BottomRight => pos2(
-                canvas_rect.max.x - draw_size.x - margin,
-                canvas_rect.max.y - draw_size.y - margin,
-            ),
-            OverlayAnchor::BottomLeft => pos2(
-                canvas_rect.min.x + margin,
-                canvas_rect.max.y - draw_size.y - margin,
-            ),
-            OverlayAnchor::Center => pos2(
-                canvas_rect.center().x - draw_size.x * 0.5,
-                canvas_rect.center().y - draw_size.y * 0.5,
-            ),
-        };
-        let dest_rect = Rect::from_min_size(dest_min, draw_size);
+        let (pos_x, pos_y) = appearance.resolved_overlay_pos();
+        let dest_rect = compute_overlay_rect(
+            canvas_rect,
+            size,
+            appearance.overlay_scale,
+            pos_x,
+            pos_y,
+        );
         let alpha = (appearance.overlay_opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
         let tint = Color32::from_white_alpha(alpha);
         let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
@@ -193,7 +291,6 @@ impl WallpaperState {
         ui: &Ui,
         canvas_rect: Rect,
         appearance: &AppearanceSettings,
-        theme: &Theme,
     ) {
         if !appearance.cli_wallpaper_enabled {
             return;
@@ -224,24 +321,6 @@ impl WallpaperState {
         // Adjustable dark scrim keeps centered lyrics readable over bright photography.
         let scrim_alpha = (appearance.cli_wallpaper_dim.clamp(0.0, 0.90) * 255.0).round() as u8;
         painter.rect_filled(canvas_rect, Rounding::ZERO, Color32::from_black_alpha(scrim_alpha));
-
-        let vignette_rect = Rect::from_min_size(
-            canvas_rect.min,
-            vec2(cw, (ch * 0.28).clamp(56.0, 120.0)),
-        );
-        let top_vig = Color32::from_rgba_unmultiplied(
-            theme.bg_vignette_top.r(),
-            theme.bg_vignette_top.g(),
-            theme.bg_vignette_top.b(),
-            175,
-        );
-        paint_vertical_gradient(
-            &painter,
-            vignette_rect,
-            top_vig,
-            Color32::from_rgba_unmultiplied(0, 0, 0, 60),
-            Color32::TRANSPARENT,
-        );
     }
 }
 
@@ -260,6 +339,7 @@ pub enum CliCommand {
     QueueClear,
     WallpaperOff,
     WallpaperDim(u8),
+    OverlayReset,
     OffsetShow,
     OffsetTrack(i64),
     OffsetGlobal(i64),
@@ -449,6 +529,10 @@ pub fn parse_cli_command(input: &str) -> CliCommand {
             }
             _ => CliCommand::Unknown("Usage: wallpaper off | wallpaper dim <0-90>".to_string()),
         },
+        "overlay" => match rest.first().map(|s| s.to_ascii_lowercase()).as_deref() {
+            Some("reset") if rest.len() == 1 => CliCommand::OverlayReset,
+            _ => CliCommand::Unknown("Usage: overlay reset".to_string()),
+        },
         "offset" => {
             if rest.is_empty() {
                 CliCommand::OffsetShow
@@ -530,6 +614,14 @@ pub struct CliOutputRow {
     pub kind: CliOutputRowKind,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum QuickStyleTab {
+    #[default]
+    Backdrop,
+    Palette,
+    Layout,
+}
+
 #[derive(Debug, Clone)]
 pub struct CliModeState {
     pub command_input: String,
@@ -537,6 +629,7 @@ pub struct CliModeState {
     pub output_rows: Vec<CliOutputRow>,
     pub show_lyrics: bool,
     pub show_quick_settings: bool,
+    pub quick_style_tab: QuickStyleTab,
     pub history: Vec<String>,
     pub history_cursor: Option<usize>,
 }
@@ -549,6 +642,7 @@ impl Default for CliModeState {
             output_rows: Vec::new(),
             show_lyrics: true,
             show_quick_settings: false,
+            quick_style_tab: QuickStyleTab::default(),
             history: Vec::new(),
             history_cursor: None,
         }
@@ -629,6 +723,7 @@ pub struct CliModeAction {
     pub queue_clear: bool,
     pub wallpaper_off: bool,
     pub wallpaper_dim: Option<f32>,
+    pub overlay_reset: bool,
     pub offset_show: bool,
     pub offset_track_ms: Option<i64>,
     pub offset_global_ms: Option<i64>,
@@ -718,28 +813,6 @@ pub fn find_best_playlist_match<'a>(
         .map(|(_, idx, pl)| (idx, pl))
 }
 
-fn paint_vertical_gradient(
-    painter: &egui::Painter,
-    rect: Rect,
-    top: Color32,
-    mid: Color32,
-    bottom: Color32,
-) {
-    let mut mesh = Mesh::default();
-    let mid_y = rect.min.y + rect.height() * 0.48;
-    let uv = pos2(0.0, 0.0);
-    mesh.vertices = vec![
-        Vertex { pos: rect.left_top(), uv, color: top },
-        Vertex { pos: rect.right_top(), uv, color: top },
-        Vertex { pos: pos2(rect.min.x, mid_y), uv, color: mid },
-        Vertex { pos: pos2(rect.max.x, mid_y), uv, color: mid },
-        Vertex { pos: rect.left_bottom(), uv, color: bottom },
-        Vertex { pos: rect.right_bottom(), uv, color: bottom },
-    ];
-    mesh.indices = vec![0, 1, 2, 1, 3, 2, 2, 3, 4, 3, 5, 4];
-    painter.add(mesh);
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn render_cli_mode(
     ui: &mut Ui,
@@ -756,28 +829,21 @@ pub fn render_cli_mode(
     let full_rect = ui.max_rect();
     let _ = ui.allocate_rect(full_rect, Sense::hover());
 
-    // 1. Background gradient base
-    let bottom_color = Color32::from_rgb(
-        theme.bg_cli_canvas.r().saturating_sub(15),
-        theme.bg_cli_canvas.g().saturating_sub(7),
-        theme.bg_cli_canvas.b().saturating_sub(7),
-    );
-    paint_vertical_gradient(
-        ui.painter(),
-        full_rect,
-        theme.bg_vignette_top,
-        theme.bg_cli_canvas,
-        bottom_color,
-    );
+    // 1. Flat background base
+    ui.painter().rect_filled(full_rect, Rounding::ZERO, theme.bg_cli_canvas);
 
     // 2. Background wallpaper + scrim behind foreground overlay art
-    wallpaper.paint(ui, full_rect, appearance, theme);
+    wallpaper.paint(ui, full_rect, appearance);
     overlay_art.paint(ui, full_rect, appearance);
 
-    // Dismiss open output panel with Esc
+    // Dismiss open quick-style popover or output panel with Esc (when no picker popup is open)
     let has_output = state.output_message.is_some() || !state.output_rows.is_empty();
-    if has_output && ui.input(|i| i.key_pressed(Key::Escape)) {
-        state.clear_output();
+    if !ui.memory(|m| m.any_popup_open()) && ui.input(|i| i.key_pressed(Key::Escape)) {
+        if state.show_quick_settings {
+            state.show_quick_settings = false;
+        } else if has_output {
+            state.clear_output();
+        }
     }
 
     let output_panel_h = if !state.output_rows.is_empty() {
@@ -788,49 +854,51 @@ pub fn render_cli_mode(
         0.0
     };
     let bottom_strip_h = 46.0 + output_panel_h;
-    let header_h = 54.0;
+    let header_h = if appearance.cli_show_header_title { 54.0 } else { 8.0 };
     let body_top = full_rect.min.y + header_h;
     let body_bottom = (full_rect.max.y - bottom_strip_h).max(body_top + 60.0);
 
-    // Top Center Header: Song Title + Artist only (no app banner)
-    let header_rect = Rect::from_min_max(full_rect.min, pos2(full_rect.max.x, body_top));
-    ui.allocate_new_ui(UiBuilder::new().max_rect(header_rect), |ui| {
-        ui.vertical_centered(|ui| {
-            ui.add_space(12.0);
-            if let Some(track) = player.current_track() {
-                ui.label(
-                    RichText::new(track.display_title())
-                        .font(FontId::monospace(14.5))
-                        .strong()
-                        .color(theme.lyric_active),
-                );
-                ui.label(
-                    RichText::new(track.display_artist())
-                        .font(FontId::monospace(11.5))
-                        .color(theme.text_secondary),
-                );
-            } else if let Some(ref stream) = player.active_stream_track {
-                ui.label(
-                    RichText::new(stream.display_title())
-                        .font(FontId::monospace(14.5))
-                        .strong()
-                        .color(theme.lyric_active),
-                );
-                ui.label(
-                    RichText::new(stream.display_artist())
-                        .font(FontId::monospace(11.5))
-                        .color(theme.text_secondary),
-                );
-            } else {
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new("Nothing playing")
-                        .font(FontId::monospace(13.0))
-                        .color(theme.text_muted),
-                );
-            }
+    // Optional Top Center Header: Song Title + Artist only (hidden by default for clean canvas)
+    if appearance.cli_show_header_title {
+        let header_rect = Rect::from_min_max(full_rect.min, pos2(full_rect.max.x, body_top));
+        ui.allocate_new_ui(UiBuilder::new().max_rect(header_rect), |ui| {
+            ui.vertical_centered(|ui| {
+                ui.add_space(12.0);
+                if let Some(track) = player.current_track() {
+                    ui.label(
+                        RichText::new(track.display_title())
+                            .font(FontId::monospace(14.5))
+                            .strong()
+                            .color(theme.lyric_active),
+                    );
+                    ui.label(
+                        RichText::new(track.display_artist())
+                            .font(FontId::monospace(11.5))
+                            .color(theme.text_secondary),
+                    );
+                } else if let Some(ref stream) = player.active_stream_track {
+                    ui.label(
+                        RichText::new(stream.display_title())
+                            .font(FontId::monospace(14.5))
+                            .strong()
+                            .color(theme.lyric_active),
+                    );
+                    ui.label(
+                        RichText::new(stream.display_artist())
+                            .font(FontId::monospace(11.5))
+                            .color(theme.text_secondary),
+                    );
+                } else {
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new("Nothing playing")
+                            .font(FontId::monospace(13.0))
+                            .color(theme.text_muted),
+                    );
+                }
+            });
         });
-    });
+    }
 
     // Center Lyrics / Track Fallback spanning 100% viewport width so 50% center aligns under song title.
     let center_rect = Rect::from_min_max(
@@ -849,6 +917,29 @@ pub fn render_cli_mode(
             &mut action,
         );
     });
+
+    if state.show_quick_settings
+        && state.quick_style_tab == QuickStyleTab::Backdrop
+        && appearance.overlay_enabled
+    {
+        render_overlay_edit_handles(ui, full_rect, theme, appearance, overlay_art, &mut action);
+    }
+
+    // Subtle low-opacity 1px hairline above bottom command prompt strip
+    let prompt_line_y = (full_rect.max.y - 44.0).max(body_top + 4.0);
+    let prompt_sep = Color32::from_rgba_unmultiplied(
+        theme.border_frame.r(),
+        theme.border_frame.g(),
+        theme.border_frame.b(),
+        120,
+    );
+    ui.painter().line_segment(
+        [
+            pos2(full_rect.min.x + 16.0, prompt_line_y),
+            pos2(full_rect.max.x - 16.0, prompt_line_y),
+        ],
+        Stroke::new(1.0_f32, prompt_sep),
+    );
 
     // Bottom Strip above player bar (scrollable output panel + command bar + right buttons)
     let bottom_rect = Rect::from_min_max(
@@ -916,7 +1007,7 @@ pub fn render_cli_mode(
 
                     let (theme_rect, theme_resp) =
                         ui.allocate_exact_size(vec2(28.0, 26.0), Sense::click());
-                    let theme_bg = if theme_resp.hovered() {
+                    let theme_bg = if state.show_quick_settings || theme_resp.hovered() {
                         theme.accent
                     } else {
                         theme.accent_muted
@@ -928,17 +1019,14 @@ pub fn render_cli_mode(
                     );
                     paint_icon(
                         ui.painter(),
-                        Icon::Palette,
+                        Icon::Sliders,
                         Rect::from_center_size(theme_rect.center(), vec2(14.0, 14.0)),
-                        theme.accent_text,
+                        contrast_text_for(theme_bg),
                     );
                     if theme_resp.hovered() {
                         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                     }
-                    if theme_resp
-                        .on_hover_text("Quick Appearance, Wallpaper & Colors")
-                        .clicked()
-                    {
+                    if theme_resp.on_hover_text("Style & Backdrop").clicked() {
                         state.show_quick_settings = !state.show_quick_settings;
                     }
 
@@ -974,42 +1062,605 @@ pub fn render_cli_mode(
     action
 }
 
-fn color_override_row(
+struct QuickPalettePreset {
+    name: &'static str,
+    swatch: Color32,
+    theme_name: Option<&'static str>,
+    overrides: Option<TerminalColorOverrides>,
+}
+
+const QUICK_PALETTE_PRESETS: [QuickPalettePreset; 5] = [
+    QuickPalettePreset {
+        name: "Crimson",
+        swatch: Color32::from_rgb(176, 52, 56),
+        theme_name: Some("Crimson Terminal"),
+        overrides: None,
+    },
+    QuickPalettePreset {
+        name: "Slate Blue",
+        swatch: Color32::from_rgb(78, 122, 168),
+        theme_name: Some("Slate Blue Terminal"),
+        overrides: None,
+    },
+    QuickPalettePreset {
+        name: "Amber",
+        swatch: Color32::from_rgb(212, 152, 62),
+        theme_name: None,
+        overrides: Some(TerminalColorOverrides {
+            canvas_bg: Some([34, 26, 16]),
+            player_bar_bg: Some([28, 21, 13]),
+            accent: Some([212, 152, 62]),
+            border: Some([92, 68, 36]),
+            text_primary: Some([245, 236, 222]),
+        }),
+    },
+    QuickPalettePreset {
+        name: "Obsidian",
+        swatch: Color32::from_rgb(156, 163, 175),
+        theme_name: None,
+        overrides: Some(TerminalColorOverrides {
+            canvas_bg: Some([12, 13, 16]),
+            player_bar_bg: Some([16, 17, 21]),
+            accent: Some([156, 163, 175]),
+            border: Some([46, 49, 58]),
+            text_primary: Some([238, 240, 244]),
+        }),
+    },
+    QuickPalettePreset {
+        name: "Emerald",
+        swatch: Color32::from_rgb(52, 168, 118),
+        theme_name: None,
+        overrides: Some(TerminalColorOverrides {
+            canvas_bg: Some([16, 30, 24]),
+            player_bar_bg: Some([13, 25, 20]),
+            accent: Some([52, 168, 118]),
+            border: Some([38, 78, 60]),
+            text_primary: Some([228, 245, 236]),
+        }),
+    },
+];
+
+fn apply_quick_palette_preset(
+    preset: &QuickPalettePreset,
+    appearance: &mut AppearanceSettings,
+    action: &mut CliModeAction,
+) {
+    if let Some(theme_name) = preset.theme_name {
+        appearance.terminal_colors = TerminalColorOverrides::default();
+        action.switch_theme = Some(theme_name.to_string());
+        action.colors_changed = true;
+    } else if let Some(ref ovr) = preset.overrides {
+        appearance.terminal_colors = ovr.clone();
+        action.colors_changed = true;
+    }
+}
+
+fn is_quick_palette_preset_active(
+    preset: &QuickPalettePreset,
+    theme: &Theme,
+    appearance: &AppearanceSettings,
+) -> bool {
+    if let Some(theme_name) = preset.theme_name {
+        theme.name == theme_name && appearance.terminal_colors.is_empty()
+    } else if let Some(ref ovr) = preset.overrides {
+        &appearance.terminal_colors == ovr
+    } else {
+        false
+    }
+}
+
+fn popover_surface_color(theme: &Theme) -> Color32 {
+    Color32::from_rgba_unmultiplied(
+        theme.bg_surface.r().clamp(14, 24),
+        theme.bg_surface.g().clamp(14, 24),
+        theme.bg_surface.b().clamp(16, 28),
+        244,
+    )
+}
+
+fn recessed_card(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
+    egui::Frame::none()
+        .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 9))
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 18)))
+        .rounding(Rounding::same(3.0))
+        .inner_margin(Margin::same(10.0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add_contents(ui);
+        });
+}
+
+fn render_overlay_edit_handles(
+    ui: &mut Ui,
+    canvas_rect: Rect,
+    theme: &Theme,
+    appearance: &mut AppearanceSettings,
+    overlay_art: &OverlayArtState,
+    action: &mut CliModeAction,
+) {
+    let Some(img_size) = overlay_art.size() else {
+        return;
+    };
+    let (pos_x, pos_y) = appearance.resolved_overlay_pos();
+    let overlay_rect = compute_overlay_rect(
+        canvas_rect,
+        img_size,
+        appearance.overlay_scale,
+        pos_x,
+        pos_y,
+    );
+
+    let move_resp = ui.interact(
+        overlay_rect,
+        ui.id().with("cli_overlay_move"),
+        Sense::click_and_drag(),
+    );
+    let grip_hit_rect = Rect::from_min_size(
+        pos2(
+            (overlay_rect.max.x - 16.0).max(overlay_rect.min.x),
+            overlay_rect.min.y,
+        ),
+        vec2(
+            16.0_f32.min(overlay_rect.width()),
+            16.0_f32.min(overlay_rect.height()),
+        ),
+    );
+    let resize_resp = ui.interact(
+        grip_hit_rect,
+        ui.id().with("cli_overlay_resize"),
+        Sense::click_and_drag(),
+    );
+
+    if resize_resp.dragged() {
+        let delta = resize_resp.drag_delta();
+        let denom = (canvas_rect.height().max(300.0) * 0.55).max(1.0);
+        appearance.overlay_scale =
+            (appearance.overlay_scale + (delta.x - delta.y) / denom).clamp(0.25, 2.0);
+        ui.ctx().set_cursor_icon(CursorIcon::ResizeNeSw);
+        ui.ctx().request_repaint();
+    } else if move_resp.dragged() {
+        let (nx, ny) = apply_overlay_drag_delta(
+            canvas_rect,
+            img_size,
+            appearance.overlay_scale,
+            (pos_x, pos_y),
+            move_resp.drag_delta(),
+        );
+        appearance.overlay_pos_x = Some(nx);
+        appearance.overlay_pos_y = Some(ny);
+        ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+        ui.ctx().request_repaint();
+    } else if resize_resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::ResizeNeSw);
+    } else if move_resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::Grab);
+    }
+
+    if move_resp.drag_stopped() || resize_resp.drag_stopped() {
+        action.config_changed = true;
+    }
+
+    let (cur_x, cur_y) = appearance.resolved_overlay_pos();
+    let draw_rect = compute_overlay_rect(
+        canvas_rect,
+        img_size,
+        appearance.overlay_scale,
+        cur_x,
+        cur_y,
+    );
+    let painter = ui.painter_at(canvas_rect);
+    let frame_color = if move_resp.dragged() || resize_resp.dragged() {
+        theme.accent
+    } else {
+        Color32::from_rgba_unmultiplied(theme.accent.r(), theme.accent.g(), theme.accent.b(), 190)
+    };
+    paint_dashed_rect(&painter, draw_rect, Stroke::new(1.0_f32, frame_color));
+
+    let grip_visual = Rect::from_min_size(
+        pos2(
+            (draw_rect.max.x - 10.0).max(draw_rect.min.x),
+            draw_rect.min.y + 2.0,
+        ),
+        vec2(8.0, 8.0),
+    );
+    let grip_bg = if resize_resp.hovered() || resize_resp.dragged() {
+        theme.accent
+    } else {
+        Color32::from_rgb(244, 244, 246)
+    };
+    painter.rect(
+        grip_visual,
+        Rounding::same(2.0),
+        grip_bg,
+        Stroke::new(1.0_f32, Color32::from_rgb(14, 14, 18)),
+    );
+}
+
+fn compact_segmented_opt<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    options: &[(&str, T)],
+    current: Option<T>,
+    total_width: f32,
+    theme: &Theme,
+) -> Option<T> {
+    let mut picked = None;
+    egui::Frame::none()
+        .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 10))
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 18)))
+        .rounding(Rounding::same(3.0))
+        .inner_margin(Margin::same(2.0))
+        .show(ui, |ui| {
+            ui.set_width((total_width - 6.0).max(60.0));
+            ui.spacing_mut().item_spacing = vec2(2.0, 0.0);
+            let count = options.len().max(1) as f32;
+            let seg_w = ((ui.available_width() - 2.0 * (count - 1.0)) / count).max(24.0);
+            ui.horizontal(|ui| {
+                for (label, val) in options {
+                    let selected = current == Some(*val);
+                    let (rect, resp) = ui.allocate_exact_size(vec2(seg_w, 22.0), Sense::click());
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    let bg = if selected {
+                        theme.accent_muted
+                    } else if resp.hovered() {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 16)
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    if bg != Color32::TRANSPARENT {
+                        ui.painter().rect_filled(rect, Rounding::same(2.0), bg);
+                    }
+                    let fg = if selected {
+                        contrast_text_for(bg)
+                    } else if resp.hovered() {
+                        Color32::from_rgb(244, 244, 246)
+                    } else {
+                        Color32::from_rgb(168, 170, 178)
+                    };
+                    ui.painter().text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        label,
+                        FontId::proportional(11.0),
+                        fg,
+                    );
+                    if resp.clicked() && !selected {
+                        picked = Some(*val);
+                    }
+                }
+            });
+        });
+    picked
+}
+
+fn compact_segmented<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    options: &[(&str, T)],
+    current: &mut T,
+    total_width: f32,
+    theme: &Theme,
+) -> bool {
+    if let Some(next) = compact_segmented_opt(ui, options, Some(*current), total_width, theme) {
+        *current = next;
+        true
+    } else {
+        false
+    }
+}
+
+fn thin_slider(
+    ui: &mut Ui,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    step: f32,
+    width: f32,
+    theme: &Theme,
+) -> bool {
+    let mut changed = false;
+    let min_v = *range.start();
+    let max_v = *range.end();
+    let span = (max_v - min_v).max(f32::EPSILON);
+
+    let (rect, resp) = ui.allocate_exact_size(vec2(width.max(40.0), 18.0), Sense::click_and_drag());
+    let hovered = resp.hovered();
+    let dragged = resp.dragged();
+    if hovered || dragged {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+
+    if dragged || resp.clicked() {
+        if let Some(pointer) = resp.interact_pointer_pos() {
+            let ratio = ((pointer.x - rect.min.x) / rect.width().max(1.0)).clamp(0.0, 1.0);
+            let mut next = min_v + ratio * span;
+            if step > 0.0 {
+                next = (next / step).round() * step;
+            }
+            next = next.clamp(min_v, max_v);
+            if (next - *value).abs() > 1e-4 {
+                *value = next;
+                changed = true;
+            }
+        }
+    }
+
+    let bar_h = if hovered || dragged { 4.0 } else { 3.0 };
+    let bar_rect = Rect::from_center_size(rect.center(), vec2(rect.width(), bar_h));
+    let rounding = Rounding::same(bar_h * 0.5);
+    let progress = ((*value - min_v) / span).clamp(0.0, 1.0);
+    let fill_w = bar_rect.width() * progress;
+
+    ui.painter().rect_filled(
+        bar_rect,
+        rounding,
+        Color32::from_rgba_unmultiplied(255, 255, 255, 28),
+    );
+    if fill_w > 0.0 {
+        let fill_rect = Rect::from_min_size(bar_rect.min, vec2(fill_w, bar_h));
+        ui.painter().rect_filled(fill_rect, rounding, theme.accent);
+    }
+
+    let knob_pos = pos2(bar_rect.min.x + fill_w, bar_rect.center().y);
+    let knob_r = if dragged { 5.5 } else { 4.5 };
+    ui.painter()
+        .circle_filled(knob_pos, knob_r, Color32::from_rgb(244, 244, 246));
+    ui.painter()
+        .circle_stroke(knob_pos, knob_r, Stroke::new(1.0_f32, Color32::from_rgb(14, 14, 18)));
+
+    changed
+}
+
+fn compact_action_button(
     ui: &mut Ui,
     label: &str,
-    slot: &mut Option<[u8; 3]>,
-    fallback: Color32,
+    filled: bool,
+    theme: &Theme,
+) -> egui::Response {
+    let font = FontId::proportional(11.0);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font.clone(), Color32::WHITE);
+    let size = vec2(galley.size().x + 14.0, 22.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let bg = if filled {
+        if resp.hovered() {
+            theme.accent
+        } else {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 24)
+        }
+    } else if resp.hovered() {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 16)
+    } else {
+        Color32::TRANSPARENT
+    };
+    let fg = if filled && resp.hovered() {
+        contrast_text_for(bg)
+    } else if filled || resp.hovered() {
+        Color32::from_rgb(240, 240, 244)
+    } else {
+        Color32::from_rgb(165, 168, 176)
+    };
+    if bg != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, Rounding::same(3.0), bg);
+    }
+    if filled && !resp.hovered() {
+        ui.painter().rect_stroke(
+            rect,
+            Rounding::same(3.0),
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 26)),
+        );
+    }
+    ui.painter()
+        .text(rect.center(), egui::Align2::CENTER_CENTER, label, font, fg);
+    resp
+}
+
+fn file_picker_row(
+    ui: &mut Ui,
+    path: &mut Option<PathBuf>,
+    enabled: &mut bool,
+    filter_exts: &[&str],
     theme: &Theme,
 ) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(label)
-                .font(FontId::monospace(11.0))
-                .color(theme.text_secondary),
+        ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
+        let btn_reserve = if path.is_some() { 104.0 } else { 58.0 };
+        let label_w = (ui.available_width() - btn_reserve).max(70.0);
+        let (display_name, is_set) = match path.as_ref() {
+            Some(p) => (
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| p.display().to_string()),
+                true,
+            ),
+            None => ("No image selected".to_string(), false),
+        };
+        ui.allocate_ui_with_layout(
+            vec2(label_w, 22.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                let lbl = ui.add(
+                    egui::Label::new(
+                        RichText::new(&display_name)
+                            .font(FontId::monospace(10.5))
+                            .color(if is_set {
+                                Color32::from_rgb(225, 227, 234)
+                            } else {
+                                Color32::from_rgb(138, 142, 152)
+                            }),
+                    )
+                    .truncate(),
+                );
+                if let Some(p) = path.as_ref() {
+                    lbl.on_hover_text(p.display().to_string());
+                }
+            },
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let mut rgb = slot.unwrap_or([fallback.r(), fallback.g(), fallback.b()]);
-            if ui.color_edit_button_srgb(&mut rgb).changed() {
-                *slot = Some(rgb);
+            if path.is_some() && compact_action_button(ui, "Clear", false, theme).clicked() {
+                *path = None;
                 changed = true;
             }
-            if slot.is_some()
-                && ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new("x")
-                                .font(FontId::monospace(10.0))
-                                .color(theme.text_muted),
-                        )
-                        .frame(false),
-                    )
-                    .on_hover_text("Reset color")
-                    .clicked()
-            {
-                *slot = None;
+            if compact_action_button(ui, "Browse", true, theme).clicked() {
+                if let Some(p) = rfd::FileDialog::new()
+                    .add_filter("Images", filter_exts)
+                    .pick_file()
+                {
+                    *path = Some(p);
+                    *enabled = true;
+                    changed = true;
+                }
+            }
+        });
+    });
+    changed
+}
+
+fn color_swatch_tile(
+    ui: &mut Ui,
+    id_salt: &str,
+    label: &str,
+    slot: &mut Option<[u8; 3]>,
+    fallback: Color32,
+    width: f32,
+    theme: &Theme,
+) -> bool {
+    let mut changed = false;
+    let rgb = slot.unwrap_or([fallback.r(), fallback.g(), fallback.b()]);
+    let chip_color = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, 28.0), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+
+    let popup_id = ui.make_persistent_id(id_salt);
+    let is_open = ui.memory(|m| m.is_popup_open(popup_id));
+    let tile_bg = if is_open || resp.hovered() {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 16)
+    } else {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 6)
+    };
+    let tile_stroke = if is_open {
+        Stroke::new(1.0_f32, theme.accent)
+    } else {
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 18))
+    };
+    ui.painter().rect(rect, Rounding::same(3.0), tile_bg, tile_stroke);
+
+    let chip_rect = Rect::from_min_size(
+        pos2(rect.min.x + 6.0, rect.center().y - 9.0),
+        vec2(18.0, 18.0),
+    );
+    ui.painter().rect_filled(chip_rect, Rounding::same(3.0), chip_color);
+    ui.painter().rect_stroke(
+        chip_rect,
+        Rounding::same(3.0),
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 65)),
+    );
+
+    let text_color = if slot.is_some() {
+        Color32::from_rgb(244, 244, 246)
+    } else {
+        Color32::from_rgb(196, 198, 206)
+    };
+    ui.painter().text(
+        pos2(chip_rect.max.x + 8.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(11.0),
+        text_color,
+    );
+
+    if resp.clicked() {
+        ui.memory_mut(|m| m.toggle_popup(popup_id));
+    }
+    if resp.secondary_clicked() && slot.is_some() {
+        *slot = None;
+        changed = true;
+    }
+
+    let tip = if slot.is_some() {
+        format!(
+            "{label}: #{:02X}{:02X}{:02X} (right-click to reset)",
+            rgb[0], rgb[1], rgb[2]
+        )
+    } else {
+        format!("{label}: theme default")
+    };
+    let resp = resp.on_hover_text(tip);
+
+    egui::popup_below_widget(
+        ui,
+        popup_id,
+        &resp,
+        egui::PopupCloseBehavior::CloseOnClickOutside,
+        |ui| {
+            ui.set_min_width(196.0);
+            let mut col = chip_color;
+            if egui::color_picker::color_picker_color32(
+                ui,
+                &mut col,
+                egui::color_picker::Alpha::Opaque,
+            ) {
+                *slot = Some([col.r(), col.g(), col.b()]);
                 changed = true;
             }
+        },
+    );
+
+    changed
+}
+
+#[derive(Clone, Copy)]
+enum SliderUnit {
+    Percent,
+    Scale,
+    Points,
+}
+
+fn slider_row(
+    ui: &mut Ui,
+    label: &str,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    step: f32,
+    unit: SliderUnit,
+    theme: &Theme,
+) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
+        ui.allocate_ui_with_layout(
+            vec2(52.0, 18.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.label(
+                    RichText::new(label)
+                        .font(FontId::proportional(11.5))
+                        .color(Color32::from_rgb(186, 188, 198)),
+                );
+            },
+        );
+        let slider_w = (ui.available_width() - 46.0).max(60.0);
+        if thin_slider(ui, value, range, step, slider_w, theme) {
+            changed = true;
+        }
+        let val_text = match unit {
+            SliderUnit::Percent => format!("{:.0}%", *value * 100.0),
+            SliderUnit::Scale => format!("{:.2}x", *value),
+            SliderUnit::Points => format!("{:.0} pt", *value),
+        };
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(
+                RichText::new(val_text)
+                    .font(FontId::monospace(10.5))
+                    .color(Color32::from_rgb(232, 234, 240)),
+            );
         });
     });
     changed
@@ -1024,206 +1675,583 @@ fn render_cli_quick_settings_popover(
     state: &mut CliModeState,
     action: &mut CliModeAction,
 ) {
-    let width = 300.0_f32.min((canvas_rect.width() - 24.0).max(200.0));
-    let height = 540.0_f32.min((canvas_rect.height() - 64.0).max(200.0));
-    let pop_rect = Rect::from_min_size(
-        pos2(canvas_rect.max.x - width - 16.0, canvas_rect.max.y - height - 48.0),
-        vec2(width, height),
-    );
-    let _ = ui.allocate_rect(pop_rect, Sense::click());
+    let pop_w = 312.0_f32.min((canvas_rect.width() - 24.0).max(240.0));
+    let max_pop_h = (canvas_rect.height() - 72.0).max(180.0);
+    let anchor_pos = pos2(canvas_rect.max.x - 16.0, canvas_rect.max.y - 52.0);
+    let surface_bg = popover_surface_color(theme);
 
-    let bg = Color32::from_rgba_unmultiplied(
-        theme.bg_surface.r(),
-        theme.bg_surface.g(),
-        theme.bg_surface.b(),
-        242,
-    );
-    ui.painter().rect(
-        pop_rect,
-        Rounding::same(theme.card_rounding.max(4.0)),
-        bg,
-        Stroke::new(1.0_f32, theme.border_frame),
-    );
+    egui::Area::new(egui::Id::new("cli_quick_settings_popover"))
+        .order(egui::Order::Middle)
+        .interactable(true)
+        .pivot(egui::Align2::RIGHT_BOTTOM)
+        .fixed_pos(anchor_pos)
+        .show(ui.ctx(), |ui| {
+            let frame = egui::Frame::none()
+                .fill(surface_bg)
+                .stroke(Stroke::new(
+                    1.0_f32,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 28),
+                ))
+                .rounding(Rounding::same(3.0))
+                .inner_margin(Margin::same(14.0))
+                .shadow(egui::epaint::Shadow {
+                    offset: vec2(0.0, 6.0),
+                    blur: 20.0,
+                    spread: 0.0,
+                    color: Color32::from_black_alpha(150),
+                });
+            frame.show(ui, |ui| {
+                ui.set_width(pop_w);
+                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
 
-    let inner = pop_rect.shrink(10.0);
-    ui.allocate_new_ui(UiBuilder::new().max_rect(inner), |ui| {
-        ui.set_clip_rect(inner);
+                // Clean Header: Title left, Full Settings ghost link + vector Close right
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Style")
+                            .font(FontId::proportional(13.0))
+                            .strong()
+                            .color(Color32::from_rgb(244, 244, 246)),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
+                        let (close_rect, close_resp) =
+                            ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
+                        if close_resp.hovered() {
+                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                            ui.painter().rect_filled(
+                                close_rect,
+                                Rounding::same(3.0),
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 18),
+                            );
+                        }
+                        paint_icon(
+                            ui.painter(),
+                            Icon::Close,
+                            Rect::from_center_size(close_rect.center(), vec2(12.0, 12.0)),
+                            if close_resp.hovered() {
+                                Color32::from_rgb(244, 244, 246)
+                            } else {
+                                Color32::from_rgb(160, 164, 174)
+                            },
+                        );
+                        if close_resp.clicked() {
+                            state.show_quick_settings = false;
+                        }
+
+                        if compact_action_button(ui, "Full Settings", false, theme).clicked() {
+                            state.show_quick_settings = false;
+                            action.open_theme_settings = true;
+                        }
+                    });
+                });
+
+                // 1px Hairline Divider
+                let (div_rect, _) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+                ui.painter().rect_filled(
+                    div_rect,
+                    Rounding::ZERO,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 20),
+                );
+                ui.add_space(2.0);
+
+                // 3-Tab Segmented Bar
+                compact_segmented(
+                    ui,
+                    &[
+                        ("Backdrop", QuickStyleTab::Backdrop),
+                        ("Palette", QuickStyleTab::Palette),
+                        ("Layout", QuickStyleTab::Layout),
+                    ],
+                    &mut state.quick_style_tab,
+                    pop_w,
+                    theme,
+                );
+                ui.add_space(4.0);
+
+                ScrollArea::vertical()
+                    .id_salt("cli_quick_settings_scroll")
+                    .max_height((max_pop_h - 92.0).max(120.0))
+                    .auto_shrink([false, true])
+                    .scroll_bar_visibility(
+                        egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+                    )
+                    .show(ui, |ui| {
+                        ui.set_width(pop_w);
+                        ui.spacing_mut().item_spacing = vec2(6.0, 8.0);
+
+                        match state.quick_style_tab {
+                            QuickStyleTab::Backdrop => {
+                                render_quick_tab_backdrop(ui, appearance, theme, action);
+                            }
+                            QuickStyleTab::Palette => {
+                                render_quick_tab_palette(
+                                    ui,
+                                    theme,
+                                    appearance,
+                                    lyrics_cfg,
+                                    action,
+                                );
+                            }
+                            QuickStyleTab::Layout => {
+                                render_quick_tab_layout(ui, theme, appearance, lyrics_cfg, state, action);
+                            }
+                        }
+                    });
+            });
+        });
+}
+
+fn render_quick_tab_backdrop(
+    ui: &mut Ui,
+    appearance: &mut AppearanceSettings,
+    theme: &Theme,
+    action: &mut CliModeAction,
+) {
+    recessed_card(ui, |ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 8.0);
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new("QUICK STYLE & WALLPAPER")
-                    .font(FontId::monospace(11.0))
+                RichText::new("Wallpaper")
+                    .font(FontId::proportional(12.0))
                     .strong()
-                    .color(theme.text_primary),
+                    .color(Color32::from_rgb(240, 240, 244)),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new("x")
-                                .font(FontId::monospace(11.5))
-                                .color(theme.text_muted),
-                        )
-                        .frame(false),
-                    )
-                    .clicked()
-                {
-                    state.show_quick_settings = false;
+                if pill_toggle_switch(ui, &mut appearance.cli_wallpaper_enabled, theme).changed() {
+                    action.config_changed = true;
                 }
             });
         });
-        ui.add_space(4.0);
 
-        ScrollArea::vertical()
-            .id_salt("cli_quick_settings_scroll")
-            .auto_shrink([false, false])
-            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
-
+        if appearance.cli_wallpaper_enabled {
+            if file_picker_row(
+                ui,
+                &mut appearance.cli_wallpaper_path,
+                &mut appearance.cli_wallpaper_enabled,
+                &["png", "jpg", "jpeg", "webp"],
+                theme,
+            ) {
+                action.config_changed = true;
+            }
+            ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("BACKGROUND WALLPAPER (FULL-SCREEN)")
-                        .font(FontId::monospace(10.0))
-                        .color(theme.accent),
+                    RichText::new("Fit")
+                        .font(FontId::proportional(11.5))
+                        .color(Color32::from_rgb(186, 188, 198)),
                 );
-                if ui
-                    .checkbox(&mut appearance.cli_wallpaper_enabled, "Enable wallpaper")
-                    .changed()
-                {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let seg_w = (ui.available_width() - 8.0).clamp(110.0, 176.0);
+                    if compact_segmented(
+                        ui,
+                        &[
+                            ("Cover", WallpaperFit::Cover),
+                            ("Contain", WallpaperFit::Contain),
+                        ],
+                        &mut appearance.cli_wallpaper_fit,
+                        seg_w,
+                        theme,
+                    ) {
+                        action.config_changed = true;
+                    }
+                });
+            });
+            if slider_row(
+                ui,
+                "Dim",
+                &mut appearance.cli_wallpaper_dim,
+                0.0..=0.90,
+                0.05,
+                SliderUnit::Percent,
+                theme,
+            ) {
+                action.config_changed = true;
+            }
+        }
+    });
+
+    recessed_card(ui, |ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 8.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Overlay PNG")
+                    .font(FontId::proportional(12.0))
+                    .strong()
+                    .color(Color32::from_rgb(240, 240, 244)),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if pill_toggle_switch(ui, &mut appearance.overlay_enabled, theme).changed() {
                     action.config_changed = true;
-                }
-                ui.horizontal(|ui| {
-                    if ui.small_button("Choose...").clicked() {
-                        if let Some(p) = rfd::FileDialog::new()
-                            .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
-                            .pick_file()
-                        {
-                            appearance.cli_wallpaper_path = Some(p);
-                            appearance.cli_wallpaper_enabled = true;
-                            action.config_changed = true;
-                        }
-                    }
-                    if appearance.cli_wallpaper_path.is_some() && ui.small_button("Clear").clicked()
-                    {
-                        appearance.cli_wallpaper_path = None;
-                        action.config_changed = true;
-                    }
-                    let fit_label = appearance.cli_wallpaper_fit.as_str();
-                    if ui.small_button(format!("Fit: {fit_label}")).clicked() {
-                        appearance.cli_wallpaper_fit = match appearance.cli_wallpaper_fit {
-                            WallpaperFit::Cover => WallpaperFit::Contain,
-                            WallpaperFit::Contain => WallpaperFit::Cover,
-                        };
-                        action.config_changed = true;
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Dim").font(FontId::monospace(10.5)).color(theme.text_secondary));
-                    if ui
-                        .add(
-                            egui::Slider::new(&mut appearance.cli_wallpaper_dim, 0.0..=0.90)
-                                .step_by(0.05)
-                                .show_value(false),
-                        )
-                        .changed()
-                    {
-                        action.config_changed = true;
-                    }
-                    ui.label(
-                        RichText::new(format!("{:.0}%", appearance.cli_wallpaper_dim * 100.0))
-                            .font(FontId::monospace(10.5))
-                            .color(theme.text_primary),
-                    );
-                });
-
-                ui.separator();
-                ui.label(
-                    RichText::new("CHARACTER OVERLAY (CORNER PNG)")
-                        .font(FontId::monospace(10.0))
-                        .color(theme.accent),
-                );
-                if ui
-                    .checkbox(&mut appearance.overlay_enabled, "Enable overlay PNG")
-                    .changed()
-                {
-                    action.config_changed = true;
-                }
-                ui.horizontal(|ui| {
-                    if ui.small_button("Choose PNG...").clicked() {
-                        if let Some(p) = rfd::FileDialog::new()
-                            .add_filter("Images", &["png", "webp", "jpg", "jpeg"])
-                            .pick_file()
-                        {
-                            appearance.overlay_image_path = Some(p);
-                            appearance.overlay_enabled = true;
-                            action.config_changed = true;
-                        }
-                    }
-                    if appearance.overlay_image_path.is_some() && ui.small_button("Clear").clicked()
-                    {
-                        appearance.overlay_image_path = None;
-                        action.config_changed = true;
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Opacity").font(FontId::monospace(10.5)).color(theme.text_secondary));
-                    if ui
-                        .add(
-                            egui::Slider::new(&mut appearance.overlay_opacity, 0.10..=1.0)
-                                .step_by(0.05)
-                                .show_value(false),
-                        )
-                        .changed()
-                    {
-                        action.config_changed = true;
-                    }
-                    ui.label(
-                        RichText::new(format!("{:.0}%", appearance.overlay_opacity * 100.0))
-                            .font(FontId::monospace(10.5))
-                            .color(theme.text_primary),
-                    );
-                });
-
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("TERMINAL COLORS")
-                            .font(FontId::monospace(10.0))
-                            .color(theme.accent),
-                    );
-                    if !appearance.terminal_colors.is_empty() && ui.small_button("Reset").clicked() {
-                        appearance.terminal_colors = Default::default();
-                        action.colors_changed = true;
-                    }
-                });
-                action.colors_changed |= color_override_row(ui, "Canvas", &mut appearance.terminal_colors.canvas_bg, theme.bg_cli_canvas, theme);
-                action.colors_changed |= color_override_row(ui, "Player bar", &mut appearance.terminal_colors.player_bar_bg, theme.bg_player_bar, theme);
-                action.colors_changed |= color_override_row(ui, "Accent", &mut appearance.terminal_colors.accent, theme.accent, theme);
-                action.colors_changed |= color_override_row(ui, "Border", &mut appearance.terminal_colors.border, theme.border_frame, theme);
-                action.colors_changed |= color_override_row(ui, "Text", &mut appearance.terminal_colors.text_primary, theme.text_primary, theme);
-
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("LYRICS COLORS")
-                            .font(FontId::monospace(10.0))
-                            .color(theme.accent),
-                    );
-                    if !lyrics_cfg.lyrics_colors.is_empty() && ui.small_button("Reset").clicked() {
-                        lyrics_cfg.lyrics_colors = Default::default();
-                        action.colors_changed = true;
-                    }
-                });
-                action.colors_changed |= color_override_row(ui, "Active", &mut lyrics_cfg.lyrics_colors.active_color, theme.lyric_active, theme);
-                let default_up = theme.lyric_upcoming.unwrap_or(theme.lyric_near);
-                action.colors_changed |= color_override_row(ui, "Upcoming", &mut lyrics_cfg.lyrics_colors.upcoming_color, default_up, theme);
-                action.colors_changed |= color_override_row(ui, "Inactive", &mut lyrics_cfg.lyrics_colors.inactive_color, theme.lyric_near, theme);
-
-                ui.add_space(4.0);
-                if ui.button("Full Settings...").clicked() {
-                    state.show_quick_settings = false;
-                    action.open_theme_settings = true;
                 }
             });
+        });
+
+        if appearance.overlay_enabled {
+            if file_picker_row(
+                ui,
+                &mut appearance.overlay_image_path,
+                &mut appearance.overlay_enabled,
+                &["png", "webp", "jpg", "jpeg"],
+                theme,
+            ) {
+                action.config_changed = true;
+            }
+            if slider_row(
+                ui,
+                "Opacity",
+                &mut appearance.overlay_opacity,
+                0.10..=1.0,
+                0.05,
+                SliderUnit::Percent,
+                theme,
+            ) {
+                action.config_changed = true;
+            }
+            if slider_row(
+                ui,
+                "Scale",
+                &mut appearance.overlay_scale,
+                0.25..=2.0,
+                0.05,
+                SliderUnit::Scale,
+                theme,
+            ) {
+                action.config_changed = true;
+            }
+            let matched_snap = appearance.matched_overlay_snap();
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Anchor")
+                        .font(FontId::proportional(11.5))
+                        .color(Color32::from_rgb(186, 188, 198)),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let seg_w = (ui.available_width() - 8.0).clamp(150.0, 196.0);
+                    if let Some(snapped) = compact_segmented_opt(
+                        ui,
+                        &[
+                            ("Left", OverlayAnchor::BottomLeft),
+                            ("Center", OverlayAnchor::Center),
+                            ("Right", OverlayAnchor::BottomRight),
+                        ],
+                        matched_snap,
+                        seg_w,
+                        theme,
+                    ) {
+                        let (sx, sy) = snapped.default_normalized_pos();
+                        appearance.overlay_anchor = snapped;
+                        appearance.overlay_pos_x = Some(sx);
+                        appearance.overlay_pos_y = Some(sy);
+                        action.config_changed = true;
+                    }
+                });
+            });
+            let hint_text = if matched_snap.is_none() {
+                "Custom position · drag image to move · corner to resize"
+            } else {
+                "Drag image on canvas to move · corner to resize"
+            };
+            ui.label(
+                RichText::new(hint_text)
+                    .font(FontId::proportional(10.5))
+                    .color(Color32::from_rgb(142, 145, 158)),
+            );
+        }
+    });
+}
+
+fn render_quick_tab_palette(
+    ui: &mut Ui,
+    theme: &Theme,
+    appearance: &mut AppearanceSettings,
+    lyrics_cfg: &mut LyricsSettings,
+    action: &mut CliModeAction,
+) {
+    recessed_card(ui, |ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 8.0);
+        ui.label(
+            RichText::new("PRESETS")
+                .font(FontId::proportional(10.0))
+                .strong()
+                .color(Color32::from_rgb(154, 158, 168)),
+        );
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = vec2(10.0, 0.0);
+            for preset in &QUICK_PALETTE_PRESETS {
+                let is_active = is_quick_palette_preset_active(preset, theme, appearance);
+                let (rect, resp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+                if is_active {
+                    ui.painter().rect_stroke(
+                        rect,
+                        Rounding::same(4.0),
+                        Stroke::new(1.5_f32, Color32::from_rgb(244, 244, 246)),
+                    );
+                } else if resp.hovered() {
+                    ui.painter().rect_stroke(
+                        rect,
+                        Rounding::same(4.0),
+                        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 90)),
+                    );
+                }
+                let chip = rect.shrink(3.0);
+                ui.painter().rect_filled(chip, Rounding::same(3.0), preset.swatch);
+                if resp.on_hover_text(preset.name).clicked() {
+                    apply_quick_palette_preset(preset, appearance, action);
+                }
+            }
+        });
+    });
+
+    recessed_card(ui, |ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 8.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("TERMINAL")
+                    .font(FontId::proportional(10.0))
+                    .strong()
+                    .color(Color32::from_rgb(154, 158, 168)),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if !appearance.terminal_colors.is_empty()
+                    && compact_action_button(ui, "Reset", false, theme).clicked()
+                {
+                    appearance.terminal_colors = Default::default();
+                    action.colors_changed = true;
+                }
+            });
+        });
+
+        let col_w = ((ui.available_width() - 6.0) * 0.5).max(80.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
+            action.colors_changed |= color_swatch_tile(
+                ui,
+                "cli_swatch_canvas",
+                "Canvas",
+                &mut appearance.terminal_colors.canvas_bg,
+                theme.bg_cli_canvas,
+                col_w,
+                theme,
+            );
+            action.colors_changed |= color_swatch_tile(
+                ui,
+                "cli_swatch_bar",
+                "Bar",
+                &mut appearance.terminal_colors.player_bar_bg,
+                theme.bg_player_bar,
+                col_w,
+                theme,
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
+            action.colors_changed |= color_swatch_tile(
+                ui,
+                "cli_swatch_accent",
+                "Accent",
+                &mut appearance.terminal_colors.accent,
+                theme.accent,
+                col_w,
+                theme,
+            );
+            action.colors_changed |= color_swatch_tile(
+                ui,
+                "cli_swatch_border",
+                "Border",
+                &mut appearance.terminal_colors.border,
+                theme.border_frame,
+                col_w,
+                theme,
+            );
+        });
+        ui.horizontal(|ui| {
+            action.colors_changed |= color_swatch_tile(
+                ui,
+                "cli_swatch_text",
+                "Text",
+                &mut appearance.terminal_colors.text_primary,
+                theme.text_primary,
+                col_w,
+                theme,
+            );
+        });
+    });
+
+    recessed_card(ui, |ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 8.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("LYRICS")
+                    .font(FontId::proportional(10.0))
+                    .strong()
+                    .color(Color32::from_rgb(154, 158, 168)),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if !lyrics_cfg.lyrics_colors.is_empty()
+                    && compact_action_button(ui, "Reset", false, theme).clicked()
+                {
+                    lyrics_cfg.lyrics_colors = Default::default();
+                    action.colors_changed = true;
+                }
+            });
+        });
+
+        let col_w = ((ui.available_width() - 12.0) / 3.0).max(60.0);
+        let default_up = theme.lyric_upcoming.unwrap_or(theme.lyric_near);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
+            action.colors_changed |= color_swatch_tile(
+                ui,
+                "cli_swatch_lyr_active",
+                "Active",
+                &mut lyrics_cfg.lyrics_colors.active_color,
+                theme.lyric_active,
+                col_w,
+                theme,
+            );
+            action.colors_changed |= color_swatch_tile(
+                ui,
+                "cli_swatch_lyr_up",
+                "Upcoming",
+                &mut lyrics_cfg.lyrics_colors.upcoming_color,
+                default_up,
+                col_w,
+                theme,
+            );
+            action.colors_changed |= color_swatch_tile(
+                ui,
+                "cli_swatch_lyr_inactive",
+                "Dimmed",
+                &mut lyrics_cfg.lyrics_colors.inactive_color,
+                theme.lyric_near,
+                col_w,
+                theme,
+            );
+        });
+    });
+}
+
+fn render_quick_tab_layout(
+    ui: &mut Ui,
+    theme: &Theme,
+    appearance: &mut AppearanceSettings,
+    lyrics_cfg: &mut LyricsSettings,
+    state: &mut CliModeState,
+    action: &mut CliModeAction,
+) {
+    recessed_card(ui, |ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 8.0);
+        ui.label(
+            RichText::new("DISPLAY")
+                .font(FontId::proportional(10.0))
+                .strong()
+                .color(Color32::from_rgb(154, 158, 168)),
+        );
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Show song header")
+                    .font(FontId::proportional(11.5))
+                    .color(Color32::from_rgb(225, 227, 234)),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if pill_toggle_switch(ui, &mut appearance.cli_show_header_title, theme).changed() {
+                    action.config_changed = true;
+                }
+            });
+        });
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Show lyrics")
+                    .font(FontId::proportional(11.5))
+                    .color(Color32::from_rgb(225, 227, 234)),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let _ = pill_toggle_switch(ui, &mut state.show_lyrics, theme);
+            });
+        });
+    });
+
+    recessed_card(ui, |ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 8.0);
+        ui.label(
+            RichText::new("LYRICS")
+                .font(FontId::proportional(10.0))
+                .strong()
+                .color(Color32::from_rgb(154, 158, 168)),
+        );
+        if slider_row(
+            ui,
+            "Size",
+            &mut lyrics_cfg.lyrics_font_size,
+            14.0..=28.0,
+            1.0,
+            SliderUnit::Points,
+            theme,
+        ) {
+            action.config_changed = true;
+        }
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Word highlight")
+                    .font(FontId::proportional(11.5))
+                    .color(Color32::from_rgb(225, 227, 234)),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if pill_toggle_switch(ui, &mut lyrics_cfg.word_sync_estimate, theme).changed() {
+                    action.config_changed = true;
+                }
+            });
+        });
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Auto-scroll")
+                    .font(FontId::proportional(11.5))
+                    .color(Color32::from_rgb(225, 227, 234)),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if pill_toggle_switch(ui, &mut lyrics_cfg.synced_autoscroll, theme).changed() {
+                    action.config_changed = true;
+                }
+            });
+        });
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Global offset")
+                    .font(FontId::proportional(11.5))
+                    .color(Color32::from_rgb(225, 227, 234)),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
+                if compact_action_button(ui, "+0.1s", true, theme)
+                    .on_hover_text("Earlier (+100ms)")
+                    .clicked()
+                {
+                    lyrics_cfg.global_lyrics_offset_ms =
+                        (lyrics_cfg.global_lyrics_offset_ms + 100).clamp(-5_000, 5_000);
+                    action.config_changed = true;
+                }
+                let offset_secs = lyrics_cfg.global_lyrics_offset_ms as f64 / 1000.0;
+                if compact_action_button(ui, &format!("{offset_secs:+.2}s"), false, theme)
+                    .on_hover_text("Click to reset global offset to 0")
+                    .clicked()
+                    && lyrics_cfg.global_lyrics_offset_ms != 0
+                {
+                    lyrics_cfg.global_lyrics_offset_ms = 0;
+                    action.config_changed = true;
+                }
+                if compact_action_button(ui, "-0.1s", true, theme)
+                    .on_hover_text("Later (-100ms)")
+                    .clicked()
+                {
+                    lyrics_cfg.global_lyrics_offset_ms =
+                        (lyrics_cfg.global_lyrics_offset_ms - 100).clamp(-5_000, 5_000);
+                    action.config_changed = true;
+                }
+            });
+        });
     });
 }
 
@@ -1353,7 +2381,7 @@ fn flat_ochre_button(
     muted_outline: bool,
 ) -> egui::Response {
     let font = FontId::monospace(12.0);
-    let (fill, text_col, stroke) = if muted_outline {
+    let (fill, stroke) = if muted_outline {
         (
             Color32::from_rgba_unmultiplied(
                 theme.bg_surface.r(),
@@ -1361,14 +2389,22 @@ fn flat_ochre_button(
                 theme.bg_surface.b(),
                 180,
             ),
-            theme.text_primary,
             Stroke::new(1.0_f32, theme.border_frame),
         )
     } else {
-        (theme.accent_muted, theme.accent_text, Stroke::NONE)
+        (theme.accent_muted, Stroke::NONE)
     };
-    let galley = ui.painter().layout_no_wrap(label.to_string(), font, text_col);
-    let size = vec2(galley.size().x + 20.0, 26.0);
+    let text_col = if muted_outline {
+        if theme.supports_cli_mode {
+            contrast_text_for(theme.bg_surface)
+        } else {
+            theme.text_primary
+        }
+    } else {
+        contrast_text_for(fill)
+    };
+    let measure = ui.painter().layout_no_wrap(label.to_string(), font.clone(), text_col);
+    let size = vec2(measure.size().x + 20.0, 26.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
 
     if resp.hovered() {
@@ -1381,6 +2417,12 @@ fn flat_ochre_button(
     } else {
         fill
     };
+    let final_text_col = if muted_outline {
+        text_col
+    } else {
+        contrast_text_for(bg)
+    };
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font, final_text_col);
     let rounding = Rounding::same(theme.button_rounding);
     ui.painter().rect_filled(rect, rounding, bg);
     if stroke != Stroke::NONE {
@@ -1390,7 +2432,7 @@ fn flat_ochre_button(
         rect.center().x - galley.size().x * 0.5,
         rect.center().y - galley.size().y * 0.5,
     );
-    ui.painter().galley(text_pos, galley, text_col);
+    ui.painter().galley(text_pos, galley, final_text_col);
     resp
 }
 
@@ -1409,7 +2451,7 @@ fn render_cli_center(
         let is_playing = player.engine.is_playing() || player.is_stream_active();
         let view_cfg = LyricsViewConfig {
             font_size: player.lyrics_font_size,
-            line_spacing: 12.0,
+            line_spacing: 16.0,
             autoscroll: player.synced_autoscroll,
             word_sync_estimate: player.word_sync_estimate,
             show_romaji: true,
@@ -1419,6 +2461,7 @@ fn render_cli_center(
             global_offset_ms: player.global_lyrics_offset_ms,
             track_offset_ms: player.lyrics_offset_ms,
             max_width: Some(700.0),
+            auto_hide_offset_controls: true,
         };
         if let Some(res) = render_player_lyrics(
             ui,
@@ -1537,7 +2580,8 @@ fn execute_cli_command(
                         kind: CliOutputRowKind::Text,
                     },
                     CliOutputRow {
-                        label: "wallpaper off | wallpaper dim <0-90> | ui | clear".to_string(),
+                        label: "wallpaper off | wallpaper dim <0-90> | overlay reset | ui | clear"
+                            .to_string(),
                         kind: CliOutputRowKind::Text,
                     },
                 ],
@@ -1581,6 +2625,9 @@ fn execute_cli_command(
         }
         CliCommand::WallpaperDim(pct) => {
             action.wallpaper_dim = Some((pct as f32) / 100.0);
+        }
+        CliCommand::OverlayReset => {
+            action.overlay_reset = true;
         }
         CliCommand::OffsetShow => {
             action.offset_show = true;
@@ -1799,6 +2846,7 @@ mod tests {
                 description: String::new(),
                 created: 0.0,
                 track_count: 5,
+                cover_path: None,
             },
             Playlist {
                 id: 11,
@@ -1806,6 +2854,7 @@ mod tests {
                 description: String::new(),
                 created: 0.0,
                 track_count: 8,
+                cover_path: None,
             },
         ];
         assert_eq!(find_best_playlist_match(&playlists, "2").unwrap().1.id, 11);
@@ -1924,5 +2973,144 @@ mod tests {
         let y_2 = find_y("2. Second").expect("row 2 rendered");
         let y_3 = find_y("3. Third").expect("row 3 rendered");
         assert!(y_hdr < y_1 && y_1 < y_2 && y_2 < y_3, "expected top-down order: hdr={y_hdr}, 1={y_1}, 2={y_2}, 3={y_3}");
+    }
+
+    #[test]
+    fn test_quick_settings_popover_renders_all_tabs_without_panic() {
+        let ctx = egui::Context::default();
+        let theme = Theme::crimson_terminal();
+        let canvas_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+
+        for (tab, enabled) in [
+            (QuickStyleTab::Backdrop, false),
+            (QuickStyleTab::Backdrop, true),
+            (QuickStyleTab::Palette, true),
+            (QuickStyleTab::Layout, true),
+        ] {
+            let mut appearance = AppearanceSettings {
+                cli_wallpaper_enabled: enabled,
+                cli_wallpaper_path: enabled.then(|| PathBuf::from("wallpaper.png")),
+                overlay_enabled: enabled,
+                overlay_image_path: enabled.then(|| PathBuf::from("char.png")),
+                ..Default::default()
+            };
+            let mut lyrics_cfg = LyricsSettings::default();
+            let mut state = CliModeState {
+                show_quick_settings: true,
+                quick_style_tab: tab,
+                ..Default::default()
+            };
+            let mut action = CliModeAction::default();
+
+            let _ = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_cli_quick_settings_popover(
+                        ui,
+                        canvas_rect,
+                        &theme,
+                        &mut appearance,
+                        &mut lyrics_cfg,
+                        &mut state,
+                        &mut action,
+                    );
+                });
+            });
+        }
+    }
+
+    #[test]
+    fn test_quick_palette_presets_apply_and_detect_active() {
+        let crimson = Theme::crimson_terminal();
+        let slate = Theme::slate_blue_terminal();
+        let mut appearance = AppearanceSettings::default();
+        let mut action = CliModeAction::default();
+
+        // Crimson preset is active on default Crimson Terminal with no overrides
+        assert!(is_quick_palette_preset_active(
+            &QUICK_PALETTE_PRESETS[0],
+            &crimson,
+            &appearance
+        ));
+        assert!(!is_quick_palette_preset_active(
+            &QUICK_PALETTE_PRESETS[1],
+            &crimson,
+            &appearance
+        ));
+
+        // Applying Amber mood sets terminal_colors overrides and flags colors_changed
+        apply_quick_palette_preset(&QUICK_PALETTE_PRESETS[2], &mut appearance, &mut action);
+        assert!(action.colors_changed);
+        assert!(action.switch_theme.is_none());
+        assert!(!appearance.terminal_colors.is_empty());
+        assert!(is_quick_palette_preset_active(
+            &QUICK_PALETTE_PRESETS[2],
+            &crimson,
+            &appearance
+        ));
+        assert!(!is_quick_palette_preset_active(
+            &QUICK_PALETTE_PRESETS[0],
+            &crimson,
+            &appearance
+        ));
+
+        // Switching to Slate Blue preset clears overrides and emits switch_theme
+        let mut action2 = CliModeAction::default();
+        apply_quick_palette_preset(&QUICK_PALETTE_PRESETS[1], &mut appearance, &mut action2);
+        assert_eq!(action2.switch_theme.as_deref(), Some("Slate Blue Terminal"));
+        assert!(action2.colors_changed);
+        assert!(appearance.terminal_colors.is_empty());
+        assert!(is_quick_palette_preset_active(
+            &QUICK_PALETTE_PRESETS[1],
+            &slate,
+            &appearance
+        ));
+    }
+
+    #[test]
+    fn test_compute_overlay_rect_normalized_positions() {
+        let img = vec2(200.0, 200.0);
+        for (cw, ch) in [(1280.0_f32, 720.0_f32), (1920.0_f32, 1080.0_f32)] {
+            let canvas = Rect::from_min_size(pos2(10.0, 20.0), vec2(cw, ch));
+
+            let top_left = compute_overlay_rect(canvas, img, 1.0, 0.0, 0.0);
+            assert!((top_left.min.x - canvas.min.x).abs() < 1e-3);
+            assert!((top_left.min.y - canvas.min.y).abs() < 1e-3);
+
+            let centered = compute_overlay_rect(canvas, img, 1.0, 0.5, 0.5);
+            assert!((centered.center().x - canvas.center().x).abs() < 1e-3);
+            assert!((centered.center().y - canvas.center().y).abs() < 1e-3);
+
+            let bottom_right = compute_overlay_rect(canvas, img, 1.0, 1.0, 1.0);
+            assert!((bottom_right.max.x - canvas.max.x).abs() < 1e-3);
+            assert!((bottom_right.max.y - canvas.max.y).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn test_apply_overlay_drag_delta_clamps_visible_region() {
+        let canvas = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        let img = vec2(240.0, 320.0);
+
+        for delta in [vec2(-5000.0, -5000.0), vec2(5000.0, 5000.0)] {
+            let (nx, ny) = apply_overlay_drag_delta(canvas, img, 1.0, (0.5, 0.5), delta);
+            assert!((OVERLAY_POS_MIN..=OVERLAY_POS_MAX).contains(&nx));
+            assert!((OVERLAY_POS_MIN..=OVERLAY_POS_MAX).contains(&ny));
+
+            let rect = compute_overlay_rect(canvas, img, 1.0, nx, ny);
+            let visible = rect.intersect(canvas);
+            assert!(visible.width() >= rect.width() * 0.25 - 1e-3);
+            assert!(visible.height() >= rect.height() * 0.25 - 1e-3);
+        }
+    }
+
+    #[test]
+    fn test_parse_overlay_reset_command() {
+        assert_eq!(parse_cli_command("overlay reset"), CliCommand::OverlayReset);
+        assert_eq!(parse_cli_command("OVERLAY RESET"), CliCommand::OverlayReset);
+        assert!(matches!(parse_cli_command("overlay"), CliCommand::Unknown(_)));
+        assert!(matches!(
+            parse_cli_command("overlay foo"),
+            CliCommand::Unknown(_)
+        ));
     }
 }

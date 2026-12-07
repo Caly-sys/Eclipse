@@ -1,5 +1,5 @@
 ﻿use crate::ui::icons::{paint_icon, render_icon, Icon};
-use crate::ui::theme::Theme;
+use crate::ui::theme::{contrast_text_for, Theme};
 use egui::{vec2, Color32, Layout, Rect, RichText, Rounding, Stroke, Ui, UiBuilder};
 
 #[allow(clippy::too_many_arguments)]
@@ -151,7 +151,7 @@ pub fn render_titlebar(
                     egui::Align2::CENTER_CENTER,
                     "Back",
                     theme.ui_font(11.5),
-                    palette.accent_text,
+                    contrast_text_for(back_bg),
                 );
                 if back_resp.on_hover_text("Return to CLI Mode (Esc)").clicked() {
                     *on_cli_back = true;

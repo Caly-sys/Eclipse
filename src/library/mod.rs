@@ -3,6 +3,7 @@ pub mod db;
 pub mod genre_fetcher;
 pub mod model;
 pub mod scanner;
+pub mod tag_editor;
 pub mod watcher;
 
 pub use art_fetcher::{fetch_missing_cover_art, queue_art_backfill};

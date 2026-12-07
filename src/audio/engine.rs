@@ -759,6 +759,19 @@ impl AudioEngine {
         }
     }
 
+    /// Immediately pause the sink without fadeout (used when restoring playback after tag edits).
+    pub fn pause_immediate(&mut self) {
+        if let Some(ref sink) = self.sink {
+            sink.pause();
+            let base_vol = if self.muted { 0.0 } else { self.volume };
+            sink.set_volume(base_vol);
+            self.pause_offset = self.position();
+            self.start_instant = None;
+            self.is_paused = true;
+            self.fade_transition = None;
+        }
+    }
+
     pub fn resume(&mut self) {
         if let Some(ref sink) = self.sink {
             if self.is_paused || matches!(self.fade_transition, Some(FadeTransition::FadingOut { .. })) {

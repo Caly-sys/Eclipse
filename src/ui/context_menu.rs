@@ -49,6 +49,7 @@ pub enum TrackContextMenuAction {
     GoToArtist(String),
     GoToAlbum(String),
     ShowInExplorer(String),
+    EditTags(Track),
     RequestDelete(Track),
 }
 
@@ -91,6 +92,7 @@ impl PartialEq for TrackContextMenuAction {
             (Self::GoToArtist(a), Self::GoToArtist(b)) => a == b,
             (Self::GoToAlbum(a), Self::GoToAlbum(b)) => a == b,
             (Self::ShowInExplorer(a), Self::ShowInExplorer(b)) => a == b,
+            (Self::EditTags(a), Self::EditTags(b)) => a.id == b.id,
             (Self::RequestDelete(a), Self::RequestDelete(b)) => a.id == b.id,
             _ => false,
         }
@@ -270,10 +272,12 @@ pub fn render_track_context_menu(
     let screen_rect = ctx.screen_rect();
 
     let main_w = 205.0;
-    let main_estimated_h = if current_state.from_playlist_id.is_some() {
-        310.0
-    } else {
-        280.0
+    let is_local = !current_state.track.is_stream();
+    let main_estimated_h = match (current_state.from_playlist_id.is_some(), is_local) {
+        (true, true) => 338.0,
+        (true, false) => 310.0,
+        (false, true) => 308.0,
+        (false, false) => 280.0,
     };
 
     // Calculate smart position for Main Menu
@@ -393,6 +397,16 @@ pub fn render_track_context_menu(
                 }
                 if explorer_resp.hovered() {
                     current_state.is_submenu_open = false;
+                }
+
+                if !current_state.track.is_stream() {
+                    let edit_resp = context_menu_button(ui, Icon::Edit, "Edit tags...", false, &palette, false);
+                    if edit_resp.clicked() {
+                        action_to_emit = Some(TrackContextMenuAction::EditTags(current_state.track.clone()));
+                    }
+                    if edit_resp.hovered() {
+                        current_state.is_submenu_open = false;
+                    }
                 }
 
                 // Section 5: Destructive actions
@@ -726,6 +740,7 @@ mod tests {
                 description: "".into(),
                 created: 0.0,
                 track_count: 5,
+                cover_path: None,
             },
             Playlist {
                 id: 2,
@@ -733,6 +748,7 @@ mod tests {
                 description: "".into(),
                 created: 0.0,
                 track_count: 10,
+                cover_path: None,
             },
             Playlist {
                 id: 3,
@@ -740,6 +756,7 @@ mod tests {
                 description: "".into(),
                 created: 0.0,
                 track_count: 8,
+                cover_path: None,
             },
         ];
 

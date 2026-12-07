@@ -152,25 +152,59 @@ pub fn render_albums(
         }
     }
 
-    // Auto-wrapping responsive grid of Albums
-    ScrollArea::vertical()
-        .id_salt("albums_grid_scroll")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            let spacing = 14.0_f32;
-            let min_card_w = 165.0_f32;
-            let available_w = ui.available_width();
-            let cols = ((available_w + spacing) / (min_card_w + spacing)).floor().max(1.0) as usize;
-            let card_w = ((available_w - (cols.saturating_sub(1) as f32 * spacing)) / cols as f32).max(min_card_w * 0.75);
-            let art_size = card_w; // 1:1 square aspect ratio
-            let card_h = art_size + 62.0;
+    // Auto-wrapping responsive grid of Albums (virtualized via show_rows)
+    let spacing = 14.0_f32;
+    let min_card_w = 165.0_f32;
+    let scroll_bar_pad = ui.style().spacing.scroll.bar_width
+        + ui.style().spacing.scroll.bar_outer_margin
+        + ui.style().spacing.scroll.bar_inner_margin;
+    let available_w = (ui.available_width() - scroll_bar_pad).max(160.0);
+    let cols = ((available_w + spacing) / (min_card_w + spacing)).floor().max(1.0) as usize;
+    let card_w = ((available_w - (cols.saturating_sub(1) as f32 * spacing)) / cols as f32)
+        .max(min_card_w * 0.75);
+    let art_size = card_w; // 1:1 square aspect ratio
+    let card_h = art_size + 62.0;
 
-            let album_list: Vec<(&String, &Vec<&Track>)> = albums.iter().collect();
+    let album_list: Vec<(&String, &Vec<&Track>)> = albums.iter().collect();
+    let total_rows = album_list.len().div_ceil(cols);
 
-            ui.spacing_mut().item_spacing = vec2(spacing, spacing);
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing = vec2(spacing, spacing);
+        ScrollArea::vertical()
+            .id_salt("albums_grid_scroll")
+            .auto_shrink([false, false])
+            .show_rows(ui, card_h, total_rows, |ui, row_range| {
+                // Prefetch ±1 row BEFORE rendering visible rows so visible cards keep LIFO priority
+                let pre_row = row_range.start.saturating_sub(1);
+                for r in pre_row..row_range.start {
+                    let start = r * cols;
+                    let end = (start + cols).min(album_list.len());
+                    for (_, album_tracks) in &album_list[start..end] {
+                        if let Some(first) = album_tracks.first() {
+                            art_manager.prefetch_thumb(ui.ctx(), &first.path);
+                        }
+                    }
+                }
+                let post_start = row_range.end.min(total_rows);
+                let post_end = (row_range.end + 1).min(total_rows);
+                for r in post_start..post_end {
+                    let start = r * cols;
+                    let end = (start + cols).min(album_list.len());
+                    for (_, album_tracks) in &album_list[start..end] {
+                        if let Some(first) = album_tracks.first() {
+                            art_manager.prefetch_thumb(ui.ctx(), &first.path);
+                        }
+                    }
+                }
 
-            for chunk in album_list.chunks(cols) {
-                ui.horizontal(|ui| {
+                for r in row_range {
+                    let start = r * cols;
+                    let end = (start + cols).min(album_list.len());
+                    if start >= end {
+                        continue;
+                    }
+                    let chunk = &album_list[start..end];
+                    ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing = vec2(spacing, 0.0);
 
                     for (album_name, album_tracks) in chunk {
@@ -190,7 +224,7 @@ pub fn render_albums(
                             let art_rect = Rect::from_min_size(rect.min, vec2(card_w, art_size));
                             let mut painted = false;
                             if let Some(first) = album_tracks.first() {
-                                if let Some(tex) = art_manager.get_or_load(ui.ctx(), &first.path) {
+                                if let Some(tex) = art_manager.get_or_load_thumb(ui.ctx(), &first.path) {
                                     ui.painter().image(
                                         tex.id(),
                                         art_rect,
@@ -258,6 +292,7 @@ pub fn render_albums(
                 });
             }
         });
+    });
 }
 
 #[cfg(test)]

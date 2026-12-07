@@ -58,6 +58,8 @@ pub enum Icon {
     PictureInPicture,
     MoreHorizontal,
     Download,
+    Sliders,
+    Edit,
 }
 
 /// Paint an icon onto any egui `Painter` within the target `Rect`.
@@ -645,6 +647,32 @@ pub fn paint_icon_with_stroke(
             painter.line_segment([p(5.0, 19.5), p(19.0, 19.5)], stroke);
             painter.line_segment([p(19.0, 19.5), p(19.0, 17.0)], stroke);
         }
+
+        Icon::Sliders => {
+            let draw_row = |y: f32, knob_x: f32| {
+                painter.line_segment([p(3.0, y), p(knob_x - 2.4, y)], stroke);
+                painter.line_segment([p(knob_x + 2.4, y), p(21.0, y)], stroke);
+                painter.circle_filled(p(knob_x, y), 2.1 * s, color);
+            };
+            draw_row(6.0, 9.0);
+            draw_row(12.0, 15.0);
+            draw_row(18.0, 10.0);
+        }
+
+        Icon::Edit => {
+            // Diagonal pencil body + nib + top eraser notch (Lucide pencil aesthetic)
+            painter.add(Shape::closed_line(
+                vec![
+                    p(16.5, 3.5),
+                    p(20.5, 7.5),
+                    p(8.0, 20.0),
+                    p(3.5, 20.5),
+                    p(4.0, 16.0),
+                ],
+                stroke,
+            ));
+            painter.line_segment([p(14.0, 6.0), p(18.0, 10.0)], stroke);
+        }
     }
 }
 
@@ -762,6 +790,8 @@ mod tests {
             Icon::PictureInPicture,
             Icon::MoreHorizontal,
             Icon::Download,
+            Icon::Sliders,
+            Icon::Edit,
         ];
 
         let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(24.0, 24.0));

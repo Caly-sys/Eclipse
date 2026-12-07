@@ -2,7 +2,7 @@
 
 **Music, in the dark.** A local-first music player for Windows, written in Rust, with a dark purple interface built on [egui](https://github.com/emilk/egui).
 
-[![Release](https://img.shields.io/badge/release-v1.2.9-7c3aed?style=flat-square)](https://github.com/Caly-sys/Eclipse/releases/tag/v1.2.9)
+[![Release](https://img.shields.io/badge/release-v1.3.0-7c3aed?style=flat-square)](https://github.com/Caly-sys/Eclipse/releases/tag/v1.3.0)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-3b82f6?style=flat-square)](https://github.com/Caly-sys/Eclipse/releases)
 [![Rust](https://img.shields.io/badge/rust-1.88%2B-ea580c?style=flat-square)](https://www.rust-lang.org)
 [![License](https://img.shields.io/badge/license-MIT-10b981?style=flat-square)](LICENSE)
@@ -22,6 +22,7 @@
 - Browse by songs, albums, artists, genres or folders
 - Live folder watching and incremental startup scans for new, modified, or moved tracks
 - Playlists, favorites and smart lists: Recently Played, Most Played, Recently Added, Never Played and Random Discovery
+- Edit local track tags & embedded cover art directly (`Edit tags...`), and customize playlist names & cover images
 - Search with `Ctrl + K`
 - Missing genres can be looked up online after a scan (stored in SQLite by default; optional tag writing in Settings)
 
@@ -30,7 +31,7 @@
 - Hepburn Romaji lines under Japanese lyrics
 - Spectrum analyzer, scope and stereo meters for local files
 - Fullscreen view (`F11`), floating mini-player and system tray
-- Token-driven theme engine with 5 built-in presets (**Eclipse Dark**, **Crimson Terminal** with instant **CLI Mode <-> Full UI** toggling, **Obsidian Mono**, **Gruvbox Warm**, **Nord Frost**), customizable terminal colors, full-canvas CLI wallpaper + optional corner PNG overlay, and custom `.toml` themes in `%APPDATA%\Eclipse\themes\`
+- Token-driven theme engine with 5 built-in presets (**Eclipse Dark**, **Crimson Terminal** with instant **CLI Mode <-> Full UI** toggling, **Obsidian Mono**, **Gruvbox Warm**, **Nord Frost**), customizable terminal colors, redesigned minimalist CLI **Style** popover (`Backdrop` / `Palette` / `Layout`), full-canvas CLI wallpaper + freely draggable & corner-resizable PNG overlay, and custom `.toml` themes in `%APPDATA%\Eclipse\themes\`
 
 ### Online
 - Import a public Spotify track, album or playlist link, with no Spotify account
@@ -80,6 +81,8 @@ winget install yt-dlp Gyan.FFmpeg
 
 ### Keyboard shortcuts
 
+All global shortcuts can be rebound, unbound, or reset to defaults in **Settings > Shortcuts**.
+
 | Key | Action |
 |---|---|
 | `Space` | Play or pause |
@@ -125,6 +128,7 @@ Imported Spotify tracks can be played and downloaded without a key. Searching Yo
 | `%APPDATA%\Eclipse\settings.json` | Settings and saved queue state |
 | `%APPDATA%\Eclipse\themes\` | Custom `.toml` themes |
 | `%APPDATA%\Eclipse\library.db` | Tracks, playlists and play history |
+| `%APPDATA%\Eclipse\playlist_covers\` | Custom playlist cover images |
 | `%APPDATA%\Eclipse\lyrics_cache\` | Downloaded lyrics |
 | `%APPDATA%\Eclipse\art_cache\` | Cover art |
 | `%APPDATA%\Eclipse\stream_cache\` | Streamed audio |

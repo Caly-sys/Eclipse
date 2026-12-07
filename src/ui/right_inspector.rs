@@ -786,6 +786,7 @@ fn render_lyrics_tab(ui: &mut egui::Ui, ctx: &mut InspectorContext, palette: &Be
         global_offset_ms: ctx.player.global_lyrics_offset_ms,
         track_offset_ms: ctx.player.lyrics_offset_ms,
         max_width: None,
+        ..Default::default()
     };
 
     match render_player_lyrics(

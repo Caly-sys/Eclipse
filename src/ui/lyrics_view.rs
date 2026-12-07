@@ -3,7 +3,7 @@
 use crate::audio::PlayerController;
 use crate::lyrics::parser::{effective_time_ms, LyricLine, LyricWord, SyncedLyrics};
 use crate::ui::romaji;
-use crate::ui::theme::Theme;
+use crate::ui::theme::{contrast_text_for, Theme};
 use egui::{
     pos2, vec2, Align, Color32, CursorIcon, FontFamily, FontId, Layout, Rect,
     RichText, Rounding, ScrollArea, Sense, Stroke, Ui,
@@ -37,6 +37,7 @@ pub struct LyricsViewConfig {
     pub global_offset_ms: i64,
     pub track_offset_ms: i64,
     pub max_width: Option<f32>,
+    pub auto_hide_offset_controls: bool,
 }
 
 impl Default for LyricsViewConfig {
@@ -53,7 +54,20 @@ impl Default for LyricsViewConfig {
             global_offset_ms: 0,
             track_offset_ms: 0,
             max_width: None,
+            auto_hide_offset_controls: false,
         }
+    }
+}
+
+/// Strictly monotonic distance opacity fade curve so outer lines never brighten past closer ones.
+pub fn lyric_distance_opacity(dist: usize) -> f32 {
+    match dist {
+        0 => 1.00,
+        1 => 0.70,
+        2 => 0.42,
+        3 => 0.26,
+        4 => 0.16,
+        d => (0.12_f32 * 0.88_f32.powi((d - 5).min(12) as i32)).max(0.04),
     }
 }
 
@@ -232,8 +246,9 @@ pub fn render_lyrics_view(
     let is_centered = cfg.alignment == Align::Center;
     let mut action: Option<LyricsViewAction> = None;
 
-    if cfg.show_offset_controls && lyrics.is_synced {
+    if cfg.show_offset_controls && !cfg.auto_hide_offset_controls && lyrics.is_synced {
         let render_pill = |ui: &mut Ui, act: &mut Option<LyricsViewAction>| {
+            ui.spacing_mut().item_spacing.x = 6.0;
             if !is_centered {
                 let source_label = if lyrics.has_word_sync {
                     format!("{} (Word)", lyrics.source.label())
@@ -414,7 +429,7 @@ pub fn render_lyrics_view(
                     cfg.alignment,
                 );
                 let galley = ui.fonts(|f| f.layout_job(job));
-                let row_h = galley.size().y + 14.0;
+                let row_h = galley.size().y + 16.0;
 
                 let (full_rect, resp) =
                     ui.allocate_exact_size(vec2(avail_w, row_h), Sense::click());
@@ -454,9 +469,9 @@ pub fn render_lyrics_view(
                     }
                     let text_pos = if is_centered {
                         // LayoutJob with halign = Align::Center already centers the galley around x = 0.
-                        pos2(full_rect.center().x, full_rect.min.y + 7.0)
+                        pos2(full_rect.center().x, full_rect.min.y + 8.0)
                     } else {
-                        pos2(draw_rect.min.x + 12.0, draw_rect.min.y + 7.0)
+                        pos2(draw_rect.min.x + 12.0, draw_rect.min.y + 8.0)
                     };
                     let tint = Color32::from_white_alpha((255.0 * edge_alpha) as u8);
                     ui.painter().galley(text_pos, galley, tint);
@@ -490,6 +505,74 @@ pub fn render_lyrics_view(
 
             ui.add_space((viewport_h * 0.35).clamp(48.0, 140.0));
         });
+
+    // Hover-revealed borderless offset pill near bottom center (CLI / distraction-free mode)
+    if cfg.show_offset_controls && cfg.auto_hide_offset_controls && lyrics.is_synced {
+        let hover_w = if cfg.track_offset_ms != 0 { 320.0_f32 } else { 260.0_f32 };
+        let hover_rect = Rect::from_center_size(
+            pos2(viewport_rect.center().x, viewport_rect.bottom() - 20.0),
+            vec2(hover_w.min(viewport_rect.width()), 30.0),
+        );
+        let pointer_over = ui.input(|i| i.pointer.hover_pos().is_some_and(|p| hover_rect.contains(p)));
+        if pointer_over {
+            let pill_bg = Color32::from_rgba_unmultiplied(
+                theme.bg_surface.r(),
+                theme.bg_surface.g(),
+                theme.bg_surface.b(),
+                210,
+            );
+            ui.painter()
+                .rect_filled(hover_rect, Rounding::same(theme.button_rounding.max(4.0)), pill_bg);
+            ui.allocate_new_ui(
+                egui::UiBuilder::new()
+                    .max_rect(hover_rect.shrink2(vec2(8.0, 4.0)))
+                    .layout(Layout::left_to_right(Align::Center)),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let flat_btn = |ui: &mut Ui, label: &str, tip: &str| {
+                        let b = egui::Button::new(
+                            RichText::new(label).monospace().size(10.0).color(theme.text_secondary),
+                        )
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::NONE);
+                        let r = ui.add(b);
+                        if r.hovered() {
+                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        }
+                        r.on_hover_text(tip)
+                    };
+                    if flat_btn(ui, "-0.5s", "Later (-0.5s)").clicked() {
+                        action = Some(LyricsViewAction::AdjustOffsetMs(-500));
+                    }
+                    if flat_btn(ui, "-0.1s", "Later (-0.1s)").clicked() {
+                        action = Some(LyricsViewAction::AdjustOffsetMs(-100));
+                    }
+                    let offset_secs = cfg.track_offset_ms as f32 / 1000.0;
+                    let net_ms = cfg.global_offset_ms + cfg.track_offset_ms;
+                    let readout = if cfg.global_offset_ms != 0 {
+                        format!("{:+.2}s ({:+.2}s)", offset_secs, net_ms as f32 / 1000.0)
+                    } else {
+                        format!("{:+.2}s", offset_secs)
+                    };
+                    ui.label(
+                        RichText::new(readout)
+                            .monospace()
+                            .size(10.5)
+                            .color(if cfg.track_offset_ms != 0 { theme.accent } else { theme.text_muted }),
+                    );
+                    if flat_btn(ui, "+0.1s", "Earlier (+0.1s)").clicked() {
+                        action = Some(LyricsViewAction::AdjustOffsetMs(100));
+                    }
+                    if flat_btn(ui, "+0.5s", "Earlier (+0.5s)").clicked() {
+                        action = Some(LyricsViewAction::AdjustOffsetMs(500));
+                    }
+                    if cfg.track_offset_ms != 0 && flat_btn(ui, "Reset", "Reset track offset to 0").clicked() {
+                        action = Some(LyricsViewAction::ResetOffset);
+                    }
+                },
+            );
+        }
+    }
 
     state.scroll_y = scroll_output.state.offset.y;
     if state.hovered_idx != next_hovered_idx {
@@ -537,7 +620,7 @@ pub fn render_lyrics_view(
             theme.bg_surface
         };
         let fg = if btn_resp.hovered() {
-            theme.accent_text
+            contrast_text_for(bg)
         } else {
             theme.text_primary
         };
@@ -655,7 +738,7 @@ fn build_line_layout_job(
     romaji: Option<&str>,
     effective_ms: u64,
     is_current: bool,
-    is_past: bool,
+    _is_past: bool,
     is_hovered: bool,
     dist: usize,
     use_word_sweep: bool,
@@ -678,20 +761,14 @@ fn build_line_layout_job(
 
     let line_alpha = if is_current {
         1.0_f32
-    } else if dist == 1 {
-        if is_past { 0.72 } else { 0.88 }
-    } else if dist == 2 {
-        if is_past { 0.50 } else { 0.65 }
-    } else if is_past {
-        0.34
     } else {
-        0.42
+        lyric_distance_opacity(dist)
     };
 
     let inactive_base = if dist <= 1 {
         theme.lyric_near
     } else if dist == 2 {
-        lerp_color(theme.lyric_near, theme.lyric_far, 0.55)
+        lerp_color(theme.lyric_near, theme.lyric_far, 0.50)
     } else {
         theme.lyric_far
     };
@@ -747,14 +824,14 @@ fn build_line_layout_job(
     }
 
     if let Some(rom) = romaji {
-        let rom_size = (font_size * 0.66).max(10.0);
+        let rom_size = (font_size * 0.64).max(10.0);
         let rom_color = with_alpha_factor(
             if is_current {
                 theme.text_secondary
             } else {
                 theme.text_muted
             },
-            line_alpha,
+            if is_current { 0.72 } else { line_alpha * 0.58 },
         );
         job.append(
             &format!("\n{rom}"),
@@ -762,7 +839,7 @@ fn build_line_layout_job(
             egui::TextFormat {
                 font_id: FontId::new(rom_size, FontFamily::Proportional),
                 color: rom_color,
-                line_height: Some((rom_size * 1.35).round()),
+                line_height: Some((rom_size * 1.24).round()),
                 ..Default::default()
             },
         );
@@ -942,5 +1019,20 @@ mod tests {
             });
         });
         assert!(out_action.is_none());
+    }
+
+    #[test]
+    fn test_lyric_distance_opacity_strictly_monotonic() {
+        assert!((lyric_distance_opacity(0) - 1.0).abs() < f32::EPSILON);
+        for d in 0..8 {
+            let cur = lyric_distance_opacity(d);
+            let next = lyric_distance_opacity(d + 1);
+            assert!(
+                cur > next,
+                "Expected strictly monotonic fade: dist {d} ({cur}) > dist {} ({next})",
+                d + 1
+            );
+        }
+        assert!(lyric_distance_opacity(8) > 0.0);
     }
 }

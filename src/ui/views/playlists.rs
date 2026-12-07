@@ -34,6 +34,7 @@ pub fn render_playlists(
     art_manager: &mut AlbumArtManager,
     on_toggle_fav: &mut Option<i64>,
     on_create_playlist: &mut Option<String>,
+    on_edit_playlist: &mut Option<i64>,
     on_delete_playlist: &mut Option<i64>,
     context_menu: &mut Option<TrackContextMenuState>,
 ) {
@@ -150,6 +151,7 @@ pub fn render_playlists(
         theme,
         art_manager,
         on_toggle_fav,
+        on_edit_playlist,
         on_delete_playlist,
         context_menu,
     );
@@ -166,12 +168,20 @@ pub fn render_playlist_detail(
     theme: &Theme,
     art_manager: &mut AlbumArtManager,
     on_toggle_fav: &mut Option<i64>,
+    on_edit_playlist: &mut Option<i64>,
     on_delete_playlist: &mut Option<i64>,
     context_menu: &mut Option<TrackContextMenuState>,
 ) {
     ui.vertical(|ui| {
         // 1. Playlist Hero Header
-        render_playlist_hero_header(ui, playlist, tracks, theme, art_manager);
+        render_playlist_hero_header(
+            ui,
+            playlist,
+            tracks,
+            theme,
+            art_manager,
+            on_edit_playlist,
+        );
 
         ui.add_space(14.0);
 
@@ -183,6 +193,7 @@ pub fn render_playlist_detail(
             player,
             stream_controller,
             theme,
+            on_edit_playlist,
             on_delete_playlist,
             playlist.id,
         );
@@ -249,6 +260,7 @@ pub fn render_playlist_hero_header(
     tracks: &[Track],
     theme: &Theme,
     art_manager: &mut AlbumArtManager,
+    on_edit_playlist: &mut Option<i64>,
 ) {
     let header_height = 168.0;
     let (header_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), header_height), egui::Sense::hover());
@@ -278,18 +290,32 @@ pub fn render_playlist_hero_header(
         Stroke::new(1.0_f32, Color32::from_rgb(38, 43, 53)),
     );
 
-    // 2. Large rounded Playlist Cover Art (136x136px, Rounding::same(12.0)) on left
+    // 2. Large rounded Playlist Cover Art (136x136px, clickable to edit cover/name)
     let cover_rect = Rect::from_min_size(
         pos2(header_rect.min.x + 16.0, header_rect.min.y + 16.0),
         vec2(136.0, 136.0),
     );
+    let cover_resp = ui.interact(
+        cover_rect,
+        ui.id().with(("playlist_hero_cover", playlist.id)),
+        egui::Sense::click(),
+    );
 
     let mut painted_cover = false;
-    if let Some(first_track) = tracks.first() {
-        if let Some(tex) = art_manager.get_or_load(ui.ctx(), &first_track.path) {
+    if let Some(ref custom_cover) = playlist.cover_path {
+        if let Some(tex) = art_manager.get_or_load(ui.ctx(), custom_cover) {
             let img = egui::Image::new(tex).rounding(Rounding::same(12.0));
             img.paint_at(ui, cover_rect);
             painted_cover = true;
+        }
+    }
+    if !painted_cover {
+        if let Some(first_track) = tracks.first() {
+            if let Some(tex) = art_manager.get_or_load(ui.ctx(), &first_track.path) {
+                let img = egui::Image::new(tex).rounding(Rounding::same(12.0));
+                img.paint_at(ui, cover_rect);
+                painted_cover = true;
+            }
         }
     }
 
@@ -299,7 +325,31 @@ pub fn render_playlist_hero_header(
         paint_icon(ui.painter(), Icon::Playlist, icon_rect, theme.text_muted);
     }
 
-    // 3. Right of cover: micro-label, 36px bold title, metadata summary
+    if cover_resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        ui.painter().rect_filled(
+            cover_rect,
+            Rounding::same(12.0),
+            Color32::from_black_alpha(135),
+        );
+        let edit_icon_r = Rect::from_center_size(
+            pos2(cover_rect.center().x, cover_rect.center().y - 8.0),
+            vec2(18.0, 18.0),
+        );
+        paint_icon(ui.painter(), Icon::Edit, edit_icon_r, Color32::WHITE);
+        ui.painter().text(
+            pos2(cover_rect.center().x, cover_rect.center().y + 14.0),
+            egui::Align2::CENTER_CENTER,
+            "Edit cover",
+            egui::FontId::proportional(11.5),
+            Color32::WHITE,
+        );
+    }
+    if cover_resp.clicked() {
+        *on_edit_playlist = Some(playlist.id);
+    }
+
+    // 3. Right of cover: micro-label, 36px bold title + Edit icon, metadata summary
     let text_area = Rect::from_min_max(
         pos2(header_rect.min.x + 172.0, header_rect.min.y + 20.0),
         pos2(header_rect.max.x - 20.0, header_rect.min.y + 148.0),
@@ -310,16 +360,32 @@ pub fn render_playlist_hero_header(
         // Uppercase muted micro-label: PLAYLIST (11px, theme.text_muted, strong)
         text_ui.label(RichText::new("PLAYLIST").size(11.0).color(theme.text_muted).strong());
 
-        // Large bold playlist title: 36px bold (#f4f4f5)
-        text_ui.add(
-            egui::Label::new(
-                RichText::new(&playlist.name)
-                    .size(36.0)
-                    .color(Color32::from_rgb(244, 244, 245))
-                    .strong(),
-            )
-            .truncate(),
-        );
+        // Large bold playlist title + compact Edit icon button
+        text_ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
+            let name_w = (ui.available_width() - 30.0).max(60.0);
+            ui.allocate_ui_with_layout(
+                vec2(name_w, 42.0),
+                Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&playlist.name)
+                                .size(36.0)
+                                .color(Color32::from_rgb(244, 244, 245))
+                                .strong(),
+                        )
+                        .truncate(),
+                    );
+                },
+            );
+            if icon_button(ui, Icon::Edit, 16.0, theme.text_muted)
+                .on_hover_text("Edit playlist name & cover")
+                .clicked()
+            {
+                *on_edit_playlist = Some(playlist.id);
+            }
+        });
 
         // Metadata summary: "X tracks · Y h Z min"
         let total_duration = Playlist::formatted_total_duration(tracks);
@@ -337,6 +403,7 @@ pub fn render_playlist_action_bar(
     player: &mut PlayerController,
     stream_controller: &mut StreamController,
     theme: &Theme,
+    on_edit_playlist: &mut Option<i64>,
     on_delete_playlist: &mut Option<i64>,
     playlist_id: i64,
 ) {
@@ -426,6 +493,18 @@ pub fn render_playlist_action_bar(
         let mut menu_frame = theme.card_frame(8.0);
         menu_frame.inner_margin = egui::Margin::symmetric(12.0, 8.0);
         menu_frame.show(ui, |ui| {
+            ui.spacing_mut().item_spacing = vec2(0.0, 6.0);
+            ui.horizontal(|ui| {
+                if icon_button(ui, Icon::Edit, 14.0, theme.text_primary).clicked() {
+                    *on_edit_playlist = Some(playlist_id);
+                    state.show_more_menu = false;
+                }
+                ui.add_space(4.0);
+                if ui.button(RichText::new("Edit playlist...").color(theme.text_primary).size(12.5)).clicked() {
+                    *on_edit_playlist = Some(playlist_id);
+                    state.show_more_menu = false;
+                }
+            });
             ui.horizontal(|ui| {
                 if icon_button(ui, Icon::Trash, 14.0, Color32::from_rgb(239, 68, 68)).clicked() {
                     *on_delete_playlist = Some(playlist_id);
@@ -507,6 +586,7 @@ mod tests {
             created: 1700000000.0,
             description: "A sleek test playlist".to_string(),
             track_count: count,
+            cover_path: None,
         }
     }
 
@@ -522,6 +602,7 @@ mod tests {
                 let mut art_manager = AlbumArtManager::new();
                 let mut state = PlaylistsViewState::default();
                 let mut on_create = None;
+                let mut on_edit = None;
                 let mut on_delete = None;
                 let mut on_toggle_fav = None;
 
@@ -536,6 +617,7 @@ mod tests {
                     &mut art_manager,
                     &mut on_toggle_fav,
                     &mut on_create,
+                    &mut on_edit,
                     &mut on_delete,
                     &mut None,
                 );
@@ -555,8 +637,9 @@ mod tests {
                     sample_track(1, "Neon Horizon", "Solaris", "Midnight Echoes"),
                     sample_track(2, "Velvet Sky", "Komorebi", "Aether"),
                 ];
+                let mut on_edit = None;
 
-                render_playlist_hero_header(ui, &pl, &tracks, &theme, &mut art_manager);
+                render_playlist_hero_header(ui, &pl, &tracks, &theme, &mut art_manager, &mut on_edit);
             });
         });
     }
@@ -573,6 +656,7 @@ mod tests {
                 let mut art_manager = AlbumArtManager::new();
                 let mut state = PlaylistsViewState::default();
                 let mut on_toggle_fav = None;
+                let mut on_edit = None;
                 let mut on_delete = None;
 
                 let pl = sample_playlist(1, "Lo-Fi Beats", 2);
@@ -591,6 +675,7 @@ mod tests {
                     &theme,
                     &mut art_manager,
                     &mut on_toggle_fav,
+                    &mut on_edit,
                     &mut on_delete,
                     &mut None,
                 );
@@ -613,6 +698,7 @@ mod tests {
                     ..Default::default()
                 };
                 let mut on_toggle_fav = None;
+                let mut on_edit = None;
                 let mut on_delete = None;
 
                 let pl = sample_playlist(1, "Lo-Fi Beats", 2);
@@ -631,6 +717,7 @@ mod tests {
                     &theme,
                     &mut art_manager,
                     &mut on_toggle_fav,
+                    &mut on_edit,
                     &mut on_delete,
                     &mut None,
                 );
@@ -648,17 +735,18 @@ mod tests {
                 let mut player = PlayerController::new(&cfg);
                 let mut stream_controller = StreamController::default();
                 let mut state = PlaylistsViewState::default();
+                let mut on_edit = None;
                 let mut on_delete = None;
                 let tracks = vec![sample_track(1, "Track A", "Artist A", "Album A")];
 
                 // When stopped or playlist not active, button is "Play"
-                render_playlist_action_bar(ui, &tracks, &mut state, &mut player, &mut stream_controller, &theme, &mut on_delete, 42);
+                render_playlist_action_bar(ui, &tracks, &mut state, &mut player, &mut stream_controller, &theme, &mut on_edit, &mut on_delete, 42);
 
                 // Set active playlist context
                 player.active_playlist_id = Some("42".to_string());
 
                 // Render with active playlist context
-                render_playlist_action_bar(ui, &tracks, &mut state, &mut player, &mut stream_controller, &theme, &mut on_delete, 42);
+                render_playlist_action_bar(ui, &tracks, &mut state, &mut player, &mut stream_controller, &theme, &mut on_edit, &mut on_delete, 42);
             });
         });
     }
@@ -673,6 +761,7 @@ mod tests {
                 let mut player = PlayerController::new(&cfg);
                 let mut stream_controller = StreamController::default();
                 let mut state = PlaylistsViewState::default();
+                let mut on_edit = None;
                 let mut on_delete = None;
 
                 let mut stream_trk1 = sample_track(1, "Track 1", "Artist 1", "Album 1");
@@ -696,6 +785,7 @@ mod tests {
                     &mut player,
                     &mut stream_controller,
                     &theme,
+                    &mut on_edit,
                     &mut on_delete,
                     100,
                 );
