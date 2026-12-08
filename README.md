@@ -7,7 +7,7 @@
 [![Rust](https://img.shields.io/badge/rust-1.88%2B-ea580c?style=flat-square)](https://www.rust-lang.org)
 [![License](https://img.shields.io/badge/license-MIT-10b981?style=flat-square)](LICENSE)
 
-![Eclipse home screen](IMG/ss1.png)
+![Eclipse home screen](IMG/Eclipse.png)
 
 ## Features
 
@@ -47,15 +47,17 @@
 
 ## Screenshots
 
-| Now Playing | Fullscreen |
+| Now Playing & Audio Analyzer | Albums |
 |:---:|:---:|
-| ![Now Playing with lyrics and audio analyzer](IMG/ss4.png) | ![Fullscreen view with synced lyrics](IMG/ss6.png) |
-| **Albums** | **Playlist** |
-| ![Album grid](IMG/ss2.png) | ![Playlist track table](IMG/ss3.png) |
+| ![Now Playing with synced lyrics and audio analyzer](IMG/Now-Playing.png) | ![Albums grid view](IMG/Albums.png) |
+| **Playlist & Lyrics Inspector** | **CLI Mode (Crimson Terminal + Overlay)** |
+| ![Playlist track table and synced lyrics inspector](IMG/Playlist.png) | ![CLI Mode with synced lyrics and overlay art](IMG/CLI-Main.png) |
 
-**Spotify link import**
+### Themes
 
-![Spotify link importer](IMG/ss5.png)
+| Crimson Terminal | Obsidian Mono | Gruvbox Warm |
+|:---:|:---:|:---:|
+| ![Crimson Terminal theme](IMG/CLI-Home.png) | ![Obsidian Mono theme](IMG/Obsidian%20Mono.png) | ![Gruvbox Warm theme](IMG/Gruvbox%20Warm.png) |
 
 ## Install
 
