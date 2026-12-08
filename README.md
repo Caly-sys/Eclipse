@@ -2,7 +2,7 @@
 
 **Music, in the dark.** A local-first music player for Windows, written in Rust, with a dark purple interface built on [egui](https://github.com/emilk/egui).
 
-[![Release](https://img.shields.io/badge/release-v1.3.0-7c3aed?style=flat-square)](https://github.com/Caly-sys/Eclipse/releases/tag/v1.3.0)
+[![Release](https://img.shields.io/badge/release-v1.3.1-7c3aed?style=flat-square)](https://github.com/Caly-sys/Eclipse/releases/tag/v1.3.1)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-3b82f6?style=flat-square)](https://github.com/Caly-sys/Eclipse/releases)
 [![Rust](https://img.shields.io/badge/rust-1.88%2B-ea580c?style=flat-square)](https://www.rust-lang.org)
 [![License](https://img.shields.io/badge/license-MIT-10b981?style=flat-square)](LICENSE)
@@ -13,25 +13,28 @@
 
 ### Playback
 - Plays FLAC, MP3, WAV, Ogg Vorbis, AAC and ALAC (M4A), and AIFF
-- Gapless playback, pause and resume fades, and crossfade on track transitions
+- Windows **WASAPI Exclusive** bit-perfect output mode and live output device switching without pausing playback
+- True gapless deck-spliced playback, pause/resume fades, and equal-power crossfade on track transitions
+- Variable playback speed (`0.5x`–`2.0x`) with WSOLA pitch lock, A-B loop points, and non-destructive per-track intro/outro trim
 - ReplayGain from file tags (track or album)
-- Shuffle that spreads out tracks by the same artist, repeat modes, "Play next" and "Add to queue"
-- Output device selection, and your last session restored on launch
+- Shuffle that spreads out tracks by the same artist, repeat modes, "Play next" and "Add to queue", with session state restored on launch
 
 ### Library
 - Browse by songs, albums, artists, genres or folders
+- Clean album grouping isolated from playlist folders, multi-artist collaboration parsing & deduplication, strict verified artist profile portraits, and crisp two-tier (`128x128` row / `384x384` card) artwork caching
 - Live folder watching and incremental startup scans for new, modified, or moved tracks
 - Playlists, favorites and smart lists: Recently Played, Most Played, Recently Added, Never Played and Random Discovery
 - Edit local track tags & embedded cover art directly (`Edit tags...`), and customize playlist names & cover images
 - Search with `Ctrl + K`
 - Missing genres can be looked up online after a scan (stored in SQLite by default; optional tag writing in Settings)
 
-### Lyrics and visuals
+### Lyrics, visuals and CLI Mode
 - Word-by-word synced lyrics from `.lrc` / Enhanced LRC files, embedded tags, or [LRCLIB](https://lrclib.net) shared across **Now Playing**, **Fullscreen (`F11`)**, and **CLI Mode**, with smooth 60 FPS word timing sweep, global + per-track sync offset controls, and customizable lyric colors; click a line to jump to it
-- Hepburn Romaji lines under Japanese lyrics
+- Offline Hepburn Romaji lines under Japanese lyrics (`lindera` IPADIC)
 - Spectrum analyzer, scope and stereo meters for local files
-- Fullscreen view (`F11`), floating mini-player and system tray
-- Token-driven theme engine with 5 built-in presets (**Eclipse Dark**, **Crimson Terminal** with instant **CLI Mode <-> Full UI** toggling, **Obsidian Mono**, **Gruvbox Warm**, **Nord Frost**), customizable terminal colors, redesigned minimalist CLI **Style** popover (`Backdrop` / `Palette` / `Layout`), full-canvas CLI wallpaper + freely draggable & corner-resizable PNG overlay, and custom `.toml` themes in `%APPDATA%\Eclipse\themes\`
+- Fullscreen view (`F11`), floating mini-player, system tray, and embedded **About > Changelog** viewer
+- Token-driven theme engine with 6 built-in presets (**Eclipse Dark**, **Crimson Terminal**, **Slate Blue Terminal**, **Obsidian Mono**, **Gruvbox Warm**, **Nord Frost**) and custom `.toml` themes in `%APPDATA%\Eclipse\themes\`
+- Fullscreen **CLI Mode** (terminal themes & `Ctrl + Shift + T`): real-time `Tab` autocomplete with CJK/space auto-quoting, draft-preserving `Up`/`Down` history, stateful numbered list targeting (`pick <N>`, `play <N>`, `q next <N>`), expanded library/device/seek/DSP/lyrics commands, customizable wallpaper & freely draggable/resizable PNG overlay
 
 ### Online
 - Import a public Spotify track, album or playlist link, with no Spotify account
@@ -118,7 +121,7 @@ Imported Spotify tracks can be played and downloaded without a key. Searching Yo
 
 ## Known issues
 
-- Equalizer DSP, WASAPI exclusive mode, buffer size, and Smart LUFS measurement are hidden from Settings until their audio-thread hooks are implemented.
+- Equalizer DSP, buffer size, and Smart LUFS measurement are hidden from Settings until their audio-thread hooks are implemented.
 - Spotify playlist imports are limited to the first 100 tracks returned by public embed metadata.
 
 ## Your data
@@ -172,7 +175,7 @@ src/
 ├── lyrics/      LRC parser and LRCLIB client
 ├── streams/     Spotify import, YouTube matching, downloads
 ├── updater.rs   Dual-mode auto-updater (Velopack + standalone)
-└── ui/          egui views, themes, mini-player, tray
+└── ui/          egui views, CLI Mode, changelog, themes, mini-player, tray
 ```
 
 ## Contributing

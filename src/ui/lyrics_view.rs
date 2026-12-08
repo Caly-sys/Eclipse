@@ -127,6 +127,14 @@ fn resolve_player_synced_lyrics(
 
 /// Returns `true` when the active track's lyrics contain Japanese characters needing Romaji sub-lines.
 pub fn player_lyrics_has_romaji(ui: &mut Ui, cache_salt: &str, player: &PlayerController) -> bool {
+    if let Some(ref synced) = player.synced_lyrics {
+        if !synced.is_empty() {
+            let hash = hash_lyrics(synced);
+            return cached_romaji_lines(ui, cache_salt, hash, synced)
+                .iter()
+                .any(Option::is_some);
+        }
+    }
     let Some(synced) = resolve_player_synced_lyrics(ui, cache_salt, player) else {
         return false;
     };
@@ -300,15 +308,16 @@ pub fn render_lyrics_view(
             }
         };
 
-        if is_centered {
+        if is_centered && ui.available_width() >= 360.0 {
             ui.horizontal(|ui| {
-                let est_w = if cfg.track_offset_ms != 0 { 300.0 } else { 230.0 };
+                let est_w = if cfg.track_offset_ms != 0 { 320.0 } else { 240.0 };
                 let left_pad = ((ui.available_width() - est_w) * 0.5).max(0.0);
                 ui.add_space(left_pad);
                 render_pill(ui, &mut action);
             });
         } else {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
                 ui.add_space(4.0);
                 render_pill(ui, &mut action);
             });
@@ -390,8 +399,6 @@ pub fn render_lyrics_view(
 
             for (i, line) in lyrics.lines.iter().enumerate() {
                 let is_current = active_idx == Some(i) && inst_gap.is_none();
-                let is_past = active_idx.is_some_and(|act| i < act)
-                    || (active_idx == Some(i) && inst_gap.is_some());
                 let is_hovered = prev_hovered_idx == Some(i);
                 let dist = match active_idx {
                     Some(act) => i.abs_diff(act),
@@ -418,7 +425,6 @@ pub fn render_lyrics_view(
                     romaji,
                     effective_ms,
                     is_current,
-                    is_past,
                     is_hovered,
                     dist,
                     lyrics.has_word_sync || cfg.word_sync_estimate,
@@ -508,7 +514,13 @@ pub fn render_lyrics_view(
 
     // Hover-revealed borderless offset pill near bottom center (CLI / distraction-free mode)
     if cfg.show_offset_controls && cfg.auto_hide_offset_controls && lyrics.is_synced {
-        let hover_w = if cfg.track_offset_ms != 0 { 320.0_f32 } else { 260.0_f32 };
+        let hover_w = if cfg.track_offset_ms != 0 {
+            372.0_f32
+        } else if cfg.global_offset_ms != 0 {
+            320.0_f32
+        } else {
+            264.0_f32
+        };
         let hover_rect = Rect::from_center_size(
             pos2(viewport_rect.center().x, viewport_rect.bottom() - 20.0),
             vec2(hover_w.min(viewport_rect.width()), 30.0),
@@ -738,7 +750,6 @@ fn build_line_layout_job(
     romaji: Option<&str>,
     effective_ms: u64,
     is_current: bool,
-    _is_past: bool,
     is_hovered: bool,
     dist: usize,
     use_word_sweep: bool,

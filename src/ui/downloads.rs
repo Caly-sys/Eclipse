@@ -27,7 +27,7 @@ pub fn render_downloads_popover(
     }
 
     let screen_rect = ctx.screen_rect();
-    let popover_w = 380.0_f32;
+    let popover_w = 380.0_f32.min((screen_rect.width() - 24.0).max(240.0));
     let popover_h = (screen_rect.height() - 90.0).clamp(240.0, 540.0);
     let popover_pos = pos2(
         (screen_rect.max.x - popover_w - 14.0).max(10.0),
@@ -44,13 +44,21 @@ pub fn render_downloads_popover(
                 .rounding(Rounding::same(12.0))
                 .inner_margin(egui::Margin::symmetric(14.0, 12.0));
 
+            let body_max_y = popover_pos.y + popover_h - 12.0;
             ui.allocate_ui_with_layout(
                 vec2(popover_w, popover_h),
                 Layout::top_down(egui::Align::Min),
                 |ui| {
                     popover_frame.show(ui, |ui| {
-                        ui.set_min_width(popover_w - 28.0);
-                        ui.set_max_width(popover_w - 28.0);
+                        let inner_w = (popover_w - 28.0).max(180.0);
+                        ui.set_min_width(inner_w);
+                        ui.set_max_width(inner_w);
+                        ui.set_clip_rect(ui.clip_rect().intersect(
+                            egui::Rect::from_min_size(
+                                ui.cursor().min,
+                                vec2(inner_w, (popover_h - 24.0).max(80.0)),
+                            ),
+                        ));
 
                         // Header Bar: Title, Active Badge, Close Button
                         let active_count = stream_controller.active_downloads_count();
@@ -154,13 +162,14 @@ pub fn render_downloads_popover(
                         ui.separator();
                         ui.add_space(6.0);
 
-                        // Tab Content
+                        // Tab Content (bounded strictly within remaining popover height)
+                        let remaining_h = (body_max_y - ui.cursor().min.y).max(96.0);
                         match current_tab {
                             DownloadsTab::Queue => {
-                                render_queue_tab(ui, stream_controller, theme);
+                                render_queue_tab(ui, stream_controller, theme, remaining_h);
                             }
                             DownloadsTab::History => {
-                                render_history_tab(ui, stream_controller, player, theme);
+                                render_history_tab(ui, stream_controller, player, theme, remaining_h);
                             }
                         }
                     });
@@ -193,7 +202,12 @@ fn tab_button(ui: &mut Ui, label: &str, is_selected: bool, theme: &Theme) -> egu
     ui.add(btn)
 }
 
-fn render_queue_tab(ui: &mut Ui, stream_controller: &mut StreamController, theme: &Theme) {
+fn render_queue_tab(
+    ui: &mut Ui,
+    stream_controller: &mut StreamController,
+    theme: &Theme,
+    max_height: f32,
+) {
     let active_jobs: Vec<DownloadJob> = stream_controller
         .download_jobs
         .iter()
@@ -242,8 +256,10 @@ fn render_queue_tab(ui: &mut Ui, stream_controller: &mut StreamController, theme
 
     ui.add_space(4.0);
 
+    let scroll_max_h = (max_height - 36.0).max(60.0);
     ScrollArea::vertical()
         .id_salt("downloads_queue_scroll")
+        .max_height(scroll_max_h)
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing = vec2(0.0, 8.0);
@@ -260,28 +276,50 @@ fn render_queue_tab(ui: &mut Ui, stream_controller: &mut StreamController, theme
                         render_icon(ui, Icon::Music, 16.0, theme.accent);
                         ui.add_space(4.0);
 
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(job.track.display_title())
-                                        .size(12.5)
-                                        .color(Color32::WHITE)
-                                        .strong(),
+                        let info_w = (ui.available_width() - 26.0).max(80.0);
+                        ui.allocate_ui_with_layout(
+                            vec2(info_w, 34.0),
+                            Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                ui.set_clip_rect(ui.clip_rect().intersect(ui.max_rect()));
+                                ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+                                ui.horizontal(|ui| {
+                                    let title_w = (info_w - 52.0).max(40.0);
+                                    ui.allocate_ui_with_layout(
+                                        vec2(title_w, 16.0),
+                                        Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(job.track.display_title())
+                                                        .size(12.5)
+                                                        .color(Color32::WHITE)
+                                                        .strong(),
+                                                )
+                                                .truncate(),
+                                            );
+                                        },
+                                    );
+                                    pill_badge(
+                                        ui,
+                                        job.format.label(),
+                                        Color32::from_rgba_premultiplied(124, 77, 255, 30),
+                                        crate::ui::theme::readable_accent_fg(
+                                            theme.accent,
+                                            theme.surface,
+                                        ),
+                                    );
+                                });
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(job.track.display_artist())
+                                            .size(11.0)
+                                            .color(theme.text_muted),
+                                    )
+                                    .truncate(),
                                 );
-                                pill_badge(
-                                    ui,
-                                    job.format.label(),
-                                    Color32::from_rgba_premultiplied(124, 77, 255, 30),
-                                    theme.accent,
-                                );
-                            });
-                            ui.label(
-                                RichText::new(job.track.display_artist())
-                                    .size(11.0)
-                                    .color(theme.text_muted),
-                            );
-                        });
+                            },
+                        );
 
                         ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
                             if icon_button(ui, Icon::Close, 11.0, theme.text_muted).clicked() {
@@ -339,6 +377,7 @@ fn render_history_tab(
     stream_controller: &mut StreamController,
     player: &mut PlayerController,
     theme: &Theme,
+    max_height: f32,
 ) {
     let history_jobs: Vec<DownloadJob> = stream_controller
         .download_jobs
@@ -395,8 +434,10 @@ fn render_history_tab(
         return;
     }
 
+    let scroll_max_h = (max_height - 36.0).max(60.0);
     ScrollArea::vertical()
         .id_salt("downloads_history_scroll")
+        .max_height(scroll_max_h)
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing = vec2(0.0, 8.0);
@@ -426,28 +467,50 @@ fn render_history_tab(
                         render_icon(ui, icon, 16.0, icon_col);
                         ui.add_space(4.0);
 
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(job.track.display_title())
-                                        .size(12.5)
-                                        .color(Color32::WHITE)
-                                        .strong(),
+                        let info_w = (ui.available_width() - 26.0).max(80.0);
+                        ui.allocate_ui_with_layout(
+                            vec2(info_w, 34.0),
+                            Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                ui.set_clip_rect(ui.clip_rect().intersect(ui.max_rect()));
+                                ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+                                ui.horizontal(|ui| {
+                                    let title_w = (info_w - 52.0).max(40.0);
+                                    ui.allocate_ui_with_layout(
+                                        vec2(title_w, 16.0),
+                                        Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(job.track.display_title())
+                                                        .size(12.5)
+                                                        .color(Color32::WHITE)
+                                                        .strong(),
+                                                )
+                                                .truncate(),
+                                            );
+                                        },
+                                    );
+                                    pill_badge(
+                                        ui,
+                                        job.format.label(),
+                                        Color32::from_rgba_premultiplied(124, 77, 255, 30),
+                                        crate::ui::theme::readable_accent_fg(
+                                            theme.accent,
+                                            theme.surface,
+                                        ),
+                                    );
+                                });
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(job.track.display_artist())
+                                            .size(11.0)
+                                            .color(theme.text_muted),
+                                    )
+                                    .truncate(),
                                 );
-                                pill_badge(
-                                    ui,
-                                    job.format.label(),
-                                    Color32::from_rgba_premultiplied(124, 77, 255, 30),
-                                    theme.accent,
-                                );
-                            });
-                            ui.label(
-                                RichText::new(job.track.display_artist())
-                                    .size(11.0)
-                                    .color(theme.text_muted),
-                            );
-                        });
+                            },
+                        );
 
                         ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
                             if is_completed {
@@ -506,10 +569,20 @@ fn render_history_tab(
                                 err.as_str()
                             };
 
-                            ui.label(
-                                RichText::new(err_msg)
-                                    .size(11.0)
-                                    .color(Color32::from_rgb(248, 113, 113)),
+                            let err_w = (ui.available_width() - 78.0).max(60.0);
+                            ui.allocate_ui_with_layout(
+                                vec2(err_w, 18.0),
+                                Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(err_msg)
+                                                .size(11.0)
+                                                .color(Color32::from_rgb(248, 113, 113)),
+                                        )
+                                        .truncate(),
+                                    );
+                                },
                             );
 
                             ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
@@ -666,5 +739,40 @@ mod tests {
             assert!(job.error.is_none());
         }
         assert_eq!(controller.active_downloads_count(), 4);
+    }
+
+    #[test]
+    fn test_downloads_popover_bounds_large_queue_without_overflow() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(520.0, 620.0));
+        let mut controller = StreamController::default();
+        for i in 0..30 {
+            let mut job = DownloadJob::new(format!("job_{i}"), sample_track(&format!("t_{i}"), &format!("Long Track Title Number {i}")));
+            job.status = DownloadStatus::Queued;
+            controller.download_jobs.push(job);
+        }
+        let cfg = AppConfig::default();
+        let mut player = PlayerController::new(&cfg);
+        let theme = Theme::from_name("Eclipse", None);
+        let mut show = true;
+
+        let full_output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                render_downloads_popover(ctx, &mut controller, &mut player, &theme, &mut show);
+            },
+        );
+        assert!(show);
+        // Every clipped shape painted inside Foreground Area must remain inside the screen height
+        for clipped in &full_output.shapes {
+            assert!(
+                clipped.clip_rect.max.y <= screen.max.y + 1.0,
+                "Clipped shape overflowed screen height: {:?}",
+                clipped.clip_rect
+            );
+        }
     }
 }

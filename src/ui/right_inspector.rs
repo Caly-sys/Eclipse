@@ -453,7 +453,7 @@ fn render_now_playing_card(
     ui.add_space(6.0_f32);
 
     // Audio Quality Badge
-    crate::ui::bento_theme::quality_badge_pill(ui, &badge_label, is_hires, palette);
+    crate::ui::bento_theme::quality_badge_pill_on(ui, &badge_label, is_hires, palette, palette.bg_sidebar);
 
     action
 }
@@ -700,8 +700,9 @@ fn render_lyrics_tab(ui: &mut egui::Ui, ctx: &mut InspectorContext, palette: &Be
             } else {
                 "Search LRCLIB"
             };
+            let btn_fg = crate::ui::theme::readable_accent_fg(palette.accent, palette.bg_sidebar);
             let font_id = egui::FontId::proportional(11.5_f32);
-            let galley = ui.painter().layout_no_wrap(btn_text.to_string(), font_id, palette.accent);
+            let galley = ui.painter().layout_no_wrap(btn_text.to_string(), font_id, btn_fg);
             let btn_size = galley.size() + vec2(14.0_f32, 6.0_f32);
             let (btn_rect, btn_resp) = ui.allocate_exact_size(btn_size, egui::Sense::click());
             let is_hovered = btn_resp.hovered();
@@ -718,7 +719,7 @@ fn render_lyrics_tab(ui: &mut egui::Ui, ctx: &mut InspectorContext, palette: &Be
                 btn_rect.center().x - galley.size().x * 0.5_f32,
                 btn_rect.center().y - galley.size().y * 0.5_f32,
             );
-            ui.painter().galley(text_pos, galley, if is_hovered { palette.text_primary } else { palette.accent });
+            ui.painter().galley(text_pos, galley, if is_hovered { palette.text_primary } else { btn_fg });
 
             let btn_resp = btn_resp.on_hover_text("Search LRCLIB online for synchronized lyrics");
             if btn_resp.clicked() && !ctx.player.is_searching_lyrics {
@@ -927,29 +928,29 @@ pub fn render_right_inspector(
 
             ui.add_space(10.0_f32);
 
-            // 3. Body Section - Tab Contents in ScrollArea::vertical()
-            ScrollArea::vertical()
-                .id_salt("eclipse_right_inspector_scroll")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    match ctx.active_tab {
+            // 3. Body Section — Lyrics owns its own vertical ScrollArea; Queue & Details share the inspector scroll.
+            if ctx.active_tab == InspectorTab::Lyrics {
+                let l_action = render_lyrics_tab(ui, ctx, &palette);
+                if l_action != InspectorAction::None {
+                    action = l_action;
+                }
+            } else {
+                ScrollArea::vertical()
+                    .id_salt("eclipse_right_inspector_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| match ctx.active_tab {
                         InspectorTab::Queue => {
                             let q_action = render_queue_tab(ui, ctx, &palette);
                             if q_action != InspectorAction::None {
                                 action = q_action;
                             }
                         }
-                        InspectorTab::Lyrics => {
-                            let l_action = render_lyrics_tab(ui, ctx, &palette);
-                            if l_action != InspectorAction::None {
-                                action = l_action;
-                            }
-                        }
                         InspectorTab::Details => {
                             render_details_tab(ui, ctx, &palette);
                         }
-                    }
-                });
+                        InspectorTab::Lyrics => {}
+                    });
+            }
         });
     });
 
@@ -984,6 +985,7 @@ mod tests {
             has_art: false,
             folder: "".to_string(),
             added_at: 0.0,
+            ..Default::default()
         }
     }
 

@@ -18,18 +18,24 @@ pub enum VisualizerStyle {
     Scope,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct AudioSettings {
     pub output_device: String,
-    // shortcut: hidden from Settings UI until WASAPI exclusive output stream configuration is wired;
-    // kept in config for backwards-compatible deserialization.
+    pub audio_output_device: Option<String>,
     pub exclusive_mode: bool,
+    pub wasapi_exclusive: bool,
     // shortcut: hidden from Settings UI until cpal BufferSize configuration is wired;
     // kept in config for backwards-compatible deserialization.
     pub buffer_ms: u32,
     pub gapless_playback: bool,
     pub crossfade_sec: f32,
+    #[serde(default = "default_true")]
+    pub crossfade_skip_same_album: bool,
     pub fade_pause_resume_ms: u32,
     pub volume_leveling: String,
     // shortcut: hidden from Settings UI until runtime EBU R128 loudness measurement is implemented;
@@ -41,10 +47,13 @@ impl Default for AudioSettings {
     fn default() -> Self {
         Self {
             output_device: "System default".to_string(),
+            audio_output_device: None,
             exclusive_mode: false,
+            wasapi_exclusive: false,
             buffer_ms: 120,
             gapless_playback: true,
             crossfade_sec: 0.0,
+            crossfade_skip_same_album: true,
             fade_pause_resume_ms: 180,
             volume_leveling: "off".to_string(),
             smart_target_lufs: -14.0,
@@ -62,6 +71,72 @@ impl AudioSettings {
     pub const SMART_LUFS_MIN: f32 = -24.0;
     pub const SMART_LUFS_MAX: f32 = -9.0;
     pub const VOLUME_LEVELING_MODES: [&'static str; 4] = ["off", "rg_track", "rg_album", "smart_lufs"];
+
+    /// Returns the explicit output device name, or `None` when System Default is active.
+    pub fn resolved_output_device(&self) -> Option<&str> {
+        if let Some(ref dev) = self.audio_output_device {
+            let trimmed = dev.trim();
+            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("System default") {
+                return Some(trimmed);
+            }
+        }
+        let legacy = self.output_device.trim();
+        if legacy.is_empty() || legacy.eq_ignore_ascii_case("System default") {
+            None
+        } else {
+            Some(legacy)
+        }
+    }
+
+    /// Returns the legacy string representation ("System default" or explicit device name).
+    pub fn display_output_device(&self) -> &str {
+        self.resolved_output_device().unwrap_or("System default")
+    }
+
+    /// Updates both `audio_output_device` and legacy `output_device` in sync.
+    pub fn set_output_device(&mut self, device: Option<String>) {
+        let cleaned = device.and_then(|d| {
+            let t = d.trim().to_string();
+            if t.is_empty() || t.eq_ignore_ascii_case("System default") {
+                None
+            } else {
+                Some(t)
+            }
+        });
+        self.output_device = cleaned
+            .clone()
+            .unwrap_or_else(|| "System default".to_string());
+        self.audio_output_device = cleaned;
+    }
+
+    pub fn is_exclusive_enabled(&self) -> bool {
+        self.wasapi_exclusive || self.exclusive_mode
+    }
+
+    pub fn set_exclusive_enabled(&mut self, enabled: bool) {
+        self.wasapi_exclusive = enabled;
+        self.exclusive_mode = enabled;
+    }
+
+    /// Reconciles legacy (`output_device`, `exclusive_mode`) and new alias fields on load.
+    pub fn sync_aliases(&mut self) {
+        if self.audio_output_device.is_none() {
+            let legacy = self.output_device.trim();
+            if !legacy.is_empty() && !legacy.eq_ignore_ascii_case("System default") {
+                self.audio_output_device = Some(legacy.to_string());
+            }
+        }
+        self.output_device = self
+            .audio_output_device
+            .clone()
+            .filter(|d| !d.trim().is_empty() && !d.trim().eq_ignore_ascii_case("System default"))
+            .unwrap_or_else(|| "System default".to_string());
+        if self.wasapi_exclusive != self.exclusive_mode {
+            let combined = self.wasapi_exclusive || self.exclusive_mode;
+            self.wasapi_exclusive = combined;
+            self.exclusive_mode = combined;
+        }
+    }
 }
 
 // shortcut: Equalizer UI tab is hidden until an active 10-band biquad DSP filter graph
@@ -302,6 +377,143 @@ impl AppearanceSettings {
     }
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AlbumsFilter {
+    #[default]
+    Albums,
+    Singles,
+    All,
+}
+
+impl AlbumsFilter {
+    pub const OPTIONS: [(&'static str, &'static str); 3] = [
+        ("Albums", "Albums"),
+        ("Singles", "Singles"),
+        ("All", "All"),
+    ];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AlbumsFilter::Albums => "Albums",
+            AlbumsFilter::Singles => "Singles",
+            AlbumsFilter::All => "All",
+        }
+    }
+
+    pub fn from_str_value(val: &str) -> Self {
+        match val {
+            "Singles" => AlbumsFilter::Singles,
+            "All" => AlbumsFilter::All,
+            _ => AlbumsFilter::Albums,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AlbumSort {
+    #[default]
+    MostTracks,
+    TitleAz,
+    ArtistAz,
+    RecentlyAdded,
+}
+
+impl AlbumSort {
+    pub const OPTIONS: [(&'static str, &'static str); 4] = [
+        ("MostTracks", "Most Tracks"),
+        ("TitleAz", "Title A-Z"),
+        ("ArtistAz", "Artist A-Z"),
+        ("RecentlyAdded", "Recently Added"),
+    ];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AlbumSort::MostTracks => "MostTracks",
+            AlbumSort::TitleAz => "TitleAz",
+            AlbumSort::ArtistAz => "ArtistAz",
+            AlbumSort::RecentlyAdded => "RecentlyAdded",
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            AlbumSort::MostTracks => "Most Tracks",
+            AlbumSort::TitleAz => "Title A-Z",
+            AlbumSort::ArtistAz => "Artist A-Z",
+            AlbumSort::RecentlyAdded => "Recently Added",
+        }
+    }
+
+    pub fn from_str_value(val: &str) -> Self {
+        match val {
+            "TitleAz" => AlbumSort::TitleAz,
+            "ArtistAz" => AlbumSort::ArtistAz,
+            "RecentlyAdded" => AlbumSort::RecentlyAdded,
+            _ => AlbumSort::MostTracks,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ArtistsFilter {
+    #[default]
+    All,
+    MultiTrack,
+}
+
+impl ArtistsFilter {
+    pub const OPTIONS: [(&'static str, &'static str); 2] = [
+        ("All", "All"),
+        ("MultiTrack", "2+ Tracks"),
+    ];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ArtistsFilter::All => "All",
+            ArtistsFilter::MultiTrack => "MultiTrack",
+        }
+    }
+
+    pub fn from_str_value(val: &str) -> Self {
+        match val {
+            "MultiTrack" => ArtistsFilter::MultiTrack,
+            _ => ArtistsFilter::All,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ArtistSort {
+    #[default]
+    MostTracks,
+    NameAz,
+    RecentlyAdded,
+}
+
+impl ArtistSort {
+    pub const OPTIONS: [(&'static str, &'static str); 3] = [
+        ("MostTracks", "Most Tracks"),
+        ("NameAz", "Name A-Z"),
+        ("RecentlyAdded", "Recently Added"),
+    ];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ArtistSort::MostTracks => "MostTracks",
+            ArtistSort::NameAz => "NameAz",
+            ArtistSort::RecentlyAdded => "RecentlyAdded",
+        }
+    }
+
+    pub fn from_str_value(val: &str) -> Self {
+        match val {
+            "NameAz" => ArtistSort::NameAz,
+            "RecentlyAdded" => ArtistSort::RecentlyAdded,
+            _ => ArtistSort::MostTracks,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct LibrarySettings {
@@ -309,6 +521,10 @@ pub struct LibrarySettings {
     pub scan_on_startup: bool,
     pub ignore_short_clips: bool,
     pub write_genre_tags_to_files: bool,
+    pub albums_filter: AlbumsFilter,
+    pub albums_sort: AlbumSort,
+    pub artists_filter: ArtistsFilter,
+    pub artists_sort: ArtistSort,
 }
 
 impl Default for LibrarySettings {
@@ -318,6 +534,10 @@ impl Default for LibrarySettings {
             scan_on_startup: true,
             ignore_short_clips: false,
             write_genre_tags_to_files: false,
+            albums_filter: AlbumsFilter::default(),
+            albums_sort: AlbumSort::default(),
+            artists_filter: ArtistsFilter::default(),
+            artists_sort: ArtistSort::default(),
         }
     }
 }
@@ -924,8 +1144,7 @@ impl Default for AppConfig {
             library: LibrarySettings {
                 music_folders: folders,
                 scan_on_startup,
-                ignore_short_clips: false,
-                write_genre_tags_to_files: false,
+                ..LibrarySettings::default()
             },
             lyrics: LyricsSettings::default(),
             streaming: StreamingSettings::default(),
@@ -1023,16 +1242,73 @@ fn dirs_home() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-pub fn list_audio_devices() -> Vec<String> {
-    let mut devices = vec!["System default".to_string()];
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AudioDeviceInfo {
+    pub name: String,
+    pub is_default: bool,
+}
+
+/// Enumerates active audio render devices cleanly without mutating playback state.
+pub fn list_output_devices() -> Vec<AudioDeviceInfo> {
+    let mut result: Vec<AudioDeviceInfo> = Vec::new();
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(devs) = list_wasapi_render_devices() {
+            return devs;
+        }
+    }
+
     let host = cpal::default_host();
+    let default_name = host
+        .default_output_device()
+        .and_then(|d| d.name().ok());
     if let Ok(output_devices) = host.output_devices() {
         for device in output_devices {
             if let Ok(name) = device.name() {
-                if !devices.contains(&name) {
-                    devices.push(name);
+                if !result.iter().any(|d| d.name == name) {
+                    let is_default = default_name.as_deref() == Some(name.as_str());
+                    result.push(AudioDeviceInfo { name, is_default });
                 }
             }
+        }
+    }
+    result
+}
+
+#[cfg(target_os = "windows")]
+fn list_wasapi_render_devices() -> Option<Vec<AudioDeviceInfo>> {
+    let _ = wasapi::initialize_mta();
+    let enumerator = wasapi::DeviceEnumerator::new().ok()?;
+    let default_id = enumerator
+        .get_default_device(wasapi::Direction::Render)
+        .ok()
+        .and_then(|d| d.get_id().ok());
+    let collection = enumerator
+        .get_device_collection(wasapi::Direction::Render)
+        .ok()?;
+
+    let mut out = Vec::new();
+    for dev in (&collection).into_iter().flatten() {
+        if let Ok(name) = dev.get_friendlyname() {
+            if name.trim().is_empty() {
+                continue;
+            }
+            let id = dev.get_id().ok();
+            let is_default = default_id.is_some() && id == default_id;
+            if !out.iter().any(|existing: &AudioDeviceInfo| existing.name == name) {
+                out.push(AudioDeviceInfo { name, is_default });
+            }
+        }
+    }
+    Some(out)
+}
+
+pub fn list_audio_devices() -> Vec<String> {
+    let mut devices = vec!["System default".to_string()];
+    for dev in list_output_devices() {
+        if !devices.contains(&dev.name) {
+            devices.push(dev.name);
         }
     }
     devices
@@ -1078,6 +1354,7 @@ impl AppConfig {
             self.library.music_folders = self.music_folders.clone();
         }
         self.library.scan_on_startup = self.scan_on_startup;
+        self.audio.sync_aliases();
     }
 
     pub fn load() -> Self {
@@ -1724,5 +2001,76 @@ mod tests {
             ),
             Some(ShortcutAction::NextTrack)
         );
+    }
+
+    #[test]
+    fn test_audio_output_device_and_wasapi_exclusive_serde_isolated() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("settings.json");
+
+        // Legacy payload with `output_device` & `exclusive_mode` migrates cleanly on load
+        let legacy_json = r#"{
+            "audio": {
+                "output_device": "USB DAC Audio",
+                "exclusive_mode": true
+            }
+        }"#;
+        fs::write(&path, legacy_json).expect("write legacy");
+        let loaded = AppConfig::load_or_recover_from_path(&path);
+        assert_eq!(loaded.audio.resolved_output_device(), Some("USB DAC Audio"));
+        assert!(loaded.audio.is_exclusive_enabled());
+        assert!(loaded.audio.wasapi_exclusive);
+
+        // New setters synchronize both legacy & new fields across save/reload
+        let mut updated = AppConfig::default();
+        updated.audio.set_output_device(Some("Schiit Modi".to_string()));
+        updated.audio.set_exclusive_enabled(true);
+        updated.save_to_path(&path).expect("save");
+        let reloaded = AppConfig::load_or_recover_from_path(&path);
+        assert_eq!(reloaded.audio.audio_output_device.as_deref(), Some("Schiit Modi"));
+        assert_eq!(reloaded.audio.output_device, "Schiit Modi");
+        assert!(reloaded.audio.wasapi_exclusive);
+
+        updated.audio.set_output_device(None);
+        assert_eq!(updated.audio.display_output_device(), "System default");
+        assert_eq!(updated.audio.resolved_output_device(), None);
+    }
+
+    #[test]
+    fn test_albums_filter_and_sort_defaults_and_roundtrip_isolated() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("settings.json");
+
+        let def = AppConfig::default();
+        assert_eq!(def.library.albums_filter, AlbumsFilter::Albums);
+        assert_eq!(def.library.albums_sort, AlbumSort::MostTracks);
+
+        let mut cfg = AppConfig::default();
+        cfg.library.albums_filter = AlbumsFilter::Singles;
+        cfg.library.albums_sort = AlbumSort::ArtistAz;
+        cfg.save_to_path(&path).expect("save");
+
+        let reloaded = AppConfig::load_or_recover_from_path(&path);
+        assert_eq!(reloaded.library.albums_filter, AlbumsFilter::Singles);
+        assert_eq!(reloaded.library.albums_sort, AlbumSort::ArtistAz);
+    }
+
+    #[test]
+    fn test_artists_filter_and_sort_defaults_and_roundtrip_isolated() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("settings.json");
+
+        let def = AppConfig::default();
+        assert_eq!(def.library.artists_filter, ArtistsFilter::All);
+        assert_eq!(def.library.artists_sort, ArtistSort::MostTracks);
+
+        let mut cfg = AppConfig::default();
+        cfg.library.artists_filter = ArtistsFilter::MultiTrack;
+        cfg.library.artists_sort = ArtistSort::NameAz;
+        cfg.save_to_path(&path).expect("save");
+
+        let reloaded = AppConfig::load_or_recover_from_path(&path);
+        assert_eq!(reloaded.library.artists_filter, ArtistsFilter::MultiTrack);
+        assert_eq!(reloaded.library.artists_sort, ArtistSort::NameAz);
     }
 }

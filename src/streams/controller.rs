@@ -176,6 +176,7 @@ pub struct StreamController {
     pub current_prefetch: Arc<Mutex<Option<String>>>,
     pub promoted_to_playback: Arc<Mutex<HashMap<String, (u64, StreamTrack)>>>,
     pub shutdown_flag: Arc<AtomicBool>,
+    latest_stream_req_id: u64,
     data_dir: Option<std::path::PathBuf>,
 }
 
@@ -271,6 +272,7 @@ impl StreamController {
             current_prefetch,
             promoted_to_playback,
             shutdown_flag,
+            latest_stream_req_id: 0,
             data_dir,
         }
     }
@@ -403,6 +405,9 @@ impl StreamController {
 
     /// Play a stream track via cached YouTube audio playback with an explicit request ID.
     pub fn play_stream_track_with_id(&mut self, req_id: u64, track: StreamTrack) {
+        if req_id != 0 {
+            self.latest_stream_req_id = req_id;
+        }
         self.is_busy = true;
         self.last_error = None;
         let _ = self.send(StreamCommand::PlayStreamTrack { req_id, track });
@@ -821,14 +826,30 @@ impl StreamController {
                         state.is_playing = false;
                     }
                 }
-                StreamEvent::StreamPlaybackReady { track, .. } => {
+                StreamEvent::StreamPlaybackReady { req_id, track, .. } => {
+                    if self.latest_stream_req_id != 0
+                        && *req_id != 0
+                        && *req_id != self.latest_stream_req_id
+                    {
+                        continue;
+                    }
                     self.is_busy = false;
                     let mut state = self.active_state.clone().unwrap_or_default();
                     state.current_track = Some(track.clone());
                     state.is_playing = true;
                     self.active_state = Some(state);
                 }
-                StreamEvent::StreamPlaybackFailed { ref message, .. } => {
+                StreamEvent::StreamPlaybackFailed {
+                    req_id,
+                    ref message,
+                    ..
+                } => {
+                    if self.latest_stream_req_id != 0
+                        && *req_id != 0
+                        && *req_id != self.latest_stream_req_id
+                    {
+                        continue;
+                    }
                     self.last_error = Some(message.clone());
                     self.is_busy = false;
                 }
@@ -1878,7 +1899,11 @@ fn run_stream_worker(
 
             // If YouTube is active, dispatch real-time state updates from the webview player
             if active_provider_id.as_deref().map(|s| s.eq_ignore_ascii_case("youtube")).unwrap_or(false) {
-                let cur_state = p.playback_state.read().unwrap().clone();
+                let cur_state = p
+                    .playback_state
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
                 if cur_state.current_track.is_some() {
                     let _ = event_tx.send(StreamEvent::PlaybackStateUpdated {
                         provider_id: "youtube".to_string(),
@@ -2529,6 +2554,7 @@ mod tests {
             current_prefetch: Arc::new(Mutex::new(None)),
             promoted_to_playback: Arc::new(Mutex::new(HashMap::new())),
             shutdown_flag: Arc::new(AtomicBool::new(false)),
+            latest_stream_req_id: 0,
             data_dir: None,
         };
 

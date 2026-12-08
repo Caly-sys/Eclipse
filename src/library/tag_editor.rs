@@ -4,7 +4,7 @@ use lofty::flac::FlacFile;
 use lofty::ogg::OggPictureStorage;
 use lofty::picture::{MimeType, Picture, PictureType};
 use lofty::probe::Probe;
-use lofty::tag::{Accessor, Tag};
+use lofty::tag::{Accessor, ItemKey, Tag};
 use std::fs;
 use std::path::Path;
 
@@ -12,6 +12,7 @@ use std::path::Path;
 pub struct EditableTrackTags {
     pub title: String,
     pub artist: String,
+    pub album: String,
     pub cover_bytes: Option<Vec<u8>>,
     pub cover_dims: Option<(u32, u32)>,
 }
@@ -27,6 +28,7 @@ pub enum CoverEdit {
 pub struct TrackTagEdit {
     pub title: String,
     pub artist: String,
+    pub album: String,
     pub cover: CoverEdit,
 }
 
@@ -43,7 +45,7 @@ fn mime_from_str(mime: &str) -> MimeType {
     }
 }
 
-/// Read current editable metadata (title, artist, embedded front cover) from a local audio file.
+/// Read current editable metadata (title, artist, album, embedded front cover) from a local audio file.
 pub fn read_editable_tags(path: &Path) -> Result<EditableTrackTags, String> {
     if !path.is_file() {
         return Err(format!("File does not exist: {}", path.display()));
@@ -55,12 +57,16 @@ pub fn read_editable_tags(path: &Path) -> Result<EditableTrackTags, String> {
 
     let mut title = String::new();
     let mut artist = String::new();
+    let mut album = String::new();
     if let Some(tag) = tagged_file.primary_tag().or_else(|| tagged_file.first_tag()) {
         if let Some(t) = tag.title() {
             title = t.to_string();
         }
         if let Some(a) = tag.artist() {
             artist = a.to_string();
+        }
+        if let Some(al) = tag.album() {
+            album = al.to_string();
         }
     }
 
@@ -101,6 +107,7 @@ pub fn read_editable_tags(path: &Path) -> Result<EditableTrackTags, String> {
     Ok(EditableTrackTags {
         title,
         artist,
+        album,
         cover_bytes,
         cover_dims,
     })
@@ -215,6 +222,12 @@ pub fn write_track_tags(path: &Path, edit: &TrackTagEdit) -> Result<(), String> 
 
         tag.set_title(edit.title.trim().to_string());
         tag.set_artist(edit.artist.trim().to_string());
+        let trimmed_album = edit.album.trim();
+        if trimmed_album.is_empty() {
+            tag.remove_key(&ItemKey::AlbumTitle);
+        } else {
+            tag.set_album(trimmed_album.to_string());
+        }
 
         match &edit.cover {
             CoverEdit::Keep => {}
@@ -240,26 +253,28 @@ pub fn write_track_tags(path: &Path, edit: &TrackTagEdit) -> Result<(), String> 
 
     // Sync native FLAC picture blocks if caller removed or replaced CoverFront.
     if is_flac && !matches!(edit.cover, CoverEdit::Keep) {
-        if let Ok(mut f) = fs::OpenOptions::new().read(true).open(path) {
-            if let Ok(mut flac_file) =
-                FlacFile::read_from(&mut f, lofty::config::ParseOptions::new())
-            {
-                drop(f);
-                flac_file.remove_picture_type(PictureType::CoverFront);
-                if let CoverEdit::Replace { bytes, mime } = &edit.cover {
-                    let pic = Picture::new_unchecked(
-                        PictureType::CoverFront,
-                        Some(mime_from_str(mime)),
-                        None,
-                        bytes.clone(),
-                    );
-                    let _ = flac_file.insert_picture(pic, None);
-                }
-                flac_file
-                    .save_to_path(path, WriteOptions::default())
-                    .map_err(|e| format!("Failed to save FLAC picture block: {e}"))?;
-            }
+        let mut f = fs::OpenOptions::new()
+            .read(true)
+            .open(path)
+            .map_err(|e| format!("Failed to open FLAC for picture sync: {e}"))?;
+        let mut flac_file = FlacFile::read_from(&mut f, lofty::config::ParseOptions::new())
+            .map_err(|e| format!("Failed to read FLAC picture blocks: {e}"))?;
+        drop(f);
+        flac_file.remove_picture_type(PictureType::CoverFront);
+        if let CoverEdit::Replace { bytes, mime } = &edit.cover {
+            let pic = Picture::new_unchecked(
+                PictureType::CoverFront,
+                Some(mime_from_str(mime)),
+                None,
+                bytes.clone(),
+            );
+            flac_file
+                .insert_picture(pic, None)
+                .map_err(|e| format!("Failed to insert FLAC cover picture: {e}"))?;
         }
+        flac_file
+            .save_to_path(path, WriteOptions::default())
+            .map_err(|e| format!("Failed to save FLAC picture block: {e}"))?;
     }
 
     Ok(())
@@ -318,6 +333,7 @@ mod tests {
             &TrackTagEdit {
                 title: "夜に駆ける".to_string(),
                 artist: "YOASOBI".to_string(),
+                album: "THE BOOK".to_string(),
                 cover: CoverEdit::Replace {
                     bytes: png1.clone(),
                     mime: "image/png".to_string(),
@@ -329,16 +345,18 @@ mod tests {
         let read1 = read_editable_tags(&wav_path).expect("read back");
         assert_eq!(read1.title, "夜に駆ける");
         assert_eq!(read1.artist, "YOASOBI");
+        assert_eq!(read1.album, "THE BOOK");
         assert_eq!(read1.cover_bytes.as_deref(), Some(png1.as_slice()));
         assert_eq!(read1.cover_dims, Some((32, 32)));
 
-        // Replace cover -> ensures old CoverFront removed and no duplicates stack
+        // Replace cover and clear album -> ensures old CoverFront removed and ALBUM cleared
         let png2 = make_png_bytes(40, 180, 220, 16);
         write_track_tags(
             &wav_path,
             &TrackTagEdit {
                 title: "Edited Title".to_string(),
                 artist: "Edited Artist".to_string(),
+                album: "".to_string(),
                 cover: CoverEdit::Replace {
                     bytes: png2.clone(),
                     mime: "image/png".to_string(),
@@ -358,6 +376,7 @@ mod tests {
         let read2 = read_editable_tags(&wav_path).unwrap();
         assert_eq!(read2.title, "Edited Title");
         assert_eq!(read2.artist, "Edited Artist");
+        assert_eq!(read2.album, "");
         assert_eq!(read2.cover_bytes.as_deref(), Some(png2.as_slice()));
 
         // Remove cover
@@ -366,11 +385,13 @@ mod tests {
             &TrackTagEdit {
                 title: "Edited Title".to_string(),
                 artist: "Edited Artist".to_string(),
+                album: "Fixed Album".to_string(),
                 cover: CoverEdit::Remove,
             },
         )
         .expect("remove cover");
         let read3 = read_editable_tags(&wav_path).unwrap();
+        assert_eq!(read3.album, "Fixed Album");
         assert!(read3.cover_bytes.is_none());
     }
 
@@ -394,12 +415,21 @@ mod tests {
         db.toggle_favorite(track_id).unwrap();
         db.set_track_lyrics_offset(&track.path, 350).unwrap();
 
-        db.update_track_metadata(track_id, "New Title", "New Artist", true, 99_999, 1_700_000_999.0)
-            .unwrap();
+        db.update_track_metadata(
+            track_id,
+            "New Title",
+            "New Artist",
+            "New Album",
+            true,
+            99_999,
+            1_700_000_999.0,
+        )
+        .unwrap();
 
         let updated = db.get_track_by_path(&track.path).unwrap().unwrap();
         assert_eq!(updated.title, "New Title");
         assert_eq!(updated.artist, "New Artist");
+        assert_eq!(updated.album, "New Album");
         assert!(updated.has_art);
         assert_eq!(updated.file_size, 99_999);
         assert_eq!(updated.play_count, 1);

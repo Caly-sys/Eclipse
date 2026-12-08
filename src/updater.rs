@@ -621,11 +621,13 @@ impl UpdaterController {
 
         let tmp_path = self
             .staged_standalone_path
-            .take()
-            .ok_or_else(|| "No verified standalone update file staged".to_string())?;
+            .as_ref()
+            .ok_or_else(|| "No verified standalone update file staged".to_string())?
+            .clone();
 
         self_replace::self_replace(&tmp_path)
             .map_err(|e| format!("Failed to replace executable: {e}"))?;
+        self.staged_standalone_path = None;
         let _ = fs::remove_file(&tmp_path);
 
         let exe = std::env::current_exe()

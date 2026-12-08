@@ -511,8 +511,9 @@ fn render_nav_item_collapsed(
 
     let pill_rect = rect.shrink2(vec2(8.0, 2.0));
 
+    let active_fg = crate::ui::theme::readable_accent_fg(palette.accent, palette.bg_sidebar);
     let (bg_fill, icon_color) = if is_selected {
-        (palette.accent_soft, palette.accent)
+        (palette.accent_soft, active_fg)
     } else if is_hovered {
         (palette.bg_card_hover, palette.text_primary)
     } else {
@@ -527,7 +528,7 @@ fn render_nav_item_collapsed(
             pos2(pill_rect.min.x + 2.0, pill_rect.center().y - 8.0),
             vec2(3.0, 16.0),
         );
-        ui.painter().rect_filled(bar_rect, Rounding::same(1.5), palette.accent);
+        ui.painter().rect_filled(bar_rect, Rounding::same(1.5), active_fg);
     }
 
     // Centered 16px icon / thumbnail

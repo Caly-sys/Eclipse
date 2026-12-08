@@ -307,7 +307,17 @@ fn render_synced_lyrics_card(
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         track.id.hash(&mut hasher);
-        if let Some(ref lyrics) = player.lyrics {
+        if is_search_open {
+            render_lrclib_search_drawer(
+                ui,
+                player,
+                palette,
+                track.display_title(),
+                track.display_artist(),
+                &mut is_search_open,
+                &mut search_query,
+            );
+        } else if let Some(ref lyrics) = player.lyrics {
             lyrics.lines.len().hash(&mut hasher);
             if let Some(first) = lyrics.lines.first() {
                 first.timestamp_ms.hash(&mut hasher);
@@ -420,272 +430,15 @@ fn render_synced_lyrics_card(
         seam_divider(ui, palette);
 
         if is_search_open {
-            let mut picked_record = None;
-            let mut trigger_search_query = None;
-
-            // Inline LRCLIB Search Drawer inside Synced Lyrics card with Stroke::NONE
-            let drawer_card = egui::Frame::none()
-                .fill(palette.bg_center)
-                .rounding(Rounding::same(10.0))
-                .stroke(Stroke::NONE)
-                .inner_margin(egui::Margin::same(12.0));
-
-            drawer_card.show(ui, |ui| {
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(0.0, 8.0);
-
-                    // Header: "Search LRCLIB Online" and vector Close button
-                    ui.horizontal(|ui| {
-                        let (s_icon_box, _) = ui.allocate_exact_size(vec2(14.0, 14.0), egui::Sense::hover());
-                        paint_icon(ui.painter(), Icon::Search, s_icon_box, palette.accent);
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new("Search LRCLIB Online")
-                                .size(13.0)
-                                .color(palette.text_primary)
-                                .strong(),
-                        );
-
-                        ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-                            let close_resp = vector_icon_button(ui, Icon::Close, 14.0, palette.text_muted);
-                            if close_resp.hovered() {
-                                close_resp.clone().on_hover_text("Close Search Drawer");
-                            }
-                            if close_resp.clicked() {
-                                is_search_open = false;
-                            }
-                        });
-                    });
-
-                    // Search input row: Text input + "Search" button
-                    ui.horizontal(|ui| {
-                        let btn_w = 72.0;
-                        let input_w = (ui.available_width() - btn_w - 8.0).max(100.0);
-
-                        let mut enter_pressed = false;
-                        let input_frame = egui::Frame::none()
-                            .fill(palette.bg_sidebar)
-                            .rounding(Rounding::same(6.0))
-                            .stroke(Stroke::NONE)
-                            .inner_margin(egui::Margin::symmetric(8.0, 4.0));
-
-                        input_frame.show(ui, |ui| {
-                            let edit_resp = ui.add(
-                                egui::TextEdit::singleline(&mut search_query)
-                                    .hint_text("Title Artist...")
-                                    .desired_width(input_w)
-                                    .text_color(palette.text_primary)
-                                    .frame(false),
-                            );
-                            if edit_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                                enter_pressed = true;
-                            }
-                        });
-
-                        let search_btn = egui::Button::new(
-                            RichText::new("Search")
-                                .color(Color32::from_rgb(11, 9, 20))
-                                .size(12.5)
-                                .strong(),
-                        )
-                        .fill(palette.accent)
-                        .stroke(Stroke::NONE)
-                        .rounding(Rounding::same(6.0))
-                        .min_size(vec2(btn_w, 28.0));
-
-                        let search_clicked = ui.add(search_btn).clicked();
-
-                        if (search_clicked || enter_pressed) && !search_query.trim().is_empty() {
-                            trigger_search_query = Some(search_query.trim().to_string());
-                        }
-                    });
-
-                    seam_divider(ui, palette);
-
-                    // Drawer Body: Searching, Error, Results, or Empty prompt
-                    if player.is_searching_lyrics {
-                        ui.add_space(24.0);
-                        ui.vertical_centered(|ui| {
-                            let (spk_box, _) = ui.allocate_exact_size(vec2(20.0, 20.0), egui::Sense::hover());
-                            paint_icon(ui.painter(), Icon::Sparkle, spk_box, palette.accent);
-                            ui.add_space(8.0);
-                            ui.label(
-                                RichText::new("Searching LRCLIB online...")
-                                    .color(palette.text_secondary)
-                                    .size(13.0),
-                            );
-                        });
-                        ui.add_space(24.0);
-                    } else if let Some(ref err) = player.manual_search_error {
-                        ui.add_space(16.0);
-                        ui.vertical_centered(|ui| {
-                            ui.label(
-                                RichText::new(format!("Search failed: {}", err))
-                                    .color(Color32::from_rgb(248, 113, 113))
-                                    .size(12.5),
-                            );
-                        });
-                        ui.add_space(16.0);
-                    } else if let Some(ref results) = player.manual_search_results {
-                        if results.is_empty() {
-                            ui.add_space(24.0);
-                            ui.vertical_centered(|ui| {
-                                ui.label(
-                                    RichText::new("No matching lyrics found on LRCLIB.")
-                                        .color(palette.text_muted)
-                                        .size(13.0),
-                                );
-                                ui.add_space(4.0);
-                                ui.label(
-                                    RichText::new("Try adjusting the title or artist in your search query.")
-                                        .color(palette.text_muted)
-                                        .size(11.5),
-                                );
-                            });
-                            ui.add_space(24.0);
-                        } else {
-                            ScrollArea::vertical()
-                                .id_salt("manual_lyrics_search_results_scroll")
-                                .auto_shrink([false, false])
-                                .show(ui, |ui| {
-                                    ui.spacing_mut().item_spacing = vec2(0.0, 6.0);
-
-                                    for record in results {
-                                        let dur_str = record
-                                            .duration
-                                            .map(format_time_secs)
-                                            .unwrap_or_else(|| "--:--".to_string());
-
-                                        let album_display = record
-                                            .album_name
-                                            .as_deref()
-                                            .unwrap_or("Unknown Album");
-
-                                        let title_display = if !record.track_name.is_empty() {
-                                            &record.track_name
-                                        } else if let Some(ref n) = record.name {
-                                            n
-                                        } else {
-                                            "Unknown Title"
-                                        };
-
-                                        let item_frame = egui::Frame::none()
-                                            .fill(palette.bg_card)
-                                            .stroke(Stroke::NONE)
-                                            .rounding(Rounding::same(8.0))
-                                            .inner_margin(egui::Margin::symmetric(10.0, 8.0));
-
-                                        let item_resp = item_frame.show(ui, |ui| {
-                                            ui.horizontal(|ui| {
-                                                ui.vertical(|ui| {
-                                                    ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
-                                                    ui.label(
-                                                        RichText::new(title_display)
-                                                            .size(13.0)
-                                                            .color(palette.text_primary)
-                                                            .strong(),
-                                                    );
-
-                                                    let sub_str = format!(
-                                                        "{} · {} · {}",
-                                                        record.artist_name, album_display, dur_str
-                                                    );
-                                                    ui.label(
-                                                        RichText::new(sub_str)
-                                                            .size(11.0)
-                                                            .color(palette.text_muted),
-                                                    );
-                                                });
-
-                                                ui.with_layout(
-                                                    Layout::right_to_left(egui::Align::Center),
-                                                    |ui| {
-                                                        if record
-                                                            .synced_lyrics
-                                                            .as_ref()
-                                                            .is_some_and(|s| !s.trim().is_empty())
-                                                        {
-                                                            pill_badge(
-                                                                ui,
-                                                                "SYNCED",
-                                                                palette.accent_soft,
-                                                                palette.accent,
-                                                            );
-                                                        } else if record.instrumental {
-                                                            pill_badge(
-                                                                ui,
-                                                                "INSTRUMENTAL",
-                                                                Color32::from_rgba_unmultiplied(255, 178, 92, 45),
-                                                                Color32::from_rgb(255, 178, 92),
-                                                            );
-                                                        } else {
-                                                            pill_badge(
-                                                                ui,
-                                                                "PLAIN",
-                                                                palette.bg_sidebar,
-                                                                palette.text_muted,
-                                                            );
-                                                        }
-                                                    },
-                                                );
-                                            });
-                                        });
-
-                                        let interact = item_resp.response.interact(egui::Sense::click());
-                                        if interact.hovered() {
-                                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                                            ui.painter().rect_filled(
-                                                item_resp.response.rect,
-                                                Rounding::same(8.0),
-                                                palette.bg_card_hover,
-                                            );
-                                        }
-                                        if interact.clicked() {
-                                            picked_record = Some(record.clone());
-                                        }
-                                    }
-                                });
-                        }
-                    } else {
-                        // Initial prompt inside drawer
-                        ui.add_space(16.0);
-                        ui.vertical_centered(|ui| {
-                            ui.label(
-                                RichText::new("Enter title or artist to search LRCLIB online.")
-                                    .color(palette.text_muted)
-                                    .size(12.5),
-                            );
-                            ui.add_space(8.0);
-                            let quick_search_btn = egui::Button::new(
-                                RichText::new(format!("Search \"{}\"", search_query.trim()))
-                                    .color(palette.text_primary)
-                                    .size(12.0),
-                            )
-                            .fill(palette.bg_sidebar)
-                            .stroke(Stroke::NONE)
-                            .rounding(Rounding::same(6.0))
-                            .min_size(vec2(140.0, 28.0));
-
-                            if ui.add(quick_search_btn).clicked() && !search_query.trim().is_empty() {
-                                trigger_search_query = Some(search_query.trim().to_string());
-                            }
-                        });
-                        ui.add_space(16.0);
-                    }
-                });
-            });
-
-            if let Some(q) = trigger_search_query {
-                player.search_lyrics_manual(
-                    &q,
-                    Some(&track.title),
-                    Some(&track.artist),
-                );
-            }
-            if let Some(rec) = picked_record {
-                player.apply_custom_lyrics(&rec);
-                is_search_open = false;
-            }
+            render_lrclib_search_drawer(
+                ui,
+                player,
+                palette,
+                &track.title,
+                &track.artist,
+                &mut is_search_open,
+                &mut search_query,
+            );
         } else if player.is_loading_lyrics {
             ui.add_space(48.0);
             ui.vertical_centered(|ui| {
@@ -809,7 +562,13 @@ fn render_audio_analyzer_card(
                 );
             });
             ui.add_space(4.0);
-            render_audio_analyzer_badge(ui, track, palette);
+            ui.horizontal_wrapped(|ui| {
+                render_audio_analyzer_badge(ui, track, palette);
+                ui.add_space(6.0);
+                if segmented_tab_button(ui, "Spectrum", player.show_spectrum, palette).clicked() {
+                    player.show_spectrum = !player.show_spectrum;
+                }
+            });
         } else {
             ui.horizontal(|ui| {
                 render_icon(ui, Icon::BarChart, 14.0, palette.accent);
@@ -1440,7 +1199,7 @@ fn render_lyrics_empty_state(
 
         let btn = egui::Button::new(
             RichText::new("Search LRCLIB")
-                .color(Color32::from_rgb(11, 9, 20))
+                .color(crate::ui::theme::contrast_text_for(palette.accent))
                 .size(13.5)
                 .strong(),
         )
@@ -1826,7 +1585,17 @@ fn render_stream_lyrics_card(
 
         seam_divider(ui, palette);
 
-        if let Some(ref lyrics) = player.lyrics {
+        if is_search_open {
+            render_lrclib_search_drawer(
+                ui,
+                player,
+                palette,
+                track.display_title(),
+                track.display_artist(),
+                &mut is_search_open,
+                &mut search_query,
+            );
+        } else if let Some(ref lyrics) = player.lyrics {
             if lyrics.lines.is_empty() {
                 render_stream_lyrics_empty_state(ui, palette, &mut is_search_open);
             } else {
@@ -2000,7 +1769,7 @@ fn render_stream_lyrics_empty_state(ui: &mut Ui, palette: &BentoPalette, is_sear
 
         let btn = egui::Button::new(
             RichText::new("Search LRCLIB Online")
-                .color(Color32::from_rgb(11, 9, 20))
+                .color(crate::ui::theme::contrast_text_for(palette.accent))
                 .size(13.5)
                 .strong(),
         )
@@ -2012,6 +1781,305 @@ fn render_stream_lyrics_empty_state(ui: &mut Ui, palette: &BentoPalette, is_sear
             *is_search_open = true;
         }
     });
+}
+
+fn render_lrclib_search_drawer(
+    ui: &mut egui::Ui,
+    player: &mut PlayerController,
+    palette: &BentoPalette,
+    track_title: &str,
+    track_artist: &str,
+    is_search_open: &mut bool,
+    search_query: &mut String,
+) {
+    let mut picked_record = None;
+    let mut trigger_search_query = None;
+
+    let drawer_card = egui::Frame::none()
+        .fill(palette.bg_center)
+        .rounding(Rounding::same(10.0))
+        .stroke(Stroke::NONE)
+        .inner_margin(egui::Margin::same(12.0));
+
+    drawer_card.show(ui, |ui| {
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing = vec2(0.0, 8.0);
+
+            ui.horizontal(|ui| {
+                let (s_icon_box, _) = ui.allocate_exact_size(vec2(14.0, 14.0), egui::Sense::hover());
+                paint_icon(
+                    ui.painter(),
+                    Icon::Search,
+                    s_icon_box,
+                    crate::ui::theme::readable_accent_fg(palette.accent, palette.bg_center),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Search LRCLIB Online")
+                        .size(13.0)
+                        .color(palette.text_primary)
+                        .strong(),
+                );
+
+                ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                    let close_resp = vector_icon_button(ui, Icon::Close, 14.0, palette.text_muted);
+                    if close_resp.hovered() {
+                        close_resp.clone().on_hover_text("Close Search Drawer");
+                    }
+                    if close_resp.clicked() {
+                        *is_search_open = false;
+                    }
+                });
+            });
+
+            ui.horizontal(|ui| {
+                let btn_w = 72.0;
+                let input_w = (ui.available_width() - btn_w - 8.0).max(80.0);
+
+                let mut enter_pressed = false;
+                let input_frame = egui::Frame::none()
+                    .fill(palette.bg_sidebar)
+                    .rounding(Rounding::same(6.0))
+                    .stroke(Stroke::NONE)
+                    .inner_margin(egui::Margin::symmetric(8.0, 4.0));
+
+                input_frame.show(ui, |ui| {
+                    let edit_resp = ui.add(
+                        egui::TextEdit::singleline(search_query)
+                            .hint_text("Title Artist...")
+                            .desired_width(input_w)
+                            .text_color(palette.text_primary)
+                            .frame(false),
+                    );
+                    if edit_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        enter_pressed = true;
+                    }
+                });
+
+                let search_btn = egui::Button::new(
+                    RichText::new("Search")
+                        .color(crate::ui::theme::contrast_text_for(palette.accent))
+                        .size(12.5)
+                        .strong(),
+                )
+                .fill(palette.accent)
+                .stroke(Stroke::NONE)
+                .rounding(Rounding::same(6.0))
+                .min_size(vec2(btn_w, 28.0));
+
+                let search_clicked = ui.add(search_btn).clicked();
+                if (search_clicked || enter_pressed) && !search_query.trim().is_empty() {
+                    trigger_search_query = Some(search_query.trim().to_string());
+                }
+            });
+
+            seam_divider(ui, palette);
+
+            if player.is_searching_lyrics {
+                ui.add_space(24.0);
+                ui.vertical_centered(|ui| {
+                    let (spk_box, _) = ui.allocate_exact_size(vec2(20.0, 20.0), egui::Sense::hover());
+                    paint_icon(ui.painter(), Icon::Sparkle, spk_box, palette.accent);
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new("Searching LRCLIB online...")
+                            .color(palette.text_secondary)
+                            .size(13.0),
+                    );
+                });
+                ui.add_space(24.0);
+            } else if let Some(ref err) = player.manual_search_error {
+                ui.add_space(16.0);
+                ui.vertical_centered(|ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("Search failed: {}", err))
+                                .color(Color32::from_rgb(248, 113, 113))
+                                .size(12.5),
+                        )
+                        .wrap(),
+                    );
+                });
+                ui.add_space(16.0);
+            } else if let Some(ref results) = player.manual_search_results {
+                if results.is_empty() {
+                    ui.add_space(24.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            RichText::new("No matching lyrics found on LRCLIB.")
+                                .color(palette.text_muted)
+                                .size(13.0),
+                        );
+                        ui.add_space(4.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new("Try adjusting the title or artist in your search query.")
+                                    .color(palette.text_muted)
+                                    .size(11.5),
+                            )
+                            .wrap(),
+                        );
+                    });
+                    ui.add_space(24.0);
+                } else {
+                    ScrollArea::vertical()
+                        .id_salt("manual_lyrics_search_results_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing = vec2(0.0, 6.0);
+
+                            for record in results {
+                                let dur_str = record
+                                    .duration
+                                    .map(format_time_secs)
+                                    .unwrap_or_else(|| "--:--".to_string());
+
+                                let album_display = record
+                                    .album_name
+                                    .as_deref()
+                                    .unwrap_or("Unknown Album");
+
+                                let title_display = if !record.track_name.is_empty() {
+                                    &record.track_name
+                                } else if let Some(ref n) = record.name {
+                                    n
+                                } else {
+                                    "Unknown Title"
+                                };
+
+                                let item_frame = egui::Frame::none()
+                                    .fill(palette.bg_card)
+                                    .stroke(Stroke::NONE)
+                                    .rounding(Rounding::same(8.0))
+                                    .inner_margin(egui::Margin::symmetric(10.0, 8.0));
+
+                                let item_resp = item_frame.show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        let text_w = (ui.available_width() - 96.0).max(80.0);
+                                        ui.allocate_ui_with_layout(
+                                            vec2(text_w, 34.0),
+                                            Layout::top_down(egui::Align::Min),
+                                            |ui| {
+                                                ui.set_clip_rect(ui.max_rect());
+                                                ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(title_display)
+                                                            .size(13.0)
+                                                            .color(palette.text_primary)
+                                                            .strong(),
+                                                    )
+                                                    .truncate(),
+                                                );
+
+                                                let sub_str = format!(
+                                                    "{} · {} · {}",
+                                                    record.artist_name, album_display, dur_str
+                                                );
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(sub_str)
+                                                            .size(11.0)
+                                                            .color(palette.text_muted),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            },
+                                        );
+
+                                        ui.with_layout(
+                                            Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if record
+                                                    .synced_lyrics
+                                                    .as_ref()
+                                                    .is_some_and(|s| !s.trim().is_empty())
+                                                {
+                                                    pill_badge(
+                                                        ui,
+                                                        "SYNCED",
+                                                        palette.accent_soft,
+                                                        crate::ui::theme::readable_accent_fg(
+                                                            palette.accent,
+                                                            palette.bg_card,
+                                                        ),
+                                                    );
+                                                } else if record.instrumental {
+                                                    pill_badge(
+                                                        ui,
+                                                        "INSTRUMENTAL",
+                                                        Color32::from_rgba_unmultiplied(255, 178, 92, 45),
+                                                        Color32::from_rgb(255, 178, 92),
+                                                    );
+                                                } else {
+                                                    pill_badge(
+                                                        ui,
+                                                        "PLAIN",
+                                                        palette.bg_sidebar,
+                                                        palette.text_muted,
+                                                    );
+                                                }
+                                            },
+                                        );
+                                    });
+                                });
+
+                                let interact = item_resp.response.interact(egui::Sense::click());
+                                if interact.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    ui.painter().rect_stroke(
+                                        item_resp.response.rect,
+                                        Rounding::same(8.0),
+                                        Stroke::new(1.0_f32, palette.accent),
+                                    );
+                                }
+                                if interact.clicked() {
+                                    picked_record = Some(record.clone());
+                                }
+                            }
+                        });
+                }
+            } else {
+                ui.add_space(16.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        RichText::new("Enter title or artist to search LRCLIB online.")
+                            .color(palette.text_muted)
+                            .size(12.5),
+                    );
+                    ui.add_space(8.0);
+                    let trimmed = search_query.trim();
+                    let short_q = if trimmed.chars().count() > 36 {
+                        format!("{}...", trimmed.chars().take(33).collect::<String>())
+                    } else {
+                        trimmed.to_string()
+                    };
+                    let quick_search_btn = egui::Button::new(
+                        RichText::new(format!("Search \"{short_q}\""))
+                            .color(palette.text_primary)
+                            .size(12.0),
+                    )
+                    .fill(palette.bg_sidebar)
+                    .stroke(Stroke::NONE)
+                    .rounding(Rounding::same(6.0))
+                    .min_size(vec2(140.0, 28.0));
+
+                    if ui.add(quick_search_btn).clicked() && !trimmed.is_empty() {
+                        trigger_search_query = Some(trimmed.to_string());
+                    }
+                });
+                ui.add_space(16.0);
+            }
+        });
+    });
+
+    if let Some(q) = trigger_search_query {
+        player.search_lyrics_manual(&q, Some(track_title), Some(track_artist));
+    }
+    if let Some(rec) = picked_record {
+        player.apply_custom_lyrics(&rec);
+        *is_search_open = false;
+    }
 }
 
 #[cfg(test)]
@@ -2139,6 +2207,7 @@ mod tests {
                     play_count: 7,
                     file_size: 8192,
                     added_at: 0.0,
+                    ..Default::default()
                 };
                 player.load_queue(vec![track], 0);
 
@@ -2187,6 +2256,7 @@ mod tests {
                         play_count: 5,
                         file_size: 1024,
                         added_at: 0.0,
+                    ..Default::default()
                     };
                     player.load_queue(vec![track], 0);
 
@@ -2227,6 +2297,7 @@ mod tests {
                     play_count: 3,
                     file_size: 40960,
                     added_at: 0.0,
+                    ..Default::default()
                 };
                 player.load_queue(vec![track], 0);
 
@@ -2321,6 +2392,7 @@ mod tests {
                     play_count: 5,
                     file_size: 20480,
                     added_at: 0.0,
+                    ..Default::default()
                 };
                 player.load_queue(vec![track], 0);
 

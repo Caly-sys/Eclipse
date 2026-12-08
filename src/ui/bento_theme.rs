@@ -465,18 +465,23 @@ pub fn apply_bento_visuals(ctx: &egui::Context, palette: &BentoPalette) {
     });
 }
 
-/// Convenience overload using default Eclipse palette.
-pub fn apply_bento_visuals_default(ctx: &egui::Context) {
-    apply_bento_visuals(ctx, &BentoPalette::default());
-}
-
 /// Draws a clean quality badge pill:
 /// - If `is_hires`: dark amber-gold glass.
 /// - Else (standard lossless / format): accent-tinted soft glass with Stroke::NONE.
 /// - Text font: proportional 9.5px bold, rounding 5.0px.
 pub fn quality_badge_pill(ui: &mut Ui, label: &str, is_hires: bool, palette: &BentoPalette) -> Response {
+    quality_badge_pill_on(ui, label, is_hires, palette, palette.bg_player_bar)
+}
+
+pub fn quality_badge_pill_on(
+    ui: &mut Ui,
+    label: &str,
+    is_hires: bool,
+    palette: &BentoPalette,
+    surface_bg: Color32,
+) -> Response {
     let (bg, border_stroke, text_col, radius) = if palette.supports_cli_mode {
-        let fg = contrast_text_for(palette.bg_player_bar);
+        let fg = contrast_text_for(surface_bg);
         (
             Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 22),
             Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 64)),

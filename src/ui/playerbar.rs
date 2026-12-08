@@ -112,6 +112,7 @@ mod tests {
             play_count: 0,
             file_size: 1024,
             added_at: 0.0,
+            ..Default::default()
         };
         player.load_queue(vec![track], 0);
         let (_pos, dur) = current_playback_time(&player, Some(&stream_ctrl));

@@ -324,21 +324,73 @@ impl WallpaperState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HelpCategory {
+    All,
+    Library,
+    Audio,
+    Visuals,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SeekTarget {
+    AbsoluteSecs(f64),
+    RelativeSecs(f64),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueueNextTarget {
+    Index(usize),
+    Query(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CliTrimAction {
+    Show,
+    SetStart,
+    SetEnd,
+    Clear,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum CliCommand {
     Empty,
     Clear,
-    Help,
+    Help(HelpCategory),
     Play,
+    PlayPause,
+    Pick(usize),
     PlaySong(String),
+    FindTracks(String),
     ListPlaylists,
     PlayPlaylist(String),
+    PlaylistAdd(String),
+    ListAlbums,
+    PlayAlbum(String),
+    ListArtists,
+    PlayArtist(String),
     ShowQueue,
     QueueAdd(String),
+    QueueNext(QueueNextTarget),
     QueueJump(usize),
+    QueueRemove(usize),
     QueueClear,
+    ToggleFavorite,
+    ListFavorites,
+    RandomMix(Option<usize>),
+    Seek(SeekTarget),
+    ListDevices,
+    SelectDevice(String),
+    Exclusive(Option<bool>),
+    CrossfadeShow,
+    Crossfade(f32),
+    Trim(CliTrimAction),
+    TrackInfo,
     WallpaperOff,
     WallpaperDim(u8),
+    OverlayStatus,
+    OverlayEnabled(bool),
+    OverlayScale(f32),
     OverlayReset,
     OffsetShow,
     OffsetTrack(i64),
@@ -352,11 +404,19 @@ pub enum CliCommand {
     Prev,
     Shuffle,
     Repeat,
-    Lyrics,
+    Lyrics(Option<bool>),
+    LyricsRefetch,
+    Romaji(Option<bool>),
     ExitCli,
     Theme(String),
     Search(String),
+    VolumeShow,
     Volume(u8),
+    Speed(f32),
+    PitchLock(bool),
+    LoopA,
+    LoopB,
+    LoopClear,
     Unknown(String),
 }
 
@@ -371,11 +431,9 @@ pub fn tokenize_cli_args(input: &str) -> Vec<String> {
     while let Some(ch) = chars.next() {
         if let Some(q) = quote {
             if ch == '\\' {
-                if let Some(&next_ch) = chars.peek() {
-                    if next_ch == q || next_ch == '\\' {
-                        current.push(chars.next().unwrap());
-                        continue;
-                    }
+                if let Some(next_ch) = chars.next_if(|&c| c == q || c == '\\') {
+                    current.push(next_ch);
+                    continue;
                 }
                 current.push(ch);
             } else if ch == q {
@@ -422,11 +480,68 @@ pub fn parse_offset_value_ms(raw: &str) -> Option<i64> {
     }
 }
 
+/// Parse `seek` argument (`+15`, `-10`, `+1.5s`, `90`, `90s`, `1:42`, `0:05.5`).
+pub fn parse_seek_target(raw: &str) -> Option<SeekTarget> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('+') || trimmed.starts_with('-') {
+        let num_str = trimmed.strip_suffix('s').unwrap_or(trimmed).trim();
+        let delta: f64 = num_str.parse().ok()?;
+        if !delta.is_finite() {
+            return None;
+        }
+        return Some(SeekTarget::RelativeSecs(delta));
+    }
+    let no_unit = trimmed.strip_suffix('s').unwrap_or(trimmed).trim();
+    if no_unit.contains(':') {
+        let ms = crate::library::model::parse_timecode_ms(no_unit).ok()??;
+        return Some(SeekTarget::AbsoluteSecs(ms as f64 / 1000.0));
+    }
+    let abs: f64 = no_unit.parse().ok()?;
+    if abs.is_finite() && abs >= 0.0 {
+        Some(SeekTarget::AbsoluteSecs(abs))
+    } else {
+        None
+    }
+}
+
+fn parse_optional_bool_flag(rest: &[String]) -> Result<Option<bool>, ()> {
+    if rest.is_empty() {
+        return Ok(None);
+    }
+    if rest.len() > 1 {
+        return Err(());
+    }
+    match rest[0].to_ascii_lowercase().as_str() {
+        "on" | "true" | "1" => Ok(Some(true)),
+        "off" | "false" | "0" => Ok(Some(false)),
+        _ => Err(()),
+    }
+}
+
 pub fn parse_cli_command(input: &str) -> CliCommand {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return CliCommand::Empty;
     }
+    if let Some(after_slash) = trimmed.strip_prefix('/') {
+        let q = after_slash.trim();
+        let unquoted = if (q.starts_with('"') && q.ends_with('"') && q.len() >= 2)
+            || (q.starts_with('\'') && q.ends_with('\'') && q.len() >= 2)
+        {
+            q[1..q.len() - 1].trim()
+        } else {
+            q
+        };
+        return if unquoted.is_empty() {
+            CliCommand::Unknown("Usage: /<query>".to_string())
+        } else {
+            CliCommand::FindTracks(unquoted.to_string())
+        };
+    }
+
     let tokens = tokenize_cli_args(trimmed);
     if tokens.is_empty() {
         return CliCommand::Empty;
@@ -437,19 +552,49 @@ pub fn parse_cli_command(input: &str) -> CliCommand {
     let rest_joined = rest.join(" ");
 
     match cmd.as_str() {
-        "help" | "?" => CliCommand::Help,
+        "help" | "?" => match rest.first().map(|s| s.to_ascii_lowercase()).as_deref() {
+            None | Some("all") => CliCommand::Help(HelpCategory::All),
+            Some("library" | "lib") => CliCommand::Help(HelpCategory::Library),
+            Some("audio" | "playback" | "sound") => CliCommand::Help(HelpCategory::Audio),
+            Some("visuals" | "visual" | "lyrics" | "style") => CliCommand::Help(HelpCategory::Visuals),
+            Some(_) => CliCommand::Unknown("Usage: help [library|audio|visuals]".to_string()),
+        },
         "clear" | "cls" => CliCommand::Clear,
+        "p" => CliCommand::PlayPause,
+        "pick" => match rest.first().and_then(|s| s.parse::<usize>().ok()) {
+            Some(num) if rest.len() == 1 && num >= 1 => CliCommand::Pick(num),
+            _ => CliCommand::Unknown("Usage: pick <number>".to_string()),
+        },
         "play" => {
             if rest.is_empty() {
                 CliCommand::Play
+            } else if rest.len() == 1 && rest[0].chars().all(|c| c.is_ascii_digit()) {
+                match rest[0].parse::<usize>() {
+                    Ok(num) if num >= 1 => CliCommand::Pick(num),
+                    _ => CliCommand::Unknown("List index must start at 1".to_string()),
+                }
             } else {
                 let sub = rest[0].to_ascii_lowercase();
-                if sub == "playlist" {
+                if sub == "playlist" || sub == "pl" {
                     let arg = rest[1..].join(" ");
                     if arg.trim().is_empty() {
                         CliCommand::ListPlaylists
                     } else {
                         CliCommand::PlayPlaylist(arg)
+                    }
+                } else if sub == "album" || sub == "albums" {
+                    let arg = rest[1..].join(" ");
+                    if arg.trim().is_empty() {
+                        CliCommand::ListAlbums
+                    } else {
+                        CliCommand::PlayAlbum(arg)
+                    }
+                } else if sub == "artist" || sub == "artists" {
+                    let arg = rest[1..].join(" ");
+                    if arg.trim().is_empty() {
+                        CliCommand::ListArtists
+                    } else {
+                        CliCommand::PlayArtist(arg)
                     }
                 } else if sub == "song" {
                     let arg = rest[1..].join(" ");
@@ -463,11 +608,39 @@ pub fn parse_cli_command(input: &str) -> CliCommand {
                 }
             }
         }
-        "playlist" | "playlists" => {
+        "find" => {
+            if rest_joined.trim().is_empty() {
+                CliCommand::Unknown("Usage: find <query> (or /<query>)".to_string())
+            } else {
+                CliCommand::FindTracks(rest_joined)
+            }
+        }
+        "playlist" | "playlists" | "pl" => {
             if rest.is_empty() {
                 CliCommand::ListPlaylists
+            } else if rest[0].eq_ignore_ascii_case("add") {
+                let target = rest[1..].join(" ");
+                if target.trim().is_empty() {
+                    CliCommand::Unknown("Usage: pl add <playlist>".to_string())
+                } else {
+                    CliCommand::PlaylistAdd(target)
+                }
             } else {
                 CliCommand::PlayPlaylist(rest_joined)
+            }
+        }
+        "album" | "albums" => {
+            if rest.is_empty() {
+                CliCommand::ListAlbums
+            } else {
+                CliCommand::PlayAlbum(rest_joined)
+            }
+        }
+        "artist" | "artists" => {
+            if rest.is_empty() {
+                CliCommand::ListArtists
+            } else {
+                CliCommand::PlayArtist(rest_joined)
             }
         }
         "queue" | "q" => {
@@ -479,9 +652,36 @@ pub fn parse_cli_command(input: &str) -> CliCommand {
                     "add" => {
                         let arg = rest[1..].join(" ");
                         if arg.trim().is_empty() {
-                            CliCommand::Unknown("Usage: queue add <song>".to_string())
+                            CliCommand::Unknown("Usage: q add <song>".to_string())
                         } else {
                             CliCommand::QueueAdd(arg)
+                        }
+                    }
+                    "next" => {
+                        let arg = rest[1..].join(" ");
+                        let trimmed_arg = arg.trim();
+                        if trimmed_arg.is_empty() {
+                            CliCommand::Unknown("Usage: q next <num|song>".to_string())
+                        } else if rest.len() == 2 && trimmed_arg.chars().all(|c| c.is_ascii_digit()) {
+                            match trimmed_arg.parse::<usize>() {
+                                Ok(num) if num >= 1 => {
+                                    CliCommand::QueueNext(QueueNextTarget::Index(num))
+                                }
+                                _ => CliCommand::Unknown("List index must start at 1".to_string()),
+                            }
+                        } else {
+                            CliCommand::QueueNext(QueueNextTarget::Query(trimmed_arg.to_string()))
+                        }
+                    }
+                    "rm" | "del" | "remove" => {
+                        if let Some(num) = rest.get(1).and_then(|s| s.parse::<usize>().ok()) {
+                            if num >= 1 && rest.len() == 2 {
+                                CliCommand::QueueRemove(num)
+                            } else {
+                                CliCommand::Unknown("Queue index must start at 1".to_string())
+                            }
+                        } else {
+                            CliCommand::Unknown("Usage: q rm <number>".to_string())
                         }
                     }
                     "clear" => CliCommand::QueueClear,
@@ -505,16 +705,95 @@ pub fn parse_cli_command(input: &str) -> CliCommand {
                             }
                         } else {
                             CliCommand::Unknown(
-                                "Usage: queue [add <song> | <num> | jump <num> | clear]".to_string(),
+                                "Usage: q [add <song> | next <num|song> | rm <num> | <num> | clear]"
+                                    .to_string(),
                             )
                         }
                     }
                     _ => CliCommand::Unknown(
-                        "Usage: queue [add <song> | <num> | jump <num> | clear]".to_string(),
+                        "Usage: q [add <song> | next <num|song> | rm <num> | <num> | clear]"
+                            .to_string(),
                     ),
                 }
             }
         }
+        "fav" => CliCommand::ToggleFavorite,
+        "favs" | "favorites" => CliCommand::ListFavorites,
+        "random" | "rand" => {
+            if rest.is_empty() {
+                CliCommand::RandomMix(None)
+            } else if rest.len() == 1 {
+                match rest[0].parse::<usize>() {
+                    Ok(n) if n >= 1 => CliCommand::RandomMix(Some(n.min(500))),
+                    _ => CliCommand::Unknown("Usage: random [count]".to_string()),
+                }
+            } else {
+                CliCommand::Unknown("Usage: random [count]".to_string())
+            }
+        }
+        "seek" => {
+            if rest.len() == 1 {
+                match parse_seek_target(&rest[0]) {
+                    Some(target) => CliCommand::Seek(target),
+                    None => CliCommand::Unknown("Usage: seek <mm:ss | secs | ±secs>".to_string()),
+                }
+            } else {
+                CliCommand::Unknown("Usage: seek <mm:ss | secs | ±secs>".to_string())
+            }
+        }
+        "device" | "devices" => {
+            if rest.is_empty() || (rest.len() == 1 && rest[0].eq_ignore_ascii_case("list")) {
+                CliCommand::ListDevices
+            } else {
+                CliCommand::SelectDevice(rest_joined)
+            }
+        }
+        "exclusive" => match parse_optional_bool_flag(rest) {
+            Ok(flag) => CliCommand::Exclusive(flag),
+            Err(()) => CliCommand::Unknown("Usage: exclusive [on|off]".to_string()),
+        },
+        "crossfade" | "xfade" => {
+            if rest.is_empty() {
+                CliCommand::CrossfadeShow
+            } else if rest.len() == 1 {
+                let arg = rest[0].to_ascii_lowercase();
+                if arg == "off" || arg == "0" {
+                    CliCommand::Crossfade(0.0)
+                } else {
+                    let num_str = arg.strip_suffix('s').unwrap_or(&arg);
+                    match num_str.parse::<f32>() {
+                        Ok(secs)
+                            if secs.is_finite()
+                                && (crate::config::AudioSettings::CROSSFADE_MIN_SEC
+                                    ..=crate::config::AudioSettings::CROSSFADE_MAX_SEC)
+                                    .contains(&secs) =>
+                        {
+                            CliCommand::Crossfade(secs)
+                        }
+                        _ => CliCommand::Unknown("Usage: crossfade [0..12 | off]".to_string()),
+                    }
+                }
+            } else {
+                CliCommand::Unknown("Usage: crossfade [0..12 | off]".to_string())
+            }
+        }
+        "trim" => match rest.first().map(|s| s.to_ascii_lowercase()).as_deref() {
+            None if rest.is_empty() => CliCommand::Trim(CliTrimAction::Show),
+            Some("start") if rest.len() == 1 => CliCommand::Trim(CliTrimAction::SetStart),
+            Some("end") if rest.len() == 1 => CliCommand::Trim(CliTrimAction::SetEnd),
+            Some("clear" | "reset") if rest.len() == 1 => CliCommand::Trim(CliTrimAction::Clear),
+            _ => CliCommand::Unknown("Usage: trim [start|end|clear]".to_string()),
+        },
+        "info" => CliCommand::TrackInfo,
+        "dim" => match rest
+            .first()
+            .filter(|_| rest.len() == 1)
+            .map(|s| s.trim_end_matches('%'))
+            .and_then(|s| s.parse::<i32>().ok())
+        {
+            Some(v) => CliCommand::WallpaperDim(v.clamp(0, 100) as u8),
+            None => CliCommand::Unknown("Usage: dim <0-100>".to_string()),
+        },
         "wallpaper" => match rest.first().map(|s| s.to_ascii_lowercase()).as_deref() {
             Some("off") => CliCommand::WallpaperOff,
             Some("dim") => {
@@ -530,8 +809,18 @@ pub fn parse_cli_command(input: &str) -> CliCommand {
             _ => CliCommand::Unknown("Usage: wallpaper off | wallpaper dim <0-90>".to_string()),
         },
         "overlay" => match rest.first().map(|s| s.to_ascii_lowercase()).as_deref() {
+            None => CliCommand::OverlayStatus,
+            Some("on") if rest.len() == 1 => CliCommand::OverlayEnabled(true),
+            Some("off") if rest.len() == 1 => CliCommand::OverlayEnabled(false),
+            Some("scale") => {
+                let parsed = rest.get(1).filter(|_| rest.len() == 2).and_then(|s| s.parse::<f32>().ok());
+                match parsed {
+                    Some(v) if v.is_finite() => CliCommand::OverlayScale(v.clamp(0.25, 2.0)),
+                    _ => CliCommand::Unknown("Usage: overlay scale <0.25..2.0>".to_string()),
+                }
+            }
             Some("reset") if rest.len() == 1 => CliCommand::OverlayReset,
-            _ => CliCommand::Unknown("Usage: overlay reset".to_string()),
+            _ => CliCommand::Unknown("Usage: overlay <on|off|scale <0.25..2.0>|reset>".to_string()),
         },
         "offset" => {
             if rest.is_empty() {
@@ -572,11 +861,21 @@ pub fn parse_cli_command(input: &str) -> CliCommand {
             }
         }
         "pause" => CliCommand::Pause,
-        "next" | "skip" => CliCommand::Next,
-        "prev" | "previous" | "back" => CliCommand::Prev,
+        "next" | "n" | "skip" => CliCommand::Next,
+        "prev" | "b" | "previous" | "back" => CliCommand::Prev,
         "shuffle" => CliCommand::Shuffle,
         "repeat" => CliCommand::Repeat,
-        "lyrics" => CliCommand::Lyrics,
+        "lyrics" => match rest.first().map(|s| s.to_ascii_lowercase()).as_deref() {
+            None => CliCommand::Lyrics(None),
+            Some("on") if rest.len() == 1 => CliCommand::Lyrics(Some(true)),
+            Some("off") if rest.len() == 1 => CliCommand::Lyrics(Some(false)),
+            Some("refetch") if rest.len() == 1 => CliCommand::LyricsRefetch,
+            _ => CliCommand::Unknown("Usage: lyrics [on|off|refetch]".to_string()),
+        },
+        "romaji" => match parse_optional_bool_flag(rest) {
+            Ok(flag) => CliCommand::Romaji(flag),
+            Err(()) => CliCommand::Unknown("Usage: romaji [on|off]".to_string()),
+        },
         "library" | "ui" | "eclipse" => CliCommand::ExitCli,
         "theme" => {
             if rest_joined.is_empty() {
@@ -592,9 +891,46 @@ pub fn parse_cli_command(input: &str) -> CliCommand {
                 CliCommand::Search(rest_joined)
             }
         }
-        "vol" | "volume" => match rest.first().and_then(|s| s.parse::<i32>().ok()) {
-            Some(v) => CliCommand::Volume(v.clamp(0, 100) as u8),
-            None => CliCommand::Unknown("Usage: vol <0-100>".to_string()),
+        "vol" | "volume" | "v" => {
+            if rest.is_empty() {
+                CliCommand::VolumeShow
+            } else {
+                match rest.first().filter(|_| rest.len() == 1).and_then(|s| s.parse::<i32>().ok()) {
+                    Some(v) => CliCommand::Volume(v.clamp(0, 100) as u8),
+                    None => CliCommand::Unknown("Usage: v [0-100]".to_string()),
+                }
+            }
+        }
+        "speed" => match rest.first().map(|s| s.to_ascii_lowercase()) {
+            Some(arg) if arg == "reset" || arg == "1" || arg == "1.0" || arg == "1.0x" => {
+                CliCommand::Speed(1.0)
+            }
+            Some(arg) => {
+                let num_str = arg.strip_suffix('x').unwrap_or(&arg);
+                match num_str.parse::<f32>() {
+                    Ok(v) if v.is_finite()
+                        && (crate::audio::dsp::SPEED_MIN..=crate::audio::dsp::SPEED_MAX)
+                            .contains(&v) =>
+                    {
+                        CliCommand::Speed(v)
+                    }
+                    _ => CliCommand::Unknown(
+                        "Usage: speed <0.5..2.0 | reset>".to_string(),
+                    ),
+                }
+            }
+            None => CliCommand::Unknown("Usage: speed <0.5..2.0 | reset>".to_string()),
+        },
+        "pitchlock" => match rest.first().map(|s| s.to_ascii_lowercase()).as_deref() {
+            Some("on" | "true" | "1") => CliCommand::PitchLock(true),
+            Some("off" | "false" | "0") => CliCommand::PitchLock(false),
+            _ => CliCommand::Unknown("Usage: pitchlock <on|off>".to_string()),
+        },
+        "loop" => match rest.first().map(|s| s.to_ascii_lowercase()).as_deref() {
+            Some("a") => CliCommand::LoopA,
+            Some("b") => CliCommand::LoopB,
+            Some("clear" | "off") => CliCommand::LoopClear,
+            _ => CliCommand::Unknown("Usage: loop <a|b|clear>".to_string()),
         },
         _ => CliCommand::Unknown(trimmed.to_string()),
     }
@@ -604,7 +940,11 @@ pub fn parse_cli_command(input: &str) -> CliCommand {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliOutputRowKind {
     Text,
+    Track { track_id: i64 },
     Playlist { index_1_based: usize },
+    Album { index_1_based: usize },
+    Artist { index_1_based: usize },
+    Device { index_1_based: usize },
     QueueTrack { upcoming_1_based: Option<usize> },
 }
 
@@ -622,6 +962,95 @@ pub enum QuickStyleTab {
     Layout,
 }
 
+/// Stateful record of the most recent numbered CLI output list (`find`, `/`, `albums`, `artists`, `pl`, `favs`, `device`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum LastCliList {
+    #[default]
+    None,
+    Tracks(Vec<i64>),
+    Albums(Vec<String>),
+    Artists(Vec<String>),
+    Playlists(Vec<i64>),
+    Devices(Vec<String>),
+}
+
+impl LastCliList {
+    pub fn len(&self) -> usize {
+        match self {
+            Self::None => 0,
+            Self::Tracks(v) => v.len(),
+            Self::Albums(v) => v.len(),
+            Self::Artists(v) => v.len(),
+            Self::Playlists(v) => v.len(),
+            Self::Devices(v) => v.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Resolved 1-based selection from the most recent numbered CLI output list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CliListSelection {
+    TrackId(i64),
+    AlbumName(String),
+    ArtistName(String),
+    PlaylistId(i64),
+    DeviceName(String),
+}
+
+/// Resolve a 1-based item index against `LastCliList`, validating non-empty lists and bounds.
+pub fn resolve_last_list_pick(
+    list: &LastCliList,
+    index_1_based: usize,
+) -> Result<CliListSelection, String> {
+    if list.is_empty() {
+        return Err(
+            "No numbered list active. Run 'find', 'albums', 'artists', 'pl', 'favs', or 'device' first."
+                .to_string(),
+        );
+    }
+    if index_1_based == 0 {
+        return Err("List index must start at 1.".to_string());
+    }
+    let idx = index_1_based - 1;
+    let len = list.len();
+    if idx >= len {
+        return Err(format!("List item #{index_1_based} is out of range (1..={len})."));
+    }
+    Ok(match list {
+        LastCliList::None => unreachable!(),
+        LastCliList::Tracks(v) => CliListSelection::TrackId(v[idx]),
+        LastCliList::Albums(v) => CliListSelection::AlbumName(v[idx].clone()),
+        LastCliList::Artists(v) => CliListSelection::ArtistName(v[idx].clone()),
+        LastCliList::Playlists(v) => CliListSelection::PlaylistId(v[idx]),
+        LastCliList::Devices(v) => CliListSelection::DeviceName(v[idx].clone()),
+    })
+}
+
+/// Single autocomplete suggestion entry generated from in-memory caches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CliSuggestion {
+    /// Human-readable display label shown in pills & ghost text.
+    pub label: String,
+    /// Full command buffer string if this suggestion is accepted.
+    pub full_line: String,
+    /// Tag such as `cmd`, `album`, `artist`, `pl`, `song`, `dev`, `opt`.
+    pub kind_tag: &'static str,
+}
+
+/// Borrowed in-memory snapshot used by `complete_cli_input` without DB or WASAPI I/O.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CliCompletionSources<'a> {
+    pub track_titles: &'a [String],
+    pub albums: &'a [String],
+    pub artists: &'a [String],
+    pub playlist_names: &'a [String],
+    pub devices: &'a [String],
+}
+
 #[derive(Debug, Clone)]
 pub struct CliModeState {
     pub command_input: String,
@@ -632,6 +1061,20 @@ pub struct CliModeState {
     pub quick_style_tab: QuickStyleTab,
     pub history: Vec<String>,
     pub history_cursor: Option<usize>,
+    pub history_draft: String,
+    pub last_list: LastCliList,
+    pub cached_track_titles: Vec<String>,
+    pub cached_albums: Vec<String>,
+    pub cached_artists: Vec<String>,
+    pub cached_playlist_names: Vec<String>,
+    pub cached_devices: Vec<String>,
+    completion_cache_rev: u64,
+    completion_cache_playlists_len: usize,
+    pub active_suggestions: Vec<CliSuggestion>,
+    pub suggestion_idx: Option<usize>,
+    pub suggestions_dismissed: bool,
+    pub tab_cycle_candidates: Option<Vec<CliSuggestion>>,
+    pub last_synced_input: String,
 }
 
 impl Default for CliModeState {
@@ -645,6 +1088,20 @@ impl Default for CliModeState {
             quick_style_tab: QuickStyleTab::default(),
             history: Vec::new(),
             history_cursor: None,
+            history_draft: String::new(),
+            last_list: LastCliList::None,
+            cached_track_titles: Vec::new(),
+            cached_albums: Vec::new(),
+            cached_artists: Vec::new(),
+            cached_playlist_names: Vec::new(),
+            cached_devices: Vec::new(),
+            completion_cache_rev: u64::MAX,
+            completion_cache_playlists_len: usize::MAX,
+            active_suggestions: Vec::new(),
+            suggestion_idx: None,
+            suggestions_dismissed: false,
+            tab_cycle_candidates: None,
+            last_synced_input: String::new(),
         }
     }
 }
@@ -665,6 +1122,73 @@ impl CliModeState {
         self.output_rows = rows;
     }
 
+    /// Refresh in-memory track/album/artist/playlist name caches only when track revision or playlist count changes.
+    pub fn sync_completion_sources(
+        &mut self,
+        tracks_rev: u64,
+        tracks: &[Track],
+        playlists: &[Playlist],
+    ) {
+        if self.completion_cache_rev == tracks_rev
+            && self.completion_cache_playlists_len == playlists.len()
+        {
+            return;
+        }
+        self.completion_cache_rev = tracks_rev;
+        self.completion_cache_playlists_len = playlists.len();
+        self.cached_track_titles = tracks
+            .iter()
+            .filter(|t| !t.is_stream())
+            .map(|t| t.display_title().to_string())
+            .collect();
+        self.cached_albums = collect_downloaded_albums(tracks, playlists)
+            .into_iter()
+            .map(|a| a.name)
+            .collect();
+        self.cached_artists = crate::ui::views::artists::build_artist_groups(tracks)
+            .into_iter()
+            .map(|g| g.name)
+            .collect();
+        self.cached_playlist_names = playlists.iter().map(|p| p.name.clone()).collect();
+    }
+
+    pub fn completion_sources(&self) -> CliCompletionSources<'_> {
+        CliCompletionSources {
+            track_titles: &self.cached_track_titles,
+            albums: &self.cached_albums,
+            artists: &self.cached_artists,
+            playlist_names: &self.cached_playlist_names,
+            devices: &self.cached_devices,
+        }
+    }
+
+    pub fn refresh_live_suggestions(&mut self) {
+        if self.command_input == self.last_synced_input {
+            return;
+        }
+        self.last_synced_input = self.command_input.clone();
+        self.tab_cycle_candidates = None;
+        self.suggestion_idx = None;
+        self.suggestions_dismissed = false;
+        if self.command_input.trim().is_empty() {
+            self.active_suggestions.clear();
+        } else {
+            self.active_suggestions =
+                complete_cli_input(&self.command_input, self.completion_sources());
+            if !self.active_suggestions.is_empty() {
+                self.suggestion_idx = Some(0);
+            }
+        }
+    }
+
+    pub fn reset_completion_ui(&mut self) {
+        self.tab_cycle_candidates = None;
+        self.suggestion_idx = None;
+        self.active_suggestions.clear();
+        self.suggestions_dismissed = false;
+        self.last_synced_input = self.command_input.clone();
+    }
+
     fn push_history(&mut self, cmd: &str) {
         let trimmed = cmd.trim();
         if trimmed.is_empty() {
@@ -677,6 +1201,7 @@ impl CliModeState {
             }
         }
         self.history_cursor = None;
+        self.history_draft.clear();
     }
 
     fn history_up(&mut self) {
@@ -685,10 +1210,18 @@ impl CliModeState {
         }
         let next_idx = match self.history_cursor {
             Some(i) => i.saturating_sub(1),
-            None => self.history.len() - 1,
+            None => {
+                self.history_draft = self.command_input.clone();
+                self.history.len() - 1
+            }
         };
         self.history_cursor = Some(next_idx);
         self.command_input = self.history[next_idx].clone();
+        self.tab_cycle_candidates = None;
+        self.active_suggestions.clear();
+        self.suggestion_idx = None;
+        self.suggestions_dismissed = true;
+        self.last_synced_input = self.command_input.clone();
     }
 
     fn history_down(&mut self) {
@@ -701,8 +1234,74 @@ impl CliModeState {
             self.command_input = self.history[next_idx].clone();
         } else {
             self.history_cursor = None;
-            self.command_input.clear();
+            self.command_input = std::mem::take(&mut self.history_draft);
         }
+        self.tab_cycle_candidates = None;
+        self.active_suggestions.clear();
+        self.suggestion_idx = None;
+        self.suggestions_dismissed = true;
+        self.last_synced_input = self.command_input.clone();
+    }
+
+    /// Cycle through completion matches using `Tab` (`reverse = false`) or `Shift+Tab` (`reverse = true`).
+    pub fn apply_tab_completion(&mut self, reverse: bool) -> bool {
+        if let Some(ref candidates) = self.tab_cycle_candidates {
+            if !candidates.is_empty() {
+                let len = candidates.len();
+                let next_idx = match self.suggestion_idx {
+                    Some(cur) if reverse => (cur + len - 1) % len,
+                    Some(cur) => (cur + 1) % len,
+                    None if reverse => len - 1,
+                    None => 0,
+                };
+                self.suggestion_idx = Some(next_idx);
+                self.command_input = candidates[next_idx].full_line.clone();
+                self.last_synced_input = self.command_input.clone();
+                self.suggestions_dismissed = false;
+                return true;
+            }
+        }
+
+        let candidates = complete_cli_input(&self.command_input, self.completion_sources());
+        if candidates.is_empty() {
+            return false;
+        }
+        let start_idx = if candidates.len() > 1
+            && candidates[0].full_line.eq_ignore_ascii_case(self.command_input.trim())
+        {
+            if reverse {
+                candidates.len() - 1
+            } else {
+                1
+            }
+        } else if reverse {
+            candidates.len() - 1
+        } else {
+            0
+        };
+        self.command_input = candidates[start_idx].full_line.clone();
+        self.last_synced_input = self.command_input.clone();
+        self.active_suggestions = candidates.clone();
+        self.tab_cycle_candidates = Some(candidates);
+        self.suggestion_idx = Some(start_idx);
+        self.suggestions_dismissed = false;
+        self.history_cursor = None;
+        true
+    }
+
+    /// Accept the highlighted / first suggestion into the prompt (e.g. via `Right` arrow or pill click).
+    pub fn accept_active_suggestion(&mut self, explicit_idx: Option<usize>) -> bool {
+        let idx = explicit_idx.or(self.suggestion_idx).unwrap_or(0);
+        let Some(sug) = self.active_suggestions.get(idx).cloned() else {
+            return false;
+        };
+        self.command_input = sug.full_line;
+        self.tab_cycle_candidates = None;
+        self.suggestions_dismissed = false;
+        self.history_cursor = None;
+        self.last_synced_input = String::new();
+        self.refresh_live_suggestions();
+        true
     }
 }
 
@@ -713,16 +1312,43 @@ pub struct CliModeAction {
     pub switch_theme: Option<String>,
     pub search_query: Option<String>,
     pub seek_to_secs: Option<f64>,
+    pub seek_relative_secs: Option<f64>,
     pub status_message: Option<String>,
+    pub play_pause_toggle: bool,
+    pub pick_list_index: Option<usize>,
     pub play_song_query: Option<String>,
+    pub play_track_id: Option<i64>,
+    pub find_tracks_query: Option<String>,
     pub list_playlists: bool,
     pub play_playlist_arg: Option<String>,
+    pub playlist_add_arg: Option<String>,
+    pub list_albums: bool,
+    pub play_album_arg: Option<String>,
+    pub list_artists: bool,
+    pub play_artist_arg: Option<String>,
     pub show_queue: bool,
     pub queue_add_query: Option<String>,
+    pub queue_next_target: Option<QueueNextTarget>,
     pub queue_jump: Option<usize>,
+    pub queue_remove: Option<usize>,
     pub queue_clear: bool,
+    pub toggle_favorite: bool,
+    pub list_favorites: bool,
+    pub random_mix: Option<Option<usize>>,
+    pub list_devices: bool,
+    pub select_device_arg: Option<String>,
+    pub exclusive_mode: Option<Option<bool>>,
+    pub crossfade_show: bool,
+    pub crossfade_secs: Option<f32>,
+    pub trim_action: Option<CliTrimAction>,
+    pub show_info: bool,
+    pub lyrics_refetch: bool,
+    pub romaji_mode: Option<Option<bool>>,
     pub wallpaper_off: bool,
     pub wallpaper_dim: Option<f32>,
+    pub overlay_status: bool,
+    pub overlay_enabled: Option<bool>,
+    pub overlay_scale: Option<f32>,
     pub overlay_reset: bool,
     pub offset_show: bool,
     pub offset_track_ms: Option<i64>,
@@ -735,20 +1361,612 @@ pub struct CliModeAction {
     pub color_reset: bool,
 }
 
+/// Canonical command catalog used by both `parse_cli_command` autocomplete and `help`.
+const CLI_COMMAND_CATALOG: &[&str] = &[
+    "album",
+    "albums",
+    "artist",
+    "artists",
+    "clear",
+    "cls",
+    "color",
+    "crossfade",
+    "device",
+    "dim",
+    "eclipse",
+    "exclusive",
+    "fav",
+    "favs",
+    "find",
+    "help",
+    "info",
+    "library",
+    "loop",
+    "lyrics",
+    "n",
+    "next",
+    "offset",
+    "overlay",
+    "p",
+    "pause",
+    "pick",
+    "pitchlock",
+    "pl",
+    "play",
+    "playlist",
+    "playlists",
+    "prev",
+    "q",
+    "queue",
+    "random",
+    "repeat",
+    "romaji",
+    "search",
+    "seek",
+    "shuffle",
+    "speed",
+    "theme",
+    "trim",
+    "ui",
+    "v",
+    "vol",
+    "volume",
+    "wallpaper",
+];
+
+/// Double-quote CLI arguments when containing spaces, quotes, or non-ASCII / CJK characters.
+pub fn quote_cli_arg_if_needed(value: &str) -> String {
+    if value.is_empty() {
+        return String::new();
+    }
+    let needs_quotes = value
+        .chars()
+        .any(|c| c.is_whitespace() || c == '"' || c == '\'' || !c.is_ascii());
+    if !needs_quotes {
+        return value.to_string();
+    }
+    let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{escaped}\"")
+}
+
+/// Extract `(prefix_up_to_token, active_unquoted_partial, completed_prev_tokens)` for autocomplete.
+fn split_cli_completion_state(input: &str) -> (&str, String, Vec<String>) {
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    let mut quote: Option<u8> = None;
+    let mut token_start = None;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+        } else if b == b'"' || b == b'\'' {
+            if token_start.is_none() {
+                token_start = Some(i);
+            }
+            quote = Some(b);
+            i += 1;
+        } else if b.is_ascii_whitespace() {
+            token_start = None;
+            i += 1;
+        } else {
+            if token_start.is_none() {
+                token_start = Some(i);
+            }
+            i += 1;
+        }
+    }
+
+    match token_start {
+        Some(start) => {
+            let prefix = &input[..start];
+            let raw_active = &input[start..];
+            let partial = raw_active
+                .strip_prefix('"')
+                .or_else(|| raw_active.strip_prefix('\''))
+                .unwrap_or(raw_active)
+                .to_string();
+            (prefix, partial, tokenize_cli_args(prefix))
+        }
+        None => (input, String::new(), tokenize_cli_args(input)),
+    }
+}
+
+fn byte_offset_after_token_count(input: &str, token_count: usize) -> Option<usize> {
+    if token_count == 0 {
+        return Some(0);
+    }
+    let mut chars = input.char_indices().peekable();
+    let mut seen = 0usize;
+    let mut quote: Option<char> = None;
+    let mut in_token = false;
+
+    while let Some((idx, ch)) = chars.next() {
+        if let Some(q) = quote {
+            if ch == '\\' {
+                let _ = chars.next();
+                continue;
+            }
+            if ch == q {
+                quote = None;
+            }
+        } else if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+            in_token = true;
+        } else if ch.is_whitespace() {
+            if in_token {
+                seen += 1;
+                in_token = false;
+                if seen == token_count {
+                    while let Some(&(next_idx, next_ch)) = chars.peek() {
+                        if !next_ch.is_whitespace() {
+                            return Some(next_idx);
+                        }
+                        chars.next();
+                    }
+                    return Some(input.len());
+                }
+            }
+        } else {
+            in_token = true;
+        }
+        let _ = idx;
+    }
+    None
+}
+
+fn rank_text_candidates<I>(
+    items: I,
+    query: &str,
+    prefix: &str,
+    quote_value: bool,
+    kind_tag: &'static str,
+) -> Vec<CliSuggestion>
+where
+    I: IntoIterator<Item = String>,
+{
+    let q = query.trim().to_ascii_lowercase();
+    let mut scored: Vec<(i32, usize, String, CliSuggestion)> = Vec::new();
+    for item in items {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let score = if q.is_empty() {
+            50
+        } else if lower == q {
+            400
+        } else if lower.starts_with(&q) {
+            300
+        } else if lower.contains(&q) {
+            150
+        } else {
+            continue;
+        };
+        let formatted = if quote_value {
+            quote_cli_arg_if_needed(trimmed)
+        } else {
+            trimmed.to_string()
+        };
+        let full_line = format!("{prefix}{formatted}");
+        scored.push((
+            score,
+            trimmed.len(),
+            lower,
+            CliSuggestion {
+                label: trimmed.to_string(),
+                full_line,
+                kind_tag,
+            },
+        ));
+    }
+    scored.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    let mut seen_labels = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for (_, _, _, sug) in scored {
+        if seen_labels.insert(sug.label.to_ascii_lowercase()) {
+            out.push(sug);
+            if out.len() >= 12 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Pure, allocation-light autocomplete engine reading strictly from `CliCompletionSources`.
+pub fn complete_cli_input(
+    input: &str,
+    sources: CliCompletionSources<'_>,
+) -> Vec<CliSuggestion> {
+    let trimmed_start = input.trim_start();
+    if trimmed_start.is_empty() {
+        return Vec::new();
+    }
+
+    // Fast `/<query>` track search autocomplete without requiring quotes
+    if let Some(slash_rest) = trimmed_start.strip_prefix('/') {
+        let lead_ws_len = input.len() - trimmed_start.len();
+        let prefix = format!("{}/", &input[..lead_ws_len]);
+        return rank_text_candidates(
+            sources.track_titles.iter().cloned(),
+            slash_rest.trim(),
+            &prefix,
+            false,
+            "song",
+        );
+    }
+
+    let (tok_prefix, partial, prev_tokens) = split_cli_completion_state(input);
+    if prev_tokens.is_empty() {
+        return rank_text_candidates(
+            CLI_COMMAND_CATALOG.iter().map(|s| (*s).to_string()),
+            &partial,
+            tok_prefix,
+            false,
+            "cmd",
+        );
+    }
+
+    let cmd = prev_tokens[0].to_ascii_lowercase();
+    let multi_arg_range = |after_tokens: usize| -> (String, String) {
+        if let Some(split_idx) = byte_offset_after_token_count(input, after_tokens) {
+            let pfx = &input[..split_idx];
+            let raw = input[split_idx..].trim_start();
+            let unquoted = raw
+                .strip_prefix('"')
+                .or_else(|| raw.strip_prefix('\''))
+                .map(|s| s.trim_end_matches('"').trim_end_matches('\''))
+                .unwrap_or(raw)
+                .to_string();
+            (pfx.to_string(), unquoted)
+        } else {
+            (tok_prefix.to_string(), partial.clone())
+        }
+    };
+
+    let track_titles = || sources.track_titles.iter().cloned();
+    let theme_names = || {
+        Theme::builtin_presets()
+            .into_iter()
+            .map(|t| t.name)
+    };
+
+    match cmd.as_str() {
+        "album" | "albums" => {
+            let (pfx, q) = multi_arg_range(1);
+            rank_text_candidates(sources.albums.iter().cloned(), &q, &pfx, true, "album")
+        }
+        "artist" | "artists" => {
+            let (pfx, q) = multi_arg_range(1);
+            rank_text_candidates(sources.artists.iter().cloned(), &q, &pfx, true, "artist")
+        }
+        "playlist" | "playlists" | "pl" => {
+            if prev_tokens.len() == 1 {
+                let mut combined = rank_text_candidates(
+                    ["add".to_string()],
+                    &partial,
+                    tok_prefix,
+                    false,
+                    "opt",
+                );
+                let pl_sugs = rank_text_candidates(
+                    sources.playlist_names.iter().cloned(),
+                    &partial,
+                    tok_prefix,
+                    true,
+                    "pl",
+                );
+                combined.extend(pl_sugs);
+                combined.truncate(12);
+                combined
+            } else if prev_tokens[1].eq_ignore_ascii_case("add") {
+                let (pfx, q) = multi_arg_range(2);
+                rank_text_candidates(sources.playlist_names.iter().cloned(), &q, &pfx, true, "pl")
+            } else {
+                let (pfx, q) = multi_arg_range(1);
+                rank_text_candidates(sources.playlist_names.iter().cloned(), &q, &pfx, true, "pl")
+            }
+        }
+        "play" => {
+            if prev_tokens.len() == 1 {
+                let mut out = rank_text_candidates(
+                    ["song", "album", "artist", "playlist"]
+                        .into_iter()
+                        .map(str::to_string),
+                    &partial,
+                    tok_prefix,
+                    false,
+                    "opt",
+                );
+                if !partial.is_empty() {
+                    out.extend(rank_text_candidates(
+                        track_titles(),
+                        &partial,
+                        tok_prefix,
+                        true,
+                        "song",
+                    ));
+                }
+                out.truncate(12);
+                out
+            } else {
+                match prev_tokens[1].to_ascii_lowercase().as_str() {
+                    "song" => {
+                        let (pfx, q) = multi_arg_range(2);
+                        rank_text_candidates(track_titles(), &q, &pfx, true, "song")
+                    }
+                    "album" | "albums" => {
+                        let (pfx, q) = multi_arg_range(2);
+                        rank_text_candidates(sources.albums.iter().cloned(), &q, &pfx, true, "album")
+                    }
+                    "artist" | "artists" => {
+                        let (pfx, q) = multi_arg_range(2);
+                        rank_text_candidates(sources.artists.iter().cloned(), &q, &pfx, true, "artist")
+                    }
+                    "playlist" | "pl" => {
+                        let (pfx, q) = multi_arg_range(2);
+                        rank_text_candidates(
+                            sources.playlist_names.iter().cloned(),
+                            &q,
+                            &pfx,
+                            true,
+                            "pl",
+                        )
+                    }
+                    _ => {
+                        let (pfx, q) = multi_arg_range(1);
+                        rank_text_candidates(track_titles(), &q, &pfx, true, "song")
+                    }
+                }
+            }
+        }
+        "find" | "search" => {
+            let (pfx, q) = multi_arg_range(1);
+            rank_text_candidates(track_titles(), &q, &pfx, true, "song")
+        }
+        "queue" | "q" => {
+            if prev_tokens.len() == 1 {
+                rank_text_candidates(
+                    ["add", "next", "rm", "jump", "clear"]
+                        .into_iter()
+                        .map(str::to_string),
+                    &partial,
+                    tok_prefix,
+                    false,
+                    "opt",
+                )
+            } else if matches!(prev_tokens[1].to_ascii_lowercase().as_str(), "add" | "next") {
+                let (pfx, q) = multi_arg_range(2);
+                rank_text_candidates(track_titles(), &q, &pfx, true, "song")
+            } else {
+                Vec::new()
+            }
+        }
+        "device" | "devices" => {
+            if prev_tokens.len() == 1 {
+                let mut out = rank_text_candidates(
+                    ["list".to_string()],
+                    &partial,
+                    tok_prefix,
+                    false,
+                    "opt",
+                );
+                let mut dev_list = vec!["System default".to_string()];
+                for d in sources.devices {
+                    if !d.eq_ignore_ascii_case("System default") {
+                        dev_list.push(d.clone());
+                    }
+                }
+                out.extend(rank_text_candidates(
+                    dev_list,
+                    &partial,
+                    tok_prefix,
+                    true,
+                    "dev",
+                ));
+                out.truncate(12);
+                out
+            } else if !prev_tokens[1].eq_ignore_ascii_case("list") {
+                let (pfx, q) = multi_arg_range(1);
+                rank_text_candidates(sources.devices.iter().cloned(), &q, &pfx, true, "dev")
+            } else {
+                Vec::new()
+            }
+        }
+        "exclusive" | "pitchlock" | "romaji" => {
+            if prev_tokens.len() == 1 {
+                rank_text_candidates(
+                    ["on", "off"].into_iter().map(str::to_string),
+                    &partial,
+                    tok_prefix,
+                    false,
+                    "opt",
+                )
+            } else {
+                Vec::new()
+            }
+        }
+        "lyrics" => {
+            if prev_tokens.len() == 1 {
+                rank_text_candidates(
+                    ["on", "off", "refetch"].into_iter().map(str::to_string),
+                    &partial,
+                    tok_prefix,
+                    false,
+                    "opt",
+                )
+            } else {
+                Vec::new()
+            }
+        }
+        "crossfade" | "xfade" => {
+            if prev_tokens.len() == 1 {
+                rank_text_candidates(
+                    ["off", "3", "5", "8", "12"]
+                        .into_iter()
+                        .map(str::to_string),
+                    &partial,
+                    tok_prefix,
+                    false,
+                    "opt",
+                )
+            } else {
+                Vec::new()
+            }
+        }
+        "trim" => {
+            if prev_tokens.len() == 1 {
+                rank_text_candidates(
+                    ["start", "end", "clear"].into_iter().map(str::to_string),
+                    &partial,
+                    tok_prefix,
+                    false,
+                    "opt",
+                )
+            } else {
+                Vec::new()
+            }
+        }
+        "loop" => {
+            if prev_tokens.len() == 1 {
+                rank_text_candidates(
+                    ["a", "b", "clear"].into_iter().map(str::to_string),
+                    &partial,
+                    tok_prefix,
+                    false,
+                    "opt",
+                )
+            } else {
+                Vec::new()
+            }
+        }
+        "speed" => {
+            if prev_tokens.len() == 1 {
+                rank_text_candidates(
+                    ["0.75", "1.0", "1.25", "1.5", "reset"]
+                        .into_iter()
+                        .map(str::to_string),
+                    &partial,
+                    tok_prefix,
+                    false,
+                    "opt",
+                )
+            } else {
+                Vec::new()
+            }
+        }
+        "color" => {
+            if prev_tokens.len() == 1 {
+                rank_text_candidates(
+                    ["accent", "bg", "lyrics", "reset"]
+                        .into_iter()
+                        .map(str::to_string),
+                    &partial,
+                    tok_prefix,
+                    false,
+                    "opt",
+                )
+            } else {
+                Vec::new()
+            }
+        }
+        "overlay" => {
+            if prev_tokens.len() == 1 {
+                rank_text_candidates(
+                    ["on", "off", "scale", "reset"]
+                        .into_iter()
+                        .map(str::to_string),
+                    &partial,
+                    tok_prefix,
+                    false,
+                    "opt",
+                )
+            } else {
+                Vec::new()
+            }
+        }
+        "wallpaper" => {
+            if prev_tokens.len() == 1 {
+                rank_text_candidates(
+                    ["off", "dim"].into_iter().map(str::to_string),
+                    &partial,
+                    tok_prefix,
+                    false,
+                    "opt",
+                )
+            } else {
+                Vec::new()
+            }
+        }
+        "offset" => {
+            if prev_tokens.len() == 1 {
+                rank_text_candidates(
+                    ["global", "0", "+250", "-250"]
+                        .into_iter()
+                        .map(str::to_string),
+                    &partial,
+                    tok_prefix,
+                    false,
+                    "opt",
+                )
+            } else {
+                Vec::new()
+            }
+        }
+        "help" | "?" => {
+            if prev_tokens.len() == 1 {
+                rank_text_candidates(
+                    ["library", "audio", "visuals", "all"]
+                        .into_iter()
+                        .map(str::to_string),
+                    &partial,
+                    tok_prefix,
+                    false,
+                    "opt",
+                )
+            } else {
+                Vec::new()
+            }
+        }
+        "theme" => {
+            let (pfx, q) = multi_arg_range(1);
+            rank_text_candidates(theme_names(), &q, &pfx, true, "opt")
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// Synchronizes `cli_mode_active` whenever the active theme changes.
 pub fn sync_cli_mode_on_theme_change(cli_mode_active: &mut bool, theme: &Theme) {
     *cli_mode_active = theme.supports_cli_mode;
 }
 
-/// Find the best matching local track using exact title > prefix > title substring > artist+title score.
-pub fn find_best_track_match<'a>(tracks: &'a [Track], query: &str) -> Option<&'a Track> {
+/// Return the top ranked matching local tracks for `find` / `/<query>`.
+pub fn find_matching_tracks<'a>(
+    tracks: &'a [Track],
+    query: &str,
+    limit: usize,
+) -> Vec<&'a Track> {
     let q = query.trim().to_ascii_lowercase();
     if q.is_empty() || tracks.is_empty() {
-        return None;
+        return Vec::new();
     }
     let words: Vec<&str> = q.split_whitespace().collect();
 
-    tracks
+    let mut ranked: Vec<(i32, &'a Track)> = tracks
         .iter()
         .filter_map(|track| {
             let title = track.display_title().to_ascii_lowercase();
@@ -769,12 +1987,19 @@ pub fn find_best_track_match<'a>(tracks: &'a [Track], query: &str) -> Option<&'a
                 return None;
             };
 
-            // Break ties toward shorter titles so exact matches beat longer remixes.
             let title_penalty = title.len().min(200) as i32;
             Some(((score * 1000) - title_penalty, track))
         })
-        .max_by_key(|(rank, _)| *rank)
-        .map(|(_, t)| t)
+        .collect();
+
+    ranked.sort_by_key(|a| std::cmp::Reverse(a.0));
+    ranked.truncate(limit);
+    ranked.into_iter().map(|(_, t)| t).collect()
+}
+
+/// Find the best matching local track using exact title > prefix > title substring > artist+title score.
+pub fn find_best_track_match<'a>(tracks: &'a [Track], query: &str) -> Option<&'a Track> {
+    find_matching_tracks(tracks, query, 1).into_iter().next()
 }
 
 /// Find a matching playlist by 1-based list index or case-insensitive exact/prefix/substring name.
@@ -813,6 +2038,91 @@ pub fn find_best_playlist_match<'a>(
         .map(|(_, idx, pl)| (idx, pl))
 }
 
+/// Downloaded local album summary surfaced by the CLI `album` command.
+#[derive(Debug, Clone)]
+pub struct DownloadedAlbum {
+    pub name: String,
+    pub artist: String,
+    pub tracks: Vec<Track>,
+}
+
+/// Collect downloaded (non-stream) albums cleanly using the shared album grouping rules.
+pub fn collect_downloaded_albums(tracks: &[Track], playlists: &[Playlist]) -> Vec<DownloadedAlbum> {
+    let local_tracks: Vec<Track> = tracks.iter().filter(|t| !t.is_stream()).cloned().collect();
+    let mut groups = crate::ui::views::albums::build_album_groups(&local_tracks, playlists);
+    groups.retain(|g| !g.is_unknown && !g.is_playlist_dump);
+    groups.sort_by(|a, b| {
+        b.tracks
+            .len()
+            .cmp(&a.tracks.len())
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    groups
+        .into_iter()
+        .map(|g| DownloadedAlbum {
+            name: g.name,
+            artist: g.display_artist,
+            tracks: g.tracks.into_iter().cloned().collect(),
+        })
+        .collect()
+}
+
+/// Find a matching downloaded album by 1-based list index or case-insensitive exact/prefix/substring name.
+pub fn find_best_album_match<'a>(
+    albums: &'a [DownloadedAlbum],
+    arg: &str,
+) -> Option<(usize, &'a DownloadedAlbum)> {
+    let trimmed = arg.trim();
+    if trimmed.is_empty() || albums.is_empty() {
+        return None;
+    }
+    if let Ok(num) = trimmed.parse::<usize>() {
+        if num >= 1 && num <= albums.len() {
+            return Some((num - 1, &albums[num - 1]));
+        }
+    }
+
+    let q = trimmed.to_ascii_lowercase();
+    albums
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, al)| {
+            let name = al.name.to_ascii_lowercase();
+            let combined = format!("{} {name}", al.artist.to_ascii_lowercase());
+            let score = if name == q {
+                400_i32
+            } else if name.starts_with(&q) {
+                300
+            } else if name.contains(&q) {
+                200
+            } else if combined.contains(&q) {
+                120
+            } else {
+                return None;
+            };
+            Some((score * 1000 - name.len().min(200) as i32, idx, al))
+        })
+        .max_by_key(|(rank, _, _)| *rank)
+        .map(|(_, idx, al)| (idx, al))
+}
+
+fn move_cli_cursor_to_eol(ctx: &Context, id: egui::Id, text: &str) {
+    if let Some(mut text_state) = egui::TextEdit::load_state(ctx, id) {
+        let char_count = text.chars().count();
+        text_state.cursor.set_char_range(Some(egui::text::CCursorRange::one(
+            egui::text::CCursor::new(char_count),
+        )));
+        text_state.store(ctx, id);
+    }
+}
+
+fn is_cli_cursor_at_eol(ctx: &Context, id: egui::Id, text: &str) -> bool {
+    let char_count = text.chars().count();
+    egui::TextEdit::load_state(ctx, id)
+        .and_then(|s| s.cursor.char_range())
+        .is_some_and(|r| r.primary.index == char_count && r.secondary.index == char_count)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn render_cli_mode(
     ui: &mut Ui,
@@ -836,16 +2146,29 @@ pub fn render_cli_mode(
     wallpaper.paint(ui, full_rect, appearance);
     overlay_art.paint(ui, full_rect, appearance);
 
-    // Dismiss open quick-style popover or output panel with Esc (when no picker popup is open)
+    // Refresh in-memory autocomplete list only when typed text actually changes
+    state.refresh_live_suggestions();
+
+    // Dismiss quick-style popover -> suggestion strip -> output panel on Esc (without exiting CLI)
     let has_output = state.output_message.is_some() || !state.output_rows.is_empty();
+    let has_suggestions = !state.suggestions_dismissed
+        && !state.active_suggestions.is_empty()
+        && !state.command_input.trim().is_empty();
     if !ui.memory(|m| m.any_popup_open()) && ui.input(|i| i.key_pressed(Key::Escape)) {
         if state.show_quick_settings {
             state.show_quick_settings = false;
+        } else if has_suggestions {
+            state.suggestions_dismissed = true;
+            state.tab_cycle_candidates = None;
         } else if has_output {
             state.clear_output();
         }
     }
 
+    let has_suggestions = !state.suggestions_dismissed
+        && !state.active_suggestions.is_empty()
+        && !state.command_input.trim().is_empty();
+    let suggest_h = if has_suggestions { 30.0 } else { 0.0 };
     let output_panel_h = if !state.output_rows.is_empty() {
         (state.output_rows.len() as f32 * 24.0 + 44.0).clamp(96.0, 210.0)
     } else if state.output_message.is_some() {
@@ -853,7 +2176,7 @@ pub fn render_cli_mode(
     } else {
         0.0
     };
-    let bottom_strip_h = 46.0 + output_panel_h;
+    let bottom_strip_h = 46.0 + suggest_h + output_panel_h;
     let header_h = if appearance.cli_show_header_title { 54.0 } else { 8.0 };
     let body_top = full_rect.min.y + header_h;
     let body_bottom = (full_rect.max.y - bottom_strip_h).max(body_top + 60.0);
@@ -862,31 +2185,44 @@ pub fn render_cli_mode(
     if appearance.cli_show_header_title {
         let header_rect = Rect::from_min_max(full_rect.min, pos2(full_rect.max.x, body_top));
         ui.allocate_new_ui(UiBuilder::new().max_rect(header_rect), |ui| {
+            ui.set_clip_rect(header_rect);
             ui.vertical_centered(|ui| {
                 ui.add_space(12.0);
                 if let Some(track) = player.current_track() {
-                    ui.label(
-                        RichText::new(track.display_title())
-                            .font(FontId::monospace(14.5))
-                            .strong()
-                            .color(theme.lyric_active),
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(track.display_title())
+                                .font(FontId::monospace(14.5))
+                                .strong()
+                                .color(theme.lyric_active),
+                        )
+                        .truncate(),
                     );
-                    ui.label(
-                        RichText::new(track.display_artist())
-                            .font(FontId::monospace(11.5))
-                            .color(theme.text_secondary),
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(track.display_artist())
+                                .font(FontId::monospace(11.5))
+                                .color(theme.text_secondary),
+                        )
+                        .truncate(),
                     );
                 } else if let Some(ref stream) = player.active_stream_track {
-                    ui.label(
-                        RichText::new(stream.display_title())
-                            .font(FontId::monospace(14.5))
-                            .strong()
-                            .color(theme.lyric_active),
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(stream.display_title())
+                                .font(FontId::monospace(14.5))
+                                .strong()
+                                .color(theme.lyric_active),
+                        )
+                        .truncate(),
                     );
-                    ui.label(
-                        RichText::new(stream.display_artist())
-                            .font(FontId::monospace(11.5))
-                            .color(theme.text_secondary),
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(stream.display_artist())
+                                .font(FontId::monospace(11.5))
+                                .color(theme.text_secondary),
+                        )
+                        .truncate(),
                     );
                 } else {
                     ui.add_space(8.0);
@@ -941,111 +2277,286 @@ pub fn render_cli_mode(
         Stroke::new(1.0_f32, prompt_sep),
     );
 
-    // Bottom Strip above player bar (scrollable output panel + command bar + right buttons)
-    let bottom_rect = Rect::from_min_max(
-        pos2(full_rect.min.x + 16.0, body_bottom),
-        pos2(full_rect.max.x - 16.0, full_rect.max.y - 8.0),
+    // Bottom command prompt strip (fixed 30px height inside full_rect so dock sits flush with zero gap)
+    let cmd_bottom = (full_rect.max.y - 7.0).max(body_top + 34.0);
+    let cmd_top = (cmd_bottom - 30.0).max(body_top);
+    let cmd_rect = Rect::from_min_max(
+        pos2(full_rect.min.x + 16.0, cmd_top),
+        pos2(full_rect.max.x - 16.0, cmd_bottom),
     );
-    ui.allocate_new_ui(UiBuilder::new().max_rect(bottom_rect), |ui| {
-        ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-            ui.spacing_mut().item_spacing = vec2(0.0, 6.0);
+    let input_id = ui.id().with("cli_command_input");
+    let tab_event = ui.input(|i| {
+        if i.key_pressed(Key::Tab) {
+            Some(i.modifiers.shift)
+        } else {
+            None
+        }
+    });
+    let had_focus_before = ui.memory(|m| m.has_focus(input_id));
 
-            // Command prompt + Right-side action buttons row
-            ui.horizontal(|ui| {
-                let right_reserve = 260.0_f32;
-                let prompt_w = (ui.available_width() - right_reserve).max(160.0);
+    ui.allocate_new_ui(
+        UiBuilder::new()
+            .max_rect(cmd_rect)
+            .layout(Layout::left_to_right(Align::Center)),
+        |ui| {
+            ui.set_clip_rect(cmd_rect);
+            let right_reserve = 260.0_f32;
+            let prompt_w = (ui.available_width() - right_reserve).max(160.0);
 
-                ui.allocate_ui_with_layout(
-                    vec2(prompt_w, 30.0),
-                    Layout::left_to_right(Align::Center),
-                    |ui| {
-                        ui.label(
-                            RichText::new(">")
-                                .font(FontId::monospace(13.0))
-                                .strong()
-                                .color(theme.accent),
-                        );
-                        ui.add_space(6.0);
-                        let edit = egui::TextEdit::singleline(&mut state.command_input)
-                            .id(ui.id().with("cli_command_input"))
-                            .font(FontId::monospace(12.5))
-                            .text_color(theme.text_primary)
-                            .hint_text(
-                                RichText::new("Type help for a list of commands")
-                                    .font(FontId::monospace(12.0))
-                                    .color(theme.text_muted),
-                            )
-                            .frame(false)
-                            .desired_width((prompt_w - 24.0).max(100.0));
-                        let resp = ui.add(edit);
+            ui.allocate_ui_with_layout(
+                vec2(prompt_w, 30.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.label(
+                        RichText::new(">")
+                            .font(FontId::monospace(13.0))
+                            .strong()
+                            .color(theme.accent),
+                    );
+                    ui.add_space(6.0);
+                    let desired_w = (prompt_w - 24.0).max(100.0);
+                    let edit = egui::TextEdit::singleline(&mut state.command_input)
+                        .id(input_id)
+                        .font(FontId::monospace(12.5))
+                        .text_color(theme.text_primary)
+                        .hint_text(
+                            RichText::new("Type help for a list of commands (Tab to complete)")
+                                .font(FontId::monospace(12.0))
+                                .color(theme.text_muted),
+                        )
+                        .frame(false)
+                        .desired_width(desired_w);
+                    let resp = ui.add(edit);
 
-                        if resp.has_focus() {
-                            if ui.input(|i| i.key_pressed(Key::ArrowUp)) {
-                                state.history_up();
-                            } else if ui.input(|i| i.key_pressed(Key::ArrowDown)) {
-                                state.history_down();
+                    // Paint inline faded ghost suffix right after typed text when cursor is at EOL
+                    if has_suggestions && resp.has_focus() && is_cli_cursor_at_eol(ui.ctx(), input_id, &state.command_input) {
+                        let sug_idx = state.suggestion_idx.unwrap_or(0);
+                        if let Some(sug) = state.active_suggestions.get(sug_idx) {
+                            let typed = &state.command_input;
+                            if sug.full_line.len() > typed.len()
+                                && sug
+                                    .full_line
+                                    .to_ascii_lowercase()
+                                    .starts_with(&typed.to_ascii_lowercase())
+                            {
+                                let ghost = &sug.full_line[typed.len()..];
+                                let mono = FontId::monospace(12.5);
+                                let typed_w = ui
+                                    .painter()
+                                    .layout_no_wrap(typed.clone(), mono.clone(), theme.text_primary)
+                                    .size()
+                                    .x;
+                                let ghost_col = Color32::from_rgba_unmultiplied(
+                                    theme.text_muted.r(),
+                                    theme.text_muted.g(),
+                                    theme.text_muted.b(),
+                                    135,
+                                );
+                                let text_left = resp.rect.min.x + 2.0 + typed_w;
+                                if text_left + 12.0 < resp.rect.max.x {
+                                    let ghost_clip = Rect::from_min_max(
+                                        pos2(text_left, resp.rect.min.y),
+                                        resp.rect.max,
+                                    );
+                                    ui.painter().with_clip_rect(ghost_clip).text(
+                                        pos2(text_left, resp.rect.center().y),
+                                        egui::Align2::LEFT_CENTER,
+                                        ghost,
+                                        mono,
+                                        ghost_col,
+                                    );
+                                }
                             }
                         }
+                    }
 
-                        if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                            let submitted = std::mem::take(&mut state.command_input);
-                            state.push_history(&submitted);
-                            execute_cli_command(
-                                &submitted,
-                                player,
-                                stream_controller,
-                                state,
-                                &mut action,
+                    // Lock Tab & Up/Down focus on CLI input so Tab completes text instead of jumping widgets
+                    if resp.has_focus() {
+                        ui.memory_mut(|m| {
+                            m.set_focus_lock_filter(
+                                input_id,
+                                egui::EventFilter {
+                                    tab: true,
+                                    vertical_arrows: true,
+                                    horizontal_arrows: false,
+                                    escape: false,
+                                },
                             );
+                        });
+                    }
+
+                    if let Some(reverse) = tab_event {
+                        if had_focus_before || resp.has_focus() || resp.lost_focus() {
+                            if state.apply_tab_completion(reverse) {
+                                move_cli_cursor_to_eol(ui.ctx(), input_id, &state.command_input);
+                            }
                             resp.request_focus();
+                            ui.ctx().request_repaint();
                         }
-                    },
+                    } else if resp.has_focus() {
+                        if ui.input(|i| i.key_pressed(Key::ArrowUp)) {
+                            state.history_up();
+                            move_cli_cursor_to_eol(ui.ctx(), input_id, &state.command_input);
+                            ui.ctx().request_repaint();
+                        } else if ui.input(|i| i.key_pressed(Key::ArrowDown)) {
+                            state.history_down();
+                            move_cli_cursor_to_eol(ui.ctx(), input_id, &state.command_input);
+                            ui.ctx().request_repaint();
+                        } else if has_suggestions
+                            && ui.input(|i| i.key_pressed(Key::ArrowRight))
+                            && is_cli_cursor_at_eol(ui.ctx(), input_id, &state.command_input)
+                            && state.accept_active_suggestion(None)
+                        {
+                            move_cli_cursor_to_eol(ui.ctx(), input_id, &state.command_input);
+                            ui.ctx().request_repaint();
+                        }
+                    }
+
+                    if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                        let submitted = std::mem::take(&mut state.command_input);
+                        state.push_history(&submitted);
+                        state.reset_completion_ui();
+                        execute_cli_command(
+                            &submitted,
+                            player,
+                            stream_controller,
+                            state,
+                            &mut action,
+                        );
+                        resp.request_focus();
+                        ui.ctx().request_repaint();
+                    }
+                },
+            );
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
+
+                let (theme_rect, theme_resp) =
+                    ui.allocate_exact_size(vec2(28.0, 26.0), Sense::click());
+                let theme_bg = if state.show_quick_settings || theme_resp.hovered() {
+                    theme.accent
+                } else {
+                    theme.accent_muted
+                };
+                ui.painter().rect_filled(
+                    theme_rect,
+                    Rounding::same(theme.button_rounding),
+                    theme_bg,
                 );
+                paint_icon(
+                    ui.painter(),
+                    Icon::Sliders,
+                    Rect::from_center_size(theme_rect.center(), vec2(14.0, 14.0)),
+                    contrast_text_for(theme_bg),
+                );
+                if theme_resp.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+                if theme_resp.on_hover_text("Style & Backdrop").clicked() {
+                    state.show_quick_settings = !state.show_quick_settings;
+                }
 
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
+                if flat_ochre_button(ui, "Enable Eclipse", theme, false).clicked() {
+                    action.exit_cli = true;
+                }
 
-                    let (theme_rect, theme_resp) =
-                        ui.allocate_exact_size(vec2(28.0, 26.0), Sense::click());
-                    let theme_bg = if state.show_quick_settings || theme_resp.hovered() {
-                        theme.accent
-                    } else {
+                if flat_ochre_button(ui, "Lyrics", theme, !state.show_lyrics).clicked() {
+                    state.show_lyrics = !state.show_lyrics;
+                }
+            });
+        },
+    );
+
+    // Sleek 5-item autocomplete pill strip directly above the command hairline (never overflows cmd_rect)
+    let suggest_top = cmd_top - suggest_h;
+    if has_suggestions {
+        let strip_rect = Rect::from_min_max(
+            pos2(full_rect.min.x + 16.0, suggest_top.max(body_bottom)),
+            pos2(full_rect.max.x - 16.0, (cmd_top - 4.0).max(body_bottom + 18.0)),
+        );
+        let mut clicked_sug_idx: Option<usize> = None;
+        let selected_idx = state.suggestion_idx.unwrap_or(0);
+        let total = state.active_suggestions.len();
+        let window_start = if selected_idx >= 5 {
+            selected_idx.saturating_sub(4).min(total.saturating_sub(5))
+        } else {
+            0
+        };
+        let visible_slice = &state.active_suggestions[window_start..(window_start + 5).min(total)];
+
+        ui.allocate_new_ui(
+            UiBuilder::new()
+                .max_rect(strip_rect)
+                .layout(Layout::left_to_right(Align::Center)),
+            |ui| {
+                ui.set_clip_rect(strip_rect);
+                ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
+                for (offset, sug) in visible_slice.iter().enumerate() {
+                    let abs_idx = window_start + offset;
+                    let is_sel = abs_idx == selected_idx;
+                    let pill_fill = if is_sel {
                         theme.accent_muted
+                    } else {
+                        Color32::from_rgba_unmultiplied(
+                            theme.bg_surface.r(),
+                            theme.bg_surface.g(),
+                            theme.bg_surface.b(),
+                            215,
+                        )
                     };
-                    ui.painter().rect_filled(
-                        theme_rect,
-                        Rounding::same(theme.button_rounding),
-                        theme_bg,
-                    );
-                    paint_icon(
-                        ui.painter(),
-                        Icon::Sliders,
-                        Rect::from_center_size(theme_rect.center(), vec2(14.0, 14.0)),
-                        contrast_text_for(theme_bg),
-                    );
-                    if theme_resp.hovered() {
+                    let text_col = if is_sel {
+                        contrast_text_for(pill_fill)
+                    } else {
+                        theme.text_secondary
+                    };
+                    let pill_text = format!("[{}] {}", sug.kind_tag, sug.label);
+                    let btn = egui::Button::new(
+                        RichText::new(pill_text)
+                            .font(FontId::monospace(11.0))
+                            .color(text_col),
+                    )
+                    .fill(pill_fill)
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        if is_sel { theme.accent } else { theme.border_frame },
+                    ))
+                    .rounding(Rounding::same(theme.button_rounding));
+                    let resp = ui.add(btn);
+                    if resp.hovered() {
                         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                     }
-                    if theme_resp.on_hover_text("Style & Backdrop").clicked() {
-                        state.show_quick_settings = !state.show_quick_settings;
+                    if resp.clicked() {
+                        clicked_sug_idx = Some(abs_idx);
                     }
-
-                    if flat_ochre_button(ui, "Enable Eclipse", theme, false).clicked() {
-                        action.exit_cli = true;
-                    }
-
-                    if flat_ochre_button(ui, "Lyrics", theme, !state.show_lyrics).clicked() {
-                        state.show_lyrics = !state.show_lyrics;
-                    }
-                });
-            });
-
-            // Scrollable dismissible command output / playlist / queue panel
-            if state.output_message.is_some() || !state.output_rows.is_empty() {
-                render_cli_output_panel(ui, theme, state, &mut action);
+                }
+            },
+        );
+        if let Some(idx) = clicked_sug_idx {
+            if state.accept_active_suggestion(Some(idx)) {
+                move_cli_cursor_to_eol(ui.ctx(), input_id, &state.command_input);
+                ui.memory_mut(|m| m.request_focus(input_id));
             }
-        });
-    });
+        }
+    }
+
+    // Scrollable dismissible command output / playlist / queue panel above the command & suggestion strip
+    if has_output {
+        let out_bottom = (suggest_top - 8.0).max(body_bottom + 24.0);
+        let out_rect = Rect::from_min_max(
+            pos2(full_rect.min.x + 16.0, body_bottom),
+            pos2(full_rect.max.x - 16.0, out_bottom),
+        );
+        ui.allocate_new_ui(
+            UiBuilder::new()
+                .max_rect(out_rect)
+                .layout(Layout::bottom_up(Align::Min)),
+            |ui| {
+                ui.set_clip_rect(out_rect);
+                render_cli_output_panel(ui, theme, state, &mut action);
+            },
+        );
+    }
 
     if state.show_quick_settings {
         render_cli_quick_settings_popover(
@@ -1594,24 +3105,51 @@ fn color_swatch_tile(
     };
     let resp = resp.on_hover_text(tip);
 
-    egui::popup_below_widget(
-        ui,
-        popup_id,
-        &resp,
-        egui::PopupCloseBehavior::CloseOnClickOutside,
-        |ui| {
-            ui.set_min_width(196.0);
-            let mut col = chip_color;
-            if egui::color_picker::color_picker_color32(
-                ui,
-                &mut col,
-                egui::color_picker::Alpha::Opaque,
-            ) {
-                *slot = Some([col.r(), col.g(), col.b()]);
-                changed = true;
-            }
-        },
-    );
+    if ui.memory(|m| m.is_popup_open(popup_id)) {
+        let screen = ui.ctx().screen_rect();
+        let est_w = 216.0_f32;
+        let est_h = 286.0_f32;
+        let desired_x = if resp.rect.min.x + est_w <= screen.max.x - 8.0 {
+            resp.rect.min.x
+        } else {
+            (resp.rect.max.x - est_w).max(screen.min.x + 8.0)
+        };
+        let desired_y = if resp.rect.max.y + 4.0 + est_h <= screen.max.y - 8.0 {
+            resp.rect.max.y + 4.0
+        } else {
+            (resp.rect.min.y - est_h - 4.0).max(screen.min.y + 8.0)
+        };
+        let area_resp = egui::Area::new(popup_id)
+            .order(egui::Order::Foreground)
+            .interactable(true)
+            .fixed_pos(pos2(desired_x, desired_y))
+            .constrain_to(screen.shrink(8.0))
+            .show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_min_width(196.0);
+                    let mut col = chip_color;
+                    if egui::color_picker::color_picker_color32(
+                        ui,
+                        &mut col,
+                        egui::color_picker::Alpha::Opaque,
+                    ) {
+                        *slot = Some([col.r(), col.g(), col.b()]);
+                        changed = true;
+                    }
+                });
+            });
+        let clicked_outside = !resp.clicked()
+            && ui.input(|i| {
+                i.key_pressed(Key::Escape)
+                    || (i.pointer.any_pressed()
+                        && i.pointer.interact_pos().is_some_and(|p| {
+                            !area_resp.response.rect.contains(p) && !resp.rect.contains(p)
+                        }))
+            });
+        if clicked_outside {
+            ui.memory_mut(|m| m.close_popup());
+        }
+    }
 
     changed
 }
@@ -2255,6 +3793,23 @@ fn render_quick_tab_layout(
     });
 }
 
+fn cli_clickable_row(ui: &mut Ui, label: &str, color: Color32) -> bool {
+    let btn = ui.add(
+        egui::Button::new(
+            RichText::new(label)
+                .font(FontId::monospace(11.5))
+                .color(color),
+        )
+        .truncate()
+        .fill(Color32::TRANSPARENT)
+        .stroke(Stroke::NONE),
+    );
+    if btn.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    btn.clicked()
+}
+
 fn render_cli_output_panel(
     ui: &mut Ui,
     theme: &Theme,
@@ -2276,97 +3831,111 @@ fn render_cli_output_panel(
         .show(ui, |ui| {
             // Override Layout::bottom_up inherited from bottom_rect so header + rows flow top-down.
             ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
-            ui.horizontal(|ui| {
-                if let Some(ref msg) = state.output_message {
-                    ui.label(
-                        RichText::new(msg)
-                            .font(FontId::monospace(11.5))
-                            .color(theme.text_primary),
-                    );
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let close_resp = ui.add(
-                        egui::Button::new(
-                            RichText::new("x")
-                                .font(FontId::monospace(11.5))
-                                .color(theme.text_muted),
-                        )
-                        .frame(false),
-                    );
-                    if close_resp.hovered() {
-                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                    }
-                    if close_resp.on_hover_text("Dismiss (Esc or clear)").clicked() {
-                        should_dismiss = true;
-                    }
-                });
-            });
-
-            if !state.output_rows.is_empty() {
-                ui.add_space(4.0);
-                ScrollArea::vertical()
-                    .id_salt("cli_output_panel_scroll")
-                    .max_height(145.0)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
-                        for row in &state.output_rows {
-                            match &row.kind {
-                                CliOutputRowKind::Text => {
-                                    ui.label(
-                                        RichText::new(&row.label)
+                ui.horizontal(|ui| {
+                    if let Some(ref msg) = state.output_message {
+                        let msg_w = (ui.available_width() - 28.0).max(80.0);
+                        ui.allocate_ui_with_layout(
+                            vec2(msg_w, 18.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(msg)
                                             .font(FontId::monospace(11.5))
-                                            .color(theme.text_secondary),
-                                    );
-                                }
-                                CliOutputRowKind::Playlist { index_1_based } => {
-                                    let btn = ui.add(
-                                        egui::Button::new(
-                                            RichText::new(&row.label)
-                                                .font(FontId::monospace(11.5))
-                                                .color(theme.text_primary),
-                                        )
-                                        .fill(Color32::TRANSPARENT)
-                                        .stroke(Stroke::NONE),
-                                    );
-                                    if btn.hovered() {
-                                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                                    }
-                                    if btn.clicked() {
-                                        action.play_playlist_arg =
-                                            Some(index_1_based.to_string());
-                                    }
-                                }
-                                CliOutputRowKind::QueueTrack { upcoming_1_based } => {
-                                    if let Some(idx) = upcoming_1_based {
-                                        let btn = ui.add(
-                                            egui::Button::new(
+                                            .color(theme.text_primary),
+                                    )
+                                    .truncate(),
+                                );
+                            },
+                        );
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let close_resp = ui.add(
+                            egui::Button::new(
+                                RichText::new("x")
+                                    .font(FontId::monospace(11.5))
+                                    .color(theme.text_muted),
+                            )
+                            .frame(false),
+                        );
+                        if close_resp.hovered() {
+                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        }
+                        if close_resp.on_hover_text("Dismiss (Esc or clear)").clicked() {
+                            should_dismiss = true;
+                        }
+                    });
+                });
+
+                if !state.output_rows.is_empty() {
+                    ui.add_space(4.0);
+                    ScrollArea::vertical()
+                        .id_salt("cli_output_panel_scroll")
+                        .max_height(145.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.set_clip_rect(ui.clip_rect().intersect(ui.max_rect()));
+                            ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+                            for row in &state.output_rows {
+                                match &row.kind {
+                                    CliOutputRowKind::Text => {
+                                        ui.add(
+                                            egui::Label::new(
                                                 RichText::new(&row.label)
                                                     .font(FontId::monospace(11.5))
                                                     .color(theme.text_secondary),
                                             )
-                                            .fill(Color32::TRANSPARENT)
-                                            .stroke(Stroke::NONE),
+                                            .truncate(),
                                         );
-                                        if btn.hovered() {
-                                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                    }
+                                    CliOutputRowKind::Track { track_id } => {
+                                        if cli_clickable_row(ui, &row.label, theme.text_primary) {
+                                            action.play_track_id = Some(*track_id);
                                         }
-                                        if btn.clicked() {
-                                            action.queue_jump = Some(*idx);
+                                    }
+                                    CliOutputRowKind::Playlist { index_1_based } => {
+                                        if cli_clickable_row(ui, &row.label, theme.text_primary) {
+                                            action.play_playlist_arg =
+                                                Some(index_1_based.to_string());
                                         }
-                                    } else {
-                                        ui.label(
-                                            RichText::new(&row.label)
-                                                .font(FontId::monospace(11.5))
-                                                .strong()
-                                                .color(theme.accent),
-                                        );
+                                    }
+                                    CliOutputRowKind::Album { index_1_based } => {
+                                        if cli_clickable_row(ui, &row.label, theme.text_primary) {
+                                            action.play_album_arg = Some(index_1_based.to_string());
+                                        }
+                                    }
+                                    CliOutputRowKind::Artist { index_1_based } => {
+                                        if cli_clickable_row(ui, &row.label, theme.text_primary) {
+                                            action.play_artist_arg = Some(index_1_based.to_string());
+                                        }
+                                    }
+                                    CliOutputRowKind::Device { index_1_based } => {
+                                        if cli_clickable_row(ui, &row.label, theme.text_primary) {
+                                            action.select_device_arg = Some(index_1_based.to_string());
+                                        }
+                                    }
+                                    CliOutputRowKind::QueueTrack { upcoming_1_based } => {
+                                        if let Some(idx) = upcoming_1_based {
+                                            if cli_clickable_row(ui, &row.label, theme.text_secondary)
+                                            {
+                                                action.queue_jump = Some(*idx);
+                                            }
+                                        } else {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&row.label)
+                                                        .font(FontId::monospace(11.5))
+                                                        .strong()
+                                                        .color(theme.accent),
+                                                )
+                                                .truncate(),
+                                            );
+                                        }
                                     }
                                 }
                             }
-                        }
-                    });
-            }
+                        });
+                }
             });
         });
     if should_dismiss {
@@ -2449,12 +4018,17 @@ fn render_cli_center(
         let (pos_secs, _) = current_playback_time(player, stream_controller);
         let pos_ms = (pos_secs * 1000.0).max(0.0) as u64;
         let is_playing = player.engine.is_playing() || player.is_stream_active();
+        let romaji_id = egui::Id::new("now_playing_lyrics_show_romaji");
+        let inspector_romaji_id = egui::Id::new("right_inspector_show_romaji");
+        let show_romaji: bool = ui
+            .data(|d| d.get_temp(romaji_id).or_else(|| d.get_temp(inspector_romaji_id)))
+            .unwrap_or(true);
         let view_cfg = LyricsViewConfig {
             font_size: player.lyrics_font_size,
             line_spacing: 16.0,
             autoscroll: player.synced_autoscroll,
             word_sync_estimate: player.word_sync_estimate,
-            show_romaji: true,
+            show_romaji,
             alignment: Align::Center,
             show_active_bar: false,
             show_offset_controls: true,
@@ -2547,6 +4121,10 @@ fn execute_cli_command(
     state: &mut CliModeState,
     action: &mut CliModeAction,
 ) {
+    let text_row = |label: &str| CliOutputRow {
+        label: label.to_string(),
+        kind: CliOutputRowKind::Text,
+    };
     match parse_cli_command(raw) {
         CliCommand::Empty => {
             state.clear_output();
@@ -2554,38 +4132,58 @@ fn execute_cli_command(
         CliCommand::Clear => {
             state.clear_output();
         }
-        CliCommand::Help => {
-            state.set_output_panel(
-                "CLI Commands (Esc or clear to dismiss)",
-                vec![
-                    CliOutputRow {
-                        label: "play | play song <name> | pause | next | prev".to_string(),
-                        kind: CliOutputRowKind::Text,
-                    },
-                    CliOutputRow {
-                        label: "playlist | playlist <num|name> | play playlist <name>".to_string(),
-                        kind: CliOutputRowKind::Text,
-                    },
-                    CliOutputRow {
-                        label: "queue | queue add <song> | queue <num> | q jump <num> | queue clear".to_string(),
-                        kind: CliOutputRowKind::Text,
-                    },
-                    CliOutputRow {
-                        label: "vol <0-100> | shuffle | repeat | lyrics | search <q> | theme <name>".to_string(),
-                        kind: CliOutputRowKind::Text,
-                    },
-                    CliOutputRow {
-                        label: "offset [global] <±ms|±Ns> | color <accent|bg|lyrics #RRGGBB | reset>"
-                            .to_string(),
-                        kind: CliOutputRowKind::Text,
-                    },
-                    CliOutputRow {
-                        label: "wallpaper off | wallpaper dim <0-90> | overlay reset | ui | clear"
-                            .to_string(),
-                        kind: CliOutputRowKind::Text,
-                    },
-                ],
-            );
+        CliCommand::Help(category) => {
+            let (header, rows) = match category {
+                HelpCategory::All => (
+                    "CLI Help ('help library | audio | visuals', Tab to autocomplete)",
+                    vec![
+                        text_row("Playback: p | play | pause | n | b | seek <t|±s> | pick <N> | random [N] | info"),
+                        text_row("Library:  find <q> | /<q> | albums | artists | pl [add <name>] | fav | favs"),
+                        text_row("Queue:    q | q add <song> | q next <N|song> | q rm <N> | q jump <N> | q clear"),
+                        text_row("Audio:    v [0-100] | speed <0.5..2.0|reset> | pitchlock <on|off> | crossfade [s|off]"),
+                        text_row("Device:   device [list|N|name] | exclusive [on|off] | loop <a|b|clear> | trim [start|end|clear]"),
+                        text_row("Visuals:  lyrics [on|off|refetch] | romaji [on|off] | offset [global] <±ms|±Ns>"),
+                        text_row("Style:    theme <name> | color <accent|bg|lyrics #hex|reset> | dim <0-100> | overlay | ui | cls"),
+                    ],
+                ),
+                HelpCategory::Library => (
+                    "Library & Queue Commands (use 'play <N>', 'pick <N>', or 'q next <N>' on numbered results)",
+                    vec![
+                        text_row("find <query> | /<query>   List top matching local tracks"),
+                        text_row("albums | album <N|name>   List or play downloaded albums"),
+                        text_row("artists | artist <N|name> List or play grouped artists"),
+                        text_row("pl [N|name] | pl add <pl> List/play playlists or add active track"),
+                        text_row("fav | favs                Toggle active favorite or list favorites"),
+                        text_row("random [count]            Shuffle-play random local tracks"),
+                        text_row("q | q add | q next | q rm Manage Up Next queue"),
+                    ],
+                ),
+                HelpCategory::Audio => (
+                    "Audio & DSP Commands",
+                    vec![
+                        text_row("p | play | pause | n | b  Toggle, resume, pause, next, prev"),
+                        text_row("seek <1:42 | 90 | +15 | -10> Seek absolute or relative position"),
+                        text_row("v [0-100] | shuffle | repeat Show/set volume & queue modes"),
+                        text_row("device [list | N | name]  List or hot-switch output device"),
+                        text_row("exclusive [on|off]        Toggle or set WASAPI Exclusive mode"),
+                        text_row("crossfade [0..12 | off]   Show or set crossfade duration"),
+                        text_row("speed <0.5..2.0|reset> | pitchlock <on|off> | loop <a|b|clear> | trim [start|end|clear] | info"),
+                    ],
+                ),
+                HelpCategory::Visuals => (
+                    "Lyrics, Theme & Backdrop Commands",
+                    vec![
+                        text_row("lyrics [on|off|refetch]   Toggle synced lyrics or refetch LRCLIB"),
+                        text_row("romaji [on|off]           Toggle Romaji sub-lines"),
+                        text_row("offset [global] <±ms|±Ns> Inspect or set lyrics sync offset"),
+                        text_row("theme <name>              Switch theme preset"),
+                        text_row("color <accent|bg|lyrics #RRGGBB | reset> Customize terminal colors"),
+                        text_row("dim <0-100> | wallpaper off Backdrop dim or disable"),
+                        text_row("overlay <on|off|scale N|reset> Foreground art controls"),
+                    ],
+                ),
+            };
+            state.set_output_panel(header, rows);
         }
         CliCommand::Play => {
             if player.playback_source.is_stream() && player.engine.current_path().is_none() {
@@ -2599,8 +4197,17 @@ fn execute_cli_command(
             }
             state.set_output_text("Playback resumed");
         }
+        CliCommand::PlayPause => {
+            action.play_pause_toggle = true;
+        }
+        CliCommand::Pick(num) => {
+            action.pick_list_index = Some(num);
+        }
         CliCommand::PlaySong(query) => {
             action.play_song_query = Some(query);
+        }
+        CliCommand::FindTracks(query) => {
+            action.find_tracks_query = Some(query);
         }
         CliCommand::ListPlaylists => {
             action.list_playlists = true;
@@ -2608,23 +4215,91 @@ fn execute_cli_command(
         CliCommand::PlayPlaylist(arg) => {
             action.play_playlist_arg = Some(arg);
         }
+        CliCommand::PlaylistAdd(arg) => {
+            action.playlist_add_arg = Some(arg);
+        }
+        CliCommand::ListAlbums => {
+            action.list_albums = true;
+        }
+        CliCommand::PlayAlbum(arg) => {
+            action.play_album_arg = Some(arg);
+        }
+        CliCommand::ListArtists => {
+            action.list_artists = true;
+        }
+        CliCommand::PlayArtist(arg) => {
+            action.play_artist_arg = Some(arg);
+        }
         CliCommand::ShowQueue => {
             action.show_queue = true;
         }
         CliCommand::QueueAdd(query) => {
             action.queue_add_query = Some(query);
         }
+        CliCommand::QueueNext(target) => {
+            action.queue_next_target = Some(target);
+        }
         CliCommand::QueueJump(num) => {
             action.queue_jump = Some(num);
         }
+        CliCommand::QueueRemove(num) => {
+            action.queue_remove = Some(num);
+        }
         CliCommand::QueueClear => {
             action.queue_clear = true;
+        }
+        CliCommand::ToggleFavorite => {
+            action.toggle_favorite = true;
+        }
+        CliCommand::ListFavorites => {
+            action.list_favorites = true;
+        }
+        CliCommand::RandomMix(count) => {
+            action.random_mix = Some(count);
+        }
+        CliCommand::Seek(target) => match target {
+            SeekTarget::AbsoluteSecs(secs) => {
+                action.seek_to_secs = Some(secs);
+            }
+            SeekTarget::RelativeSecs(delta) => {
+                action.seek_relative_secs = Some(delta);
+            }
+        },
+        CliCommand::ListDevices => {
+            action.list_devices = true;
+        }
+        CliCommand::SelectDevice(arg) => {
+            action.select_device_arg = Some(arg);
+        }
+        CliCommand::Exclusive(opt) => {
+            action.exclusive_mode = Some(opt);
+        }
+        CliCommand::CrossfadeShow => {
+            action.crossfade_show = true;
+        }
+        CliCommand::Crossfade(secs) => {
+            action.crossfade_secs = Some(secs);
+        }
+        CliCommand::Trim(trim_act) => {
+            action.trim_action = Some(trim_act);
+        }
+        CliCommand::TrackInfo => {
+            action.show_info = true;
         }
         CliCommand::WallpaperOff => {
             action.wallpaper_off = true;
         }
         CliCommand::WallpaperDim(pct) => {
             action.wallpaper_dim = Some((pct as f32) / 100.0);
+        }
+        CliCommand::OverlayStatus => {
+            action.overlay_status = true;
+        }
+        CliCommand::OverlayEnabled(enabled) => {
+            action.overlay_enabled = Some(enabled);
+        }
+        CliCommand::OverlayScale(scale) => {
+            action.overlay_scale = Some(scale);
         }
         CliCommand::OverlayReset => {
             action.overlay_reset = true;
@@ -2685,13 +4360,19 @@ fn execute_cli_command(
             };
             state.set_output_text(label);
         }
-        CliCommand::Lyrics => {
-            state.show_lyrics = !state.show_lyrics;
+        CliCommand::Lyrics(opt) => {
+            state.show_lyrics = opt.unwrap_or(!state.show_lyrics);
             state.set_output_text(if state.show_lyrics {
                 "Lyrics display: ON"
             } else {
                 "Lyrics display: OFF"
             });
+        }
+        CliCommand::LyricsRefetch => {
+            action.lyrics_refetch = true;
+        }
+        CliCommand::Romaji(opt) => {
+            action.romaji_mode = Some(opt);
         }
         CliCommand::ExitCli => {
             state.clear_output();
@@ -2706,6 +4387,11 @@ fn execute_cli_command(
             action.search_query = Some(query);
             action.exit_cli = true;
         }
+        CliCommand::VolumeShow => {
+            let pct = (player.engine.volume() * 100.0).round() as u8;
+            let muted = if player.engine.is_muted() { " (muted)" } else { "" };
+            state.set_output_text(format!("Volume: {pct}%{muted}"));
+        }
         CliCommand::Volume(pct) => {
             let vol = (pct as f32) / 100.0;
             if player.engine.is_muted() && pct > 0 {
@@ -2713,6 +4399,42 @@ fn execute_cli_command(
             }
             player.engine.set_volume(vol);
             state.set_output_text(format!("Volume set to {pct}%"));
+        }
+        CliCommand::Speed(speed) => {
+            player.engine.set_speed(speed);
+            let lock_str = if player.engine.pitch_lock() { "ON" } else { "OFF" };
+            state.set_output_text(format!(
+                "Playback speed set to {:.2}x (Pitch Lock: {lock_str})",
+                player.engine.speed()
+            ));
+        }
+        CliCommand::PitchLock(enabled) => {
+            player.engine.set_pitch_lock(enabled);
+            let status = if enabled { "ON" } else { "OFF" };
+            state.set_output_text(format!("Pitch Lock: {status}"));
+        }
+        CliCommand::LoopA => {
+            let pos_ms = player.engine.position().as_millis() as u64;
+            player.ab_loop.set_a(pos_ms);
+            state.set_output_text(format!(
+                "A-B loop point A set to {}",
+                crate::library::model::format_timecode_ms(pos_ms)
+            ));
+        }
+        CliCommand::LoopB => {
+            let pos_ms = player.engine.position().as_millis() as u64;
+            match player.ab_loop.set_b(pos_ms) {
+                Ok((a, b)) => state.set_output_text(format!(
+                    "A-B loop active: {} -> {}",
+                    crate::library::model::format_timecode_ms(a),
+                    crate::library::model::format_timecode_ms(b)
+                )),
+                Err(err) => state.set_output_text(err),
+            }
+        }
+        CliCommand::LoopClear => {
+            player.ab_loop.clear();
+            state.set_output_text("A-B loop cleared");
         }
         CliCommand::Unknown(cmd) => {
             state.set_output_text(format!("Unknown command '{cmd}'. Type 'help' for commands."));
@@ -2755,8 +4477,89 @@ mod tests {
 
     #[test]
     fn test_parse_cli_commands_and_expanded_syntax() {
-        assert_eq!(parse_cli_command("  help "), CliCommand::Help);
+        assert_eq!(parse_cli_command("  help "), CliCommand::Help(HelpCategory::All));
+        assert_eq!(
+            parse_cli_command("help library"),
+            CliCommand::Help(HelpCategory::Library)
+        );
+        assert_eq!(
+            parse_cli_command("help audio"),
+            CliCommand::Help(HelpCategory::Audio)
+        );
+        assert_eq!(
+            parse_cli_command("help visuals"),
+            CliCommand::Help(HelpCategory::Visuals)
+        );
+        assert_eq!(parse_cli_command("p"), CliCommand::PlayPause);
+        assert_eq!(parse_cli_command("n"), CliCommand::Next);
+        assert_eq!(parse_cli_command("b"), CliCommand::Prev);
+        assert_eq!(parse_cli_command("v"), CliCommand::VolumeShow);
+        assert_eq!(parse_cli_command("v 42"), CliCommand::Volume(42));
+        assert_eq!(parse_cli_command("cls"), CliCommand::Clear);
         assert_eq!(parse_cli_command("PLAY"), CliCommand::Play);
+        assert_eq!(parse_cli_command("play 2"), CliCommand::Pick(2));
+        assert_eq!(parse_cli_command("pick 3"), CliCommand::Pick(3));
+        assert_eq!(
+            parse_cli_command("/Night Dancer"),
+            CliCommand::FindTracks("Night Dancer".to_string())
+        );
+        assert_eq!(
+            parse_cli_command("find \"Starboy\""),
+            CliCommand::FindTracks("Starboy".to_string())
+        );
+        assert_eq!(parse_cli_command("artists"), CliCommand::ListArtists);
+        assert_eq!(
+            parse_cli_command("artist Daft Punk"),
+            CliCommand::PlayArtist("Daft Punk".to_string())
+        );
+        assert_eq!(
+            parse_cli_command("pl add Chillwave"),
+            CliCommand::PlaylistAdd("Chillwave".to_string())
+        );
+        assert_eq!(
+            parse_cli_command("q next 1"),
+            CliCommand::QueueNext(QueueNextTarget::Index(1))
+        );
+        assert_eq!(
+            parse_cli_command("q next Starboy"),
+            CliCommand::QueueNext(QueueNextTarget::Query("Starboy".to_string()))
+        );
+        assert_eq!(parse_cli_command("q rm 2"), CliCommand::QueueRemove(2));
+        assert_eq!(parse_cli_command("fav"), CliCommand::ToggleFavorite);
+        assert_eq!(parse_cli_command("favs"), CliCommand::ListFavorites);
+        assert_eq!(parse_cli_command("random"), CliCommand::RandomMix(None));
+        assert_eq!(parse_cli_command("random 15"), CliCommand::RandomMix(Some(15)));
+        assert_eq!(
+            parse_cli_command("seek +15"),
+            CliCommand::Seek(SeekTarget::RelativeSecs(15.0))
+        );
+        assert_eq!(
+            parse_cli_command("seek -10"),
+            CliCommand::Seek(SeekTarget::RelativeSecs(-10.0))
+        );
+        assert_eq!(
+            parse_cli_command("seek 1:42"),
+            CliCommand::Seek(SeekTarget::AbsoluteSecs(102.0))
+        );
+        assert_eq!(parse_cli_command("device"), CliCommand::ListDevices);
+        assert_eq!(
+            parse_cli_command("device DAC"),
+            CliCommand::SelectDevice("DAC".to_string())
+        );
+        assert_eq!(parse_cli_command("exclusive"), CliCommand::Exclusive(None));
+        assert_eq!(parse_cli_command("exclusive on"), CliCommand::Exclusive(Some(true)));
+        assert_eq!(parse_cli_command("crossfade"), CliCommand::CrossfadeShow);
+        assert_eq!(parse_cli_command("crossfade 4.5"), CliCommand::Crossfade(4.5));
+        assert_eq!(parse_cli_command("crossfade off"), CliCommand::Crossfade(0.0));
+        assert_eq!(parse_cli_command("trim"), CliCommand::Trim(CliTrimAction::Show));
+        assert_eq!(parse_cli_command("trim start"), CliCommand::Trim(CliTrimAction::SetStart));
+        assert_eq!(parse_cli_command("trim end"), CliCommand::Trim(CliTrimAction::SetEnd));
+        assert_eq!(parse_cli_command("trim clear"), CliCommand::Trim(CliTrimAction::Clear));
+        assert_eq!(parse_cli_command("info"), CliCommand::TrackInfo);
+        assert_eq!(parse_cli_command("romaji"), CliCommand::Romaji(None));
+        assert_eq!(parse_cli_command("romaji off"), CliCommand::Romaji(Some(false)));
+        assert_eq!(parse_cli_command("lyrics refetch"), CliCommand::LyricsRefetch);
+        assert_eq!(parse_cli_command("dim 65"), CliCommand::WallpaperDim(65));
         assert_eq!(
             parse_cli_command("play song \"Daft Punk\""),
             CliCommand::PlaySong("Daft Punk".to_string())
@@ -2774,6 +4577,17 @@ mod tests {
             parse_cli_command("play playlist \"Night Drive\""),
             CliCommand::PlayPlaylist("Night Drive".to_string())
         );
+        assert_eq!(parse_cli_command("album"), CliCommand::ListAlbums);
+        assert_eq!(parse_cli_command("albums"), CliCommand::ListAlbums);
+        assert_eq!(
+            parse_cli_command("album 2"),
+            CliCommand::PlayAlbum("2".to_string())
+        );
+        assert_eq!(
+            parse_cli_command("play album \"Discovery\""),
+            CliCommand::PlayAlbum("Discovery".to_string())
+        );
+        assert_eq!(parse_cli_command("play album"), CliCommand::ListAlbums);
         assert_eq!(parse_cli_command("queue"), CliCommand::ShowQueue);
         assert_eq!(parse_cli_command("q"), CliCommand::ShowQueue);
         assert_eq!(
@@ -2812,7 +4626,9 @@ mod tests {
         assert_eq!(parse_cli_command("prev"), CliCommand::Prev);
         assert_eq!(parse_cli_command("shuffle"), CliCommand::Shuffle);
         assert_eq!(parse_cli_command("repeat"), CliCommand::Repeat);
-        assert_eq!(parse_cli_command("lyrics"), CliCommand::Lyrics);
+        assert_eq!(parse_cli_command("lyrics"), CliCommand::Lyrics(None));
+        assert_eq!(parse_cli_command("lyrics on"), CliCommand::Lyrics(Some(true)));
+        assert_eq!(parse_cli_command("lyrics off"), CliCommand::Lyrics(Some(false)));
         assert_eq!(parse_cli_command("library"), CliCommand::ExitCli);
         assert_eq!(parse_cli_command("ui"), CliCommand::ExitCli);
         assert_eq!(
@@ -2821,6 +4637,14 @@ mod tests {
         );
         assert_eq!(parse_cli_command("vol 75"), CliCommand::Volume(75));
         assert_eq!(parse_cli_command("vol 150"), CliCommand::Volume(100));
+        assert_eq!(parse_cli_command("speed 1.25"), CliCommand::Speed(1.25));
+        assert_eq!(parse_cli_command("speed reset"), CliCommand::Speed(1.0));
+        assert!(matches!(parse_cli_command("speed 9.0"), CliCommand::Unknown(_)));
+        assert_eq!(parse_cli_command("pitchlock on"), CliCommand::PitchLock(true));
+        assert_eq!(parse_cli_command("pitchlock off"), CliCommand::PitchLock(false));
+        assert_eq!(parse_cli_command("loop a"), CliCommand::LoopA);
+        assert_eq!(parse_cli_command("loop b"), CliCommand::LoopB);
+        assert_eq!(parse_cli_command("loop clear"), CliCommand::LoopClear);
         assert_eq!(
             parse_cli_command("search daft punk"),
             CliCommand::Search("daft punk".to_string())
@@ -3107,10 +4931,224 @@ mod tests {
     fn test_parse_overlay_reset_command() {
         assert_eq!(parse_cli_command("overlay reset"), CliCommand::OverlayReset);
         assert_eq!(parse_cli_command("OVERLAY RESET"), CliCommand::OverlayReset);
-        assert!(matches!(parse_cli_command("overlay"), CliCommand::Unknown(_)));
+        assert_eq!(parse_cli_command("overlay"), CliCommand::OverlayStatus);
+        assert_eq!(parse_cli_command("overlay on"), CliCommand::OverlayEnabled(true));
+        assert_eq!(parse_cli_command("overlay off"), CliCommand::OverlayEnabled(false));
+        assert_eq!(parse_cli_command("overlay scale 1.25"), CliCommand::OverlayScale(1.25));
         assert!(matches!(
             parse_cli_command("overlay foo"),
             CliCommand::Unknown(_)
         ));
+    }
+
+    #[test]
+    fn test_collect_downloaded_albums_and_match() {
+        let playlists = vec![Playlist {
+            id: 1,
+            name: "Mixed Vibes".to_string(),
+            created: 0.0,
+            description: String::new(),
+            track_count: 2,
+            cover_path: None,
+        }];
+        let tracks = vec![
+            Track {
+                id: 1,
+                path: "C:\\Music\\d1.flac".into(),
+                title: "One More Time".into(),
+                artist: "Daft Punk".into(),
+                album: "Discovery".into(),
+                track_number: 1,
+                ..Default::default()
+            },
+            Track {
+                id: 2,
+                path: "C:\\Music\\d2.flac".into(),
+                title: "Aerodynamic".into(),
+                artist: "Daft Punk".into(),
+                album: "Discovery".into(),
+                track_number: 2,
+                ..Default::default()
+            },
+            Track {
+                id: 3,
+                path: "spotify:track:stream_only".into(),
+                title: "Stream Album Track".into(),
+                artist: "Remote Artist".into(),
+                album: "Stream Only Album".into(),
+                format: "STREAM".into(),
+                ..Default::default()
+            },
+            Track {
+                id: 4,
+                path: "C:\\Music\\loose.flac".into(),
+                title: "Loose Track".into(),
+                artist: "Solo".into(),
+                album: "".into(),
+                ..Default::default()
+            },
+            Track {
+                id: 5,
+                path: "C:\\Music\\pl1.flac".into(),
+                title: "Mix A".into(),
+                artist: "Artist X".into(),
+                album: "Mixed Vibes".into(),
+                ..Default::default()
+            },
+            Track {
+                id: 6,
+                path: "C:\\Music\\pl2.flac".into(),
+                title: "Mix B".into(),
+                artist: "Artist Y".into(),
+                album: "Mixed Vibes".into(),
+                ..Default::default()
+            },
+        ];
+
+        let albums = collect_downloaded_albums(&tracks, &playlists);
+        assert_eq!(albums.len(), 1);
+        assert_eq!(albums[0].name, "Discovery");
+        assert_eq!(albums[0].artist, "Daft Punk");
+        assert_eq!(albums[0].tracks.len(), 2);
+
+        let by_idx = find_best_album_match(&albums, "1").expect("match by 1-based index");
+        assert_eq!(by_idx.1.name, "Discovery");
+
+        let by_prefix = find_best_album_match(&albums, "disc").expect("match by prefix");
+        assert_eq!(by_prefix.1.name, "Discovery");
+
+        assert!(find_best_album_match(&albums, "nonexistent").is_none());
+    }
+
+    #[test]
+    fn test_last_cli_list_resolution_and_bounds() {
+        assert!(resolve_last_list_pick(&LastCliList::None, 1).is_err());
+
+        let track_list = LastCliList::Tracks(vec![101, 202, 303]);
+        assert_eq!(
+            resolve_last_list_pick(&track_list, 1).unwrap(),
+            CliListSelection::TrackId(101)
+        );
+        assert_eq!(
+            resolve_last_list_pick(&track_list, 2).unwrap(),
+            CliListSelection::TrackId(202)
+        );
+        let err_zero = resolve_last_list_pick(&track_list, 0).unwrap_err();
+        assert!(err_zero.contains("start at 1"));
+        let err_oob = resolve_last_list_pick(&track_list, 9).unwrap_err();
+        assert!(err_oob.contains("1..=3"));
+
+        let album_list = LastCliList::Albums(vec!["Discovery".into(), "Homework".into()]);
+        assert_eq!(
+            resolve_last_list_pick(&album_list, 2).unwrap(),
+            CliListSelection::AlbumName("Homework".into())
+        );
+
+        let artist_list = LastCliList::Artists(vec!["Eve".into()]);
+        assert_eq!(
+            resolve_last_list_pick(&artist_list, 1).unwrap(),
+            CliListSelection::ArtistName("Eve".into())
+        );
+
+        let dev_list = LastCliList::Devices(vec!["System default".into(), "FiiO K7".into()]);
+        assert_eq!(
+            resolve_last_list_pick(&dev_list, 2).unwrap(),
+            CliListSelection::DeviceName("FiiO K7".into())
+        );
+    }
+
+    #[test]
+    fn test_cli_completer_commands_subcommands_and_cjk_quoting() {
+        let track_titles = vec![
+            "Midnight City".to_string(),
+            "夜間飛行".to_string(),
+            "Ado Mix".to_string(),
+        ];
+        let albums = vec![
+            "Discovery".to_string(),
+            "Random Access Memories".to_string(),
+            "狂言".to_string(),
+        ];
+        let artists = vec!["Daft Punk".to_string(), "Eve".to_string()];
+        let playlists = vec!["Night Drive".to_string(), "Focus".to_string()];
+        let devices = vec!["Speakers (Realtek)".to_string(), "FiiO_DAC".to_string()];
+
+        let sources = CliCompletionSources {
+            track_titles: &track_titles,
+            albums: &albums,
+            artists: &artists,
+            playlist_names: &playlists,
+            devices: &devices,
+        };
+
+        // 1. Token 0 command prefix matching
+        let cmd_sugs = complete_cli_input("excl", sources);
+        assert_eq!(cmd_sugs[0].full_line, "exclusive");
+
+        // 2. Subcommand completion
+        let excl_sugs = complete_cli_input("exclusive ", sources);
+        assert_eq!(
+            excl_sugs.iter().map(|s| s.label.as_str()).collect::<Vec<_>>(),
+            vec!["on", "off"]
+        );
+
+        // 3. Space & CJK auto-quoting round-trip
+        let mem_sugs = complete_cli_input("album Ran", sources);
+        assert_eq!(mem_sugs[0].full_line, "album \"Random Access Memories\"");
+        assert_eq!(
+            parse_cli_command(&mem_sugs[0].full_line),
+            CliCommand::PlayAlbum("Random Access Memories".to_string())
+        );
+
+        let cjk_sugs = complete_cli_input("album 狂", sources);
+        assert_eq!(cjk_sugs[0].full_line, "album \"狂言\"");
+        assert_eq!(
+            parse_cli_command(&cjk_sugs[0].full_line),
+            CliCommand::PlayAlbum("狂言".to_string())
+        );
+
+        // 4. Multi-stage command cycling via CliModeState Tab / Shift+Tab
+        let mut state = CliModeState {
+            cached_albums: albums,
+            cached_artists: artists,
+            cached_playlist_names: playlists,
+            cached_track_titles: track_titles,
+            cached_devices: devices,
+            command_input: "al".to_string(),
+            ..Default::default()
+        };
+
+        assert!(state.apply_tab_completion(false));
+        assert_eq!(state.command_input, "album");
+        assert!(state.apply_tab_completion(false));
+        assert_eq!(state.command_input, "albums");
+        assert!(state.apply_tab_completion(true));
+        assert_eq!(state.command_input, "album");
+
+        // 5. No-match safety returns empty without panic
+        state.command_input = "zzzzzz_nonexistent".to_string();
+        state.reset_completion_ui();
+        assert!(!state.apply_tab_completion(false));
+    }
+
+    #[test]
+    fn test_cli_history_and_unsent_draft_preservation() {
+        let mut state = CliModeState::default();
+        state.push_history("help");
+        state.push_history("albums");
+        state.push_history("albums"); // consecutive duplicate collapsed
+        assert_eq!(state.history, vec!["help", "albums"]);
+
+        // Typing an unsent draft and browsing history restores draft on Down
+        state.command_input = "find night".to_string();
+        state.history_up();
+        assert_eq!(state.command_input, "albums");
+        state.history_up();
+        assert_eq!(state.command_input, "help");
+        state.history_down();
+        assert_eq!(state.command_input, "albums");
+        state.history_down();
+        assert_eq!(state.command_input, "find night");
+        assert_eq!(state.history_cursor, None);
     }
 }

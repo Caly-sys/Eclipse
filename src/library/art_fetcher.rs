@@ -461,6 +461,120 @@ fn query_deezer(query: &str) -> Option<Vec<u8>> {
     download_image_bytes(&art_url)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArtistPhotoLookup {
+    Found(Vec<u8>),
+    NotFound,
+    TransientError,
+}
+
+const DEEZER_BLANK_HASH: &str = "d41d8cd98f00b204e9800998ecf8427e";
+const MAX_ARTIST_PHOTO_BYTES: u64 = 10 * 1024 * 1024;
+
+/// Canonical lowercase key used for strict artist matching and avatar disk caching.
+pub fn normalize_artist_profile_key(artist: &str) -> String {
+    collapse_whitespace(artist).to_lowercase()
+}
+
+/// Strictly match an API artist name against the queried artist (case-insensitive exact match).
+pub fn artist_names_strict_match(query_artist: &str, returned_artist: &str) -> bool {
+    let q = normalize_artist_profile_key(query_artist);
+    let r = normalize_artist_profile_key(returned_artist);
+    !q.is_empty() && q != "unknown artist" && q == r
+}
+
+/// Reject empty, album-cover, or default blank-silhouette Deezer artist URLs.
+pub fn is_valid_artist_profile_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("/images/cover/")
+        || lower.contains("/images/artist//")
+        || lower.ends_with("/images/artist/")
+        || lower.ends_with("/images/artist")
+        || lower.contains(DEEZER_BLANK_HASH)
+        || lower.contains("placeholder")
+    {
+        return false;
+    }
+    if let Some(after_artist) = lower.split("/images/artist/").nth(1) {
+        let hash_segment = after_artist.split('/').next().unwrap_or("");
+        if hash_segment.len() < 8
+            || hash_segment == "default"
+            || !hash_segment.chars().all(|c| c.is_ascii_hexdigit() || c == '-' || c == '_')
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Select the first strictly matching artist result with a valid non-placeholder Deezer photo URL.
+pub fn select_verified_deezer_artist_url(
+    json_val: &serde_json::Value,
+    query_artist: &str,
+) -> Option<String> {
+    let items = json_val.get("data")?.as_array()?;
+    for item in items {
+        let Some(name) = item.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if !artist_names_strict_match(query_artist, name) {
+            continue;
+        }
+        let candidates = ["picture_big", "picture_medium", "picture_xl", "picture"];
+        for field in candidates {
+            if let Some(url) = item.get(field).and_then(|v| v.as_str()) {
+                if is_valid_artist_profile_url(url) {
+                    return Some(url.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Fetch a verified artist profile portrait from Deezer's public artist search endpoint.
+pub fn fetch_artist_profile_photo(artist: &str) -> ArtistPhotoLookup {
+    let clean_query = collapse_whitespace(artist);
+    if clean_query.is_empty() || clean_query.eq_ignore_ascii_case("unknown artist") {
+        return ArtistPhotoLookup::NotFound;
+    }
+
+    let encoded: String = url::form_urlencoded::byte_serialize(clean_query.as_bytes()).collect();
+    let url = format!("https://api.deezer.com/search/artist?q={encoded}&limit=5");
+
+    let Ok(resp) = ureq::get(&url)
+        .set(
+            "User-Agent",
+            concat!("Eclipse/", env!("CARGO_PKG_VERSION"), " (lossless music player)"),
+        )
+        .timeout(Duration::from_secs(5))
+        .call()
+    else {
+        return ArtistPhotoLookup::TransientError;
+    };
+
+    if resp.status() != 200 {
+        return ArtistPhotoLookup::TransientError;
+    }
+
+    let Ok(json_val) = resp.into_json::<serde_json::Value>() else {
+        return ArtistPhotoLookup::TransientError;
+    };
+
+    let Some(photo_url) = select_verified_deezer_artist_url(&json_val, &clean_query) else {
+        return ArtistPhotoLookup::NotFound;
+    };
+
+    match download_image_bytes(&photo_url) {
+        Some(bytes) => ArtistPhotoLookup::Found(bytes),
+        None => ArtistPhotoLookup::TransientError,
+    }
+}
+
 fn download_image_bytes(url: &str) -> Option<Vec<u8>> {
     let resp = ureq::get(url)
         .set(
@@ -476,7 +590,10 @@ fn download_image_bytes(url: &str) -> Option<Vec<u8>> {
     }
 
     let mut buf = Vec::new();
-    resp.into_reader().read_to_end(&mut buf).ok()?;
+    resp.into_reader()
+        .take(MAX_ARTIST_PHOTO_BYTES)
+        .read_to_end(&mut buf)
+        .ok()?;
     if buf.len() > 100 {
         Some(buf)
     } else {
@@ -497,17 +614,16 @@ pub fn embed_cover_art_in_file(path: &Path, art_bytes: &[u8]) -> Result<(), Stri
         .read()
         .map_err(|e| format!("Failed to read tags: {e}"))?;
 
-    let tag = if tagged_file.primary_tag_mut().is_some() {
-        tagged_file.primary_tag_mut().unwrap()
-    } else if tagged_file.first_tag_mut().is_some() {
-        tagged_file.first_tag_mut().unwrap()
-    } else {
+    if tagged_file.primary_tag().is_none() && tagged_file.first_tag().is_none() {
         let tag_type = tagged_file.primary_tag_type();
         tagged_file.insert_tag(Tag::new(tag_type));
-        tagged_file
-            .primary_tag_mut()
-            .ok_or_else(|| "Failed to initialize tag".to_string())?
-    };
+    }
+    let tag = if tagged_file.primary_tag().is_some() {
+        tagged_file.primary_tag_mut()
+    } else {
+        tagged_file.first_tag_mut()
+    }
+    .ok_or_else(|| "Failed to initialize tag".to_string())?;
 
     let mime = if art_bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]) {
         Some(MimeType::Png)
@@ -743,5 +859,69 @@ mod tests {
             "NonExistentTitle".to_string(),
             "NonExistentAlbum".to_string(),
         );
+    }
+
+    #[test]
+    fn test_strict_artist_name_matching_rejects_partial_lookalikes() {
+        assert!(artist_names_strict_match("Yorushika", "Yorushika"));
+        assert!(artist_names_strict_match("Yorushika", "yorushika"));
+        assert!(artist_names_strict_match("  Yorushika  ", "YORUSHIKA"));
+
+        assert!(!artist_names_strict_match("Yorushika", "Yorushika Cover Band"));
+        assert!(!artist_names_strict_match("Yorushika", "ヨルシカ"));
+        assert!(!artist_names_strict_match("", "Yorushika"));
+        assert!(!artist_names_strict_match("Unknown Artist", "Unknown Artist"));
+    }
+
+    #[test]
+    fn test_artist_profile_url_rejects_empty_and_default_placeholders() {
+        assert!(is_valid_artist_profile_url(
+            "https://e-cdns-images.dzcdn.net/images/artist/4a7c9e8d0f1b2c3d4e5f6a7b8c9d0e1f/500x500-000000-80-0-0.jpg"
+        ));
+        assert!(!is_valid_artist_profile_url(
+            "https://e-cdns-images.dzcdn.net/images/artist//500x500-000000-80-0-0.jpg"
+        ));
+        assert!(!is_valid_artist_profile_url(
+            "https://e-cdns-images.dzcdn.net/images/artist/d41d8cd98f00b204e9800998ecf8427e/500x500-000000-80-0-0.jpg"
+        ));
+        assert!(!is_valid_artist_profile_url(
+            "https://e-cdns-images.dzcdn.net/images/cover/4a7c9e8d0f1b2c3d4e5f6a7b8c9d0e1f/500x500.jpg"
+        ));
+        assert!(!is_valid_artist_profile_url(""));
+    }
+
+    #[test]
+    fn test_select_verified_deezer_artist_url_skips_lookalikes_and_blanks() {
+        let json = serde_json::json!({
+            "data": [
+                {
+                    "name": "Yorushika Cover Band",
+                    "picture_big": "https://cdn-images.dzcdn.net/images/artist/1111111111111111/500x500.jpg"
+                },
+                {
+                    "name": "Yorushika",
+                    "picture_big": "https://cdn-images.dzcdn.net/images/artist//500x500.jpg",
+                    "picture_medium": "https://cdn-images.dzcdn.net/images/artist/d41d8cd98f00b204e9800998ecf8427e/250x250.jpg"
+                },
+                {
+                    "name": "yorushika",
+                    "picture_big": "https://cdn-images.dzcdn.net/images/artist/abcdef1234567890/500x500-000000-80-0-0.jpg"
+                }
+            ]
+        });
+        assert_eq!(
+            select_verified_deezer_artist_url(&json, "Yorushika").as_deref(),
+            Some("https://cdn-images.dzcdn.net/images/artist/abcdef1234567890/500x500-000000-80-0-0.jpg")
+        );
+
+        let no_exact = serde_json::json!({
+            "data": [
+                {
+                    "name": "Yorushika Tribute",
+                    "picture_big": "https://cdn-images.dzcdn.net/images/artist/abcdef1234567890/500x500.jpg"
+                }
+            ]
+        });
+        assert_eq!(select_verified_deezer_artist_url(&no_exact, "Yorushika"), None);
     }
 }

@@ -50,6 +50,7 @@ pub enum TrackContextMenuAction {
     GoToAlbum(String),
     ShowInExplorer(String),
     EditTags(Track),
+    EditTrim(Track),
     RequestDelete(Track),
 }
 
@@ -93,6 +94,7 @@ impl PartialEq for TrackContextMenuAction {
             (Self::GoToAlbum(a), Self::GoToAlbum(b)) => a == b,
             (Self::ShowInExplorer(a), Self::ShowInExplorer(b)) => a == b,
             (Self::EditTags(a), Self::EditTags(b)) => a.id == b.id,
+            (Self::EditTrim(a), Self::EditTrim(b)) => a.id == b.id,
             (Self::RequestDelete(a), Self::RequestDelete(b)) => a.id == b.id,
             _ => false,
         }
@@ -146,8 +148,13 @@ fn context_menu_button(
     let icon_r = Rect::from_center_size(pos2(rect.min.x + 14.0, rect.center().y), vec2(12.0, 12.0));
     paint_icon(ui.painter(), icon, icon_r, icon_color);
 
-    // Text Label
-    ui.painter().text(
+    // Text Label (clipped to row interior so wide CJK strings cannot overflow menu border)
+    let text_right = rect.max.x - if has_submenu { 22.0 } else { 8.0 };
+    let text_clip = Rect::from_min_max(
+        pos2(rect.min.x + 32.0, rect.min.y),
+        pos2(text_right.max(rect.min.x + 32.0), rect.max.y),
+    );
+    ui.painter().with_clip_rect(text_clip).text(
         pos2(rect.min.x + 32.0, rect.center().y),
         Align2::LEFT_CENTER,
         label,
@@ -407,6 +414,21 @@ pub fn render_track_context_menu(
                     if edit_resp.hovered() {
                         current_state.is_submenu_open = false;
                     }
+
+                    let trim_resp = context_menu_button(
+                        ui,
+                        Icon::Sliders,
+                        "Trim Intro / Outro...",
+                        false,
+                        &palette,
+                        false,
+                    );
+                    if trim_resp.clicked() {
+                        action_to_emit = Some(TrackContextMenuAction::EditTrim(current_state.track.clone()));
+                    }
+                    if trim_resp.hovered() {
+                        current_state.is_submenu_open = false;
+                    }
                 }
 
                 // Section 5: Destructive actions
@@ -493,7 +515,10 @@ pub fn render_track_context_menu(
                             }
 
                             let create_btn = egui::Button::new(
-                                RichText::new("Save").size(11.0).color(Color32::from_rgb(11, 9, 20)).strong(),
+                                RichText::new("Save")
+                                    .size(11.0)
+                                    .color(crate::ui::theme::contrast_text_for(palette.accent))
+                                    .strong(),
                             )
                             .fill(palette.accent)
                             .rounding(Rounding::same(4.0));
@@ -617,6 +642,7 @@ mod tests {
             has_art: false,
             folder: "C:/music".into(),
             added_at: 0.0,
+            ..Default::default()
         }
     }
 
@@ -865,8 +891,8 @@ mod tests {
             "JPop プレイリスト — お..."
         );
         assert_eq!(
-            truncate_playlist_name("🎵🎶🔥 Midnight Vibes プレイリスト"),
-            "🎵🎶🔥 Midnight Vi..."
+            truncate_playlist_name("\u{1F3B5}\u{1F3B6}\u{1F525} Midnight Vibes プレイリスト"),
+            "\u{1F3B5}\u{1F3B6}\u{1F525} Midnight Vi..."
         );
     }
 }

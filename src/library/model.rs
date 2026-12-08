@@ -23,6 +23,10 @@ pub struct Track {
     pub folder: String,
     #[serde(default)]
     pub added_at: f64,
+    #[serde(default)]
+    pub trim_start_ms: Option<u64>,
+    #[serde(default)]
+    pub trim_end_ms: Option<u64>,
 }
 
 impl Track {
@@ -57,6 +61,10 @@ impl Track {
 
     pub fn formatted_duration(&self) -> String {
         format_time_secs(self.duration_secs)
+    }
+
+    pub fn effective_duration_ms(&self) -> u64 {
+        (self.duration_secs.max(0.0) * 1000.0).round() as u64
     }
 
     pub fn is_lossless(&self) -> bool {
@@ -242,6 +250,62 @@ pub fn format_time_secs(secs: f64) -> String {
     format!("{:02}:{:02}", mins, remaining)
 }
 
+/// Formats milliseconds as `mm:ss.t` (one tenth of a second) for trim and A-B loop inputs.
+pub fn format_timecode_ms(ms: u64) -> String {
+    let total_tenths = (ms + 50) / 100;
+    let tenths = total_tenths % 10;
+    let total_secs = total_tenths / 10;
+    let mins = total_secs / 60;
+    let secs = total_secs % 60;
+    format!("{:02}:{:02}.{:1}", mins, secs, tenths)
+}
+
+/// Parses `""` as `Ok(None)`, or `ss[.frac]`, `mm:ss[.frac]`, `hh:mm:ss[.frac]` into milliseconds.
+pub fn parse_timecode_ms(raw: &str) -> Result<Option<u64>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let parts: Vec<&str> = trimmed.split(':').collect();
+    let (hours, mins, secs_str): (u64, u64, &str) = match parts.as_slice() {
+        [s] => (0, 0, s),
+        [m, s] => {
+            let m_val: u64 = m
+                .trim()
+                .parse()
+                .map_err(|_| format!("Invalid minutes in '{trimmed}'"))?;
+            (0, m_val, s)
+        }
+        [h, m, s] => {
+            let h_val: u64 = h
+                .trim()
+                .parse()
+                .map_err(|_| format!("Invalid hours in '{trimmed}'"))?;
+            let m_val: u64 = m
+                .trim()
+                .parse()
+                .map_err(|_| format!("Invalid minutes in '{trimmed}'"))?;
+            if m_val >= 60 {
+                return Err(format!("Minutes must be < 60 in '{trimmed}'"));
+            }
+            (h_val, m_val, s)
+        }
+        _ => return Err(format!("Expected ss.s or mm:ss.s format, got '{trimmed}'")),
+    };
+
+    let secs_f: f64 = secs_str
+        .trim()
+        .parse()
+        .map_err(|_| format!("Invalid seconds in '{trimmed}'"))?;
+    if !secs_f.is_finite() || secs_f < 0.0 || (parts.len() > 1 && secs_f >= 60.0) {
+        return Err(format!("Seconds out of range in '{trimmed}'"));
+    }
+
+    let total_ms = ((hours * 3600 + mins * 60) * 1000)
+        .saturating_add((secs_f * 1000.0).round() as u64);
+    Ok(Some(total_ms))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Playlist {
     pub id: i64,
@@ -302,6 +366,8 @@ mod tests {
             has_art: false,
             folder: "C:/music".to_string(),
             added_at: 0.0,
+            trim_start_ms: None,
+            trim_end_ms: None,
         }
     }
 
@@ -497,6 +563,22 @@ mod tests {
         let yt_st = yt_track.to_stream_track().expect("yt stream track");
         assert_eq!(yt_st.provider, "youtube");
         assert_eq!(yt_st.id, "dQw4w9WgXcQ");
+    }
+
+    #[test]
+    fn test_timecode_ms_parse_and_format_roundtrip() {
+        assert_eq!(parse_timecode_ms(""), Ok(None));
+        assert_eq!(parse_timecode_ms("   "), Ok(None));
+        assert_eq!(parse_timecode_ms("01:23.4"), Ok(Some(83_400)));
+        assert_eq!(parse_timecode_ms("0:05"), Ok(Some(5_000)));
+        assert_eq!(parse_timecode_ms("12.5"), Ok(Some(12_500)));
+        assert_eq!(parse_timecode_ms("1:02:03.2"), Ok(Some(3_723_200)));
+        assert!(parse_timecode_ms("abc").is_err());
+        assert!(parse_timecode_ms("01:75").is_err());
+
+        assert_eq!(format_timecode_ms(0), "00:00.0");
+        assert_eq!(format_timecode_ms(83_400), "01:23.4");
+        assert_eq!(parse_timecode_ms(&format_timecode_ms(145_700)), Ok(Some(145_700)));
     }
 }
 

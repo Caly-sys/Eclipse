@@ -16,9 +16,6 @@ use crate::ui::lyrics_view::{
 };
 use crate::ui::theme::Theme;
 
-/// Re-export ArtManager as alias to AlbumArtManager for contract compatibility
-pub type ArtManager = AlbumArtManager;
-
 /// Formats the user's current local system time into a clean 12-hour clock string (e.g. "9:03 PM", "12:45 AM").
 #[cfg(windows)]
 pub fn format_local_clock_12h() -> String {
@@ -87,7 +84,7 @@ pub fn render_cinematic_fullscreen(
     ui: &mut Ui,
     player: &mut PlayerController,
     theme: &Theme,
-    art_manager: &mut ArtManager,
+    art_manager: &mut AlbumArtManager,
     ambient_cache: &mut AmbientBlurCache,
     on_exit_fullscreen: &mut bool,
 ) {
@@ -116,32 +113,37 @@ pub fn render_cinematic_fullscreen(
         .as_ref()
         .map(|t| format!("{}_{}", t.artist, t.title))
         .unwrap_or_default();
-    let track_hash = if track_key.is_empty() {
-        0u64
-    } else {
-        Id::new(&track_key).value()
-    };
-
-    let _ = track_hash;
-    // 3. Ambient Blurred Artwork Background
-    // Optimized: Only read raw bytes once when track_key changes to preserve 60+ FPS
+    // 3. Ambient Blurred Artwork Background (non-blocking: remote/stream art is fetched via art_manager)
     let last_key_id = Id::new("eclipse_fullscreen_last_track_key");
     let last_key = ui.ctx().data(|d| d.get_temp::<String>(last_key_id));
     let key_changed = last_key.as_deref() != Some(&track_key);
 
     let raw_bytes: Option<Vec<u8>> = if key_changed && !track_key.is_empty() {
-        ui.ctx().data_mut(|d| d.insert_temp(last_key_id, track_key.clone()));
         if let Some(ref track) = current_track {
-            if track.path.starts_with("stream:spotify:") || track.path.starts_with("spotify:") {
-                crate::ui::art::resolve_spotify_artwork(&track.path)
-            } else if track.path.starts_with("http://") || track.path.starts_with("https://") {
-                crate::ui::art::resolve_remote_url_artwork(&track.path)
+            let is_remote = track.path.starts_with("stream:spotify:")
+                || track.path.starts_with("spotify:")
+                || track.path.starts_with("http://")
+                || track.path.starts_with("https://");
+            if is_remote {
+                let _ = art_manager.get_or_load(ui.ctx(), &track.path);
+                let cached = crate::ui::art::read_cached_remote_artwork(&track.path);
+                if cached.is_some() {
+                    ui.ctx()
+                        .data_mut(|d| d.insert_temp(last_key_id, track_key.clone()));
+                }
+                cached
             } else if !track.path.is_empty() {
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(last_key_id, track_key.clone()));
                 crate::library::scanner::get_or_extract_cover_art(std::path::Path::new(&track.path))
             } else {
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(last_key_id, track_key.clone()));
                 None
             }
         } else {
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(last_key_id, track_key.clone()));
             None
         }
     } else {
@@ -174,9 +176,12 @@ pub fn render_cinematic_fullscreen(
     let right_w = (available_w - left_w - col_gap).max(260.0);
 
     let left_rect = Rect::from_min_size(content_rect.min, vec2(left_w, available_h));
+    // Keep right lyrics column strictly below the floating top-right Romaji/Exit pills (y = 24..60).
+    let right_top = content_rect.min.y.max(full_rect.min.y + 68.0);
+    let right_h = (content_rect.max.y - right_top).max(120.0);
     let right_rect = Rect::from_min_size(
-        pos2(content_rect.min.x + left_w + col_gap, content_rect.min.y),
-        vec2(right_w, available_h),
+        pos2(content_rect.min.x + left_w + col_gap, right_top),
+        vec2(right_w, right_h),
     );
 
     // 5. Render Left Column (Vertically Centered Album Art & Controls)
@@ -235,7 +240,7 @@ fn render_left_column(
     ui: &mut Ui,
     player: &mut PlayerController,
     theme: &Theme,
-    art_manager: &mut ArtManager,
+    art_manager: &mut AlbumArtManager,
     current_track: Option<&Track>,
     rect: Rect,
 ) {
@@ -326,17 +331,20 @@ fn render_left_column(
 
     ui.add_space(20.0);
 
-    // 2. Track Title (Bold, large font, CJK safe)
+    // 2. Track Title (Bold, large font, truncated so long CJK titles never push controls off-screen)
     let title_str = current_track.map(|t| t.display_title()).unwrap_or("No Track Playing");
-    ui.add(
+    let title_resp = ui.add(
         egui::Label::new(
             RichText::new(title_str)
                 .size(24.0)
                 .strong()
                 .color(theme.text_primary),
         )
-        .wrap(),
+        .truncate(),
     );
+    if title_resp.hovered() {
+        title_resp.on_hover_text(title_str);
+    }
 
     ui.add_space(4.0);
 
@@ -350,14 +358,17 @@ fn render_left_column(
             format!("{} — {}", artist_str, album_str)
         };
 
-        ui.add(
+        let sub_resp = ui.add(
             egui::Label::new(
-                RichText::new(artist_album)
+                RichText::new(&artist_album)
                     .size(15.0)
                     .color(theme.text_secondary),
             )
-            .wrap(),
+            .truncate(),
         );
+        if sub_resp.hovered() {
+            sub_resp.on_hover_text(&artist_album);
+        }
 
         ui.add_space(6.0);
 

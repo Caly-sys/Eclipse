@@ -1,5 +1,5 @@
 ﻿use crate::ui::icons::{paint_icon, render_icon, Icon};
-use crate::ui::theme::{contrast_text_for, Theme};
+use crate::ui::theme::{contrast_text_for, readable_accent_fg, Theme};
 use egui::{vec2, Color32, Layout, Rect, RichText, Rounding, Stroke, Ui, UiBuilder};
 
 #[allow(clippy::too_many_arguments)]
@@ -21,7 +21,7 @@ pub fn render_titlebar(
     cli_mode_active: bool,
     show_cli_back_button: bool,
     on_cli_back: &mut bool,
-) {
+) -> bool {
     let palette = theme.bento_palette();
     let item_rounding = Rounding::same(palette.button_rounding);
     let border_stroke = if palette.frame_border_width > 0.0 {
@@ -161,6 +161,7 @@ pub fn render_titlebar(
     });
 
     // Right Column: Window controls & Quick Scan
+    let mut right_left_edge = titlebar_rect.max.x;
     ui.allocate_new_ui(UiBuilder::new().max_rect(titlebar_rect), |ui| {
         ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
             ui.add_space(2.0);
@@ -272,13 +273,21 @@ pub fn render_titlebar(
 
                 ui.add_space(6.0);
 
-                // Downloads Pill Button
+                // Downloads Pill Button (measure label width dynamically so active counts never overlap Scan)
                 let dl_label = if active_downloads > 0 {
                     format!("Downloads ({})", active_downloads)
                 } else {
                     "Downloads".to_string()
                 };
-                let dl_w = if active_downloads > 0 { 108.0 } else { 94.0 };
+                let dl_color = if *show_downloads || active_downloads > 0 {
+                    readable_accent_fg(palette.accent, palette.bg_bar)
+                } else {
+                    palette.text_secondary
+                };
+                let dl_galley = ui
+                    .painter()
+                    .layout_no_wrap(dl_label, theme.ui_font(11.5), Color32::PLACEHOLDER);
+                let dl_w = (dl_galley.size().x + 38.0).max(94.0);
                 let (dl_rect, dl_resp) = ui.allocate_exact_size(vec2(dl_w, 24.0), egui::Sense::click());
                 let dl_bg = if *show_downloads || active_downloads > 0 {
                     palette.accent_soft
@@ -296,21 +305,19 @@ pub fn render_titlebar(
                     egui::pos2(dl_rect.min.x + 14.0, dl_rect.center().y),
                     vec2(12.0, 12.0),
                 );
-                let dl_color = if *show_downloads || active_downloads > 0 {
-                    palette.accent
+                let dl_fg = if *show_downloads || active_downloads > 0 {
+                    dl_color
                 } else if dl_resp.hovered() {
                     palette.text_primary
                 } else {
                     palette.text_secondary
                 };
-                paint_icon(ui.painter(), Icon::Download, dl_icon_rect, dl_color);
+                paint_icon(ui.painter(), Icon::Download, dl_icon_rect, dl_fg);
 
-                ui.painter().text(
-                    egui::pos2(dl_rect.min.x + 28.0, dl_rect.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    &dl_label,
-                    theme.ui_font(11.5),
-                    dl_color,
+                ui.painter().galley(
+                    egui::pos2(dl_rect.min.x + 28.0, dl_rect.center().y - dl_galley.size().y / 2.0),
+                    dl_galley,
+                    dl_fg,
                 );
 
                 if dl_resp.hovered() {
@@ -323,10 +330,11 @@ pub fn render_titlebar(
 
             if let Some(badge_text) = update_badge {
                 ui.add_space(6.0);
+                let upd_fg = readable_accent_fg(palette.accent, palette.bg_bar);
                 let font_id = theme.ui_font(11.5);
                 let galley = ui
                     .painter()
-                    .layout_no_wrap(badge_text.to_string(), font_id, palette.accent);
+                    .layout_no_wrap(badge_text.to_string(), font_id, upd_fg);
                 let pill_w = (galley.size().x + 36.0).max(96.0);
                 let (upd_rect, upd_resp) = ui.allocate_exact_size(vec2(pill_w, 24.0), egui::Sense::click());
                 let upd_bg = if upd_resp.hovered() {
@@ -343,13 +351,13 @@ pub fn render_titlebar(
                     egui::pos2(upd_rect.min.x + 14.0, upd_rect.center().y),
                     vec2(12.0, 12.0),
                 );
-                paint_icon(ui.painter(), Icon::Download, upd_icon_rect, palette.accent);
+                paint_icon(ui.painter(), Icon::Download, upd_icon_rect, upd_fg);
 
                 let text_pos = egui::pos2(
                     upd_rect.min.x + 26.0,
                     upd_rect.center().y - galley.size().y / 2.0,
                 );
-                ui.painter().galley(text_pos, galley, palette.accent);
+                ui.painter().galley(text_pos, galley, upd_fg);
 
                 if upd_resp.hovered() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -358,26 +366,31 @@ pub fn render_titlebar(
                     *on_open_update = true;
                 }
             }
+            right_left_edge = ui.min_rect().min.x;
         });
     });
 
     if cli_mode_active {
         ui.data_mut(|d| d.remove::<egui::Rect>(search_rect_id));
-        return;
+        return false;
     }
 
-    // Center Column: Centered Pill Search Bar (max-width: 380px)
+    // Center Column: Pill Search Bar clamped strictly between left and right titlebar zones.
     let search_max_w = 380.0_f32;
-    let available_w = titlebar_rect.width();
-    let badge_reserve = if update_badge.is_some() { 130.0 } else { 0.0 }
-        + if show_cli_back_button { 70.0 } else { 0.0 };
-    let search_w = search_max_w.min((available_w - 550.0 - badge_reserve).max(140.0));
+    let left_end = titlebar_rect.min.x + left_w + 8.0;
+    let right_start = (right_left_edge - 8.0).max(left_end + 80.0);
+    let free_span = (right_start - left_end).max(80.0);
+    let search_w = search_max_w.min(free_span);
+    let min_center_x = left_end + search_w * 0.5;
+    let max_center_x = (right_start - search_w * 0.5).max(min_center_x);
+    let search_center_x = titlebar_rect.center().x.clamp(min_center_x, max_center_x);
     let search_rect = Rect::from_center_size(
-        egui::pos2(titlebar_rect.center().x, titlebar_rect.center().y),
+        egui::pos2(search_center_x, titlebar_rect.center().y),
         vec2(search_w, 28.0),
     );
     ui.data_mut(|d| d.insert_temp(search_rect_id, search_rect));
 
+    let mut search_submitted = false;
     let search_rounding = if palette.frame_border_width > 0.0 {
         Rounding::same(palette.button_rounding)
     } else {
@@ -395,7 +408,7 @@ pub fn render_titlebar(
                 ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
                 render_icon(ui, Icon::Search, 13.0, palette.text_muted);
 
-                let edit_w = (search_w - 68.0).max(80.0);
+                let edit_w = (search_w - 68.0).max(40.0);
                 let search_id = ui.id().with("titlebar_search_input");
                 let edit = egui::TextEdit::singleline(search_query)
                     .id(search_id)
@@ -404,6 +417,10 @@ pub fn render_titlebar(
                     .frame(false)
                     .desired_width(edit_w);
                 let edit_resp = ui.add(edit);
+
+                if edit_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    search_submitted = true;
+                }
 
                 if *focus_search {
                     edit_resp.request_focus();
@@ -431,6 +448,8 @@ pub fn render_titlebar(
             });
         });
     });
+
+    search_submitted
 }
 
 #[cfg(test)]
@@ -454,7 +473,7 @@ mod tests {
                 let mut on_open_update = false;
                 let mut on_cli_back = false;
 
-                render_titlebar(
+                let _ = render_titlebar(
                     ui,
                     &theme,
                     &mut search_query,

@@ -431,7 +431,7 @@ pub fn parse_embed_entity(
             let album = entity["album"]["name"]
                 .as_str()
                 .or_else(|| entity["albumTitle"].as_str())
-                .unwrap_or(&title)
+                .unwrap_or("")
                 .to_string();
 
             let duration_ms = entity["duration"]
@@ -512,7 +512,8 @@ pub fn parse_embed_entity(
                     } else {
                         item["album"]["name"]
                             .as_str()
-                            .unwrap_or(&title)
+                            .or_else(|| item["album"]["title"].as_str())
+                            .unwrap_or("")
                             .to_string()
                     };
 
@@ -649,7 +650,7 @@ pub fn parse_oembed_json(
             target.id.clone(),
             track_title,
             track_artist,
-            title.clone(),
+            String::new(),
             0.0,
             cover_url.clone(),
             format!("spotify:track:{}", target.id),
@@ -854,7 +855,7 @@ impl SpotifyPublicMetadataFetcher for PublicSpotifyFetcher {
                                     target.id.clone(),
                                     t_title,
                                     t_artist,
-                                    title.clone(),
+                                    String::new(),
                                     0.0,
                                     og_image.clone(),
                                     format!("spotify:track:{}", target.id),
@@ -1190,6 +1191,10 @@ mod tests {
         let result = parse_embed_entity(&json_val, &target, "https://open.spotify.com/playlist/mega_pl").expect("parse playlist");
         assert_eq!(result.title, "Mega Playlist");
         assert_eq!(result.tracks.len(), 100);
+        assert!(
+            result.tracks.iter().all(|t| t.album.is_empty()),
+            "Playlist title must never leak into downloaded track album tags"
+        );
         assert_eq!(result.total_tracks, 250);
         assert!(result.is_truncated);
         assert_eq!(

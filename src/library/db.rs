@@ -11,7 +11,70 @@ fn now_unix_secs() -> f64 {
         .unwrap_or(0.0)
 }
 
+const TRACK_SELECT_COLS: &str = "id, path, COALESCE(title,''), COALESCE(artist,''), COALESCE(albumartist,''),
+    COALESCE(album,''), COALESCE(genre,''), COALESCE(year,0), COALESCE(track,0),
+    COALESCE(duration,0.0), COALESCE(bitrate,0), COALESCE(samplerate,0),
+    COALESCE(channels,2), COALESCE(codec,''), COALESCE(filesize,0),
+    COALESCE(play_count,0), COALESCE(favorite,0), COALESCE(has_art,0), COALESCE(folder,''), COALESCE(added,0.0),
+    trim_start_ms, trim_end_ms";
+
+const TRACK_SELECT_COLS_T: &str = "t.id, t.path, COALESCE(t.title,''), COALESCE(t.artist,''), COALESCE(t.albumartist,''),
+    COALESCE(t.album,''), COALESCE(t.genre,''), COALESCE(t.year,0), COALESCE(t.track,0),
+    COALESCE(t.duration,0.0), COALESCE(t.bitrate,0), COALESCE(t.samplerate,0),
+    COALESCE(t.channels,2), COALESCE(t.codec,''), COALESCE(t.filesize,0),
+    COALESCE(t.play_count,0), COALESCE(t.favorite,0), COALESCE(t.has_art,0), COALESCE(t.folder,''), COALESCE(t.added,0.0),
+    t.trim_start_ms, t.trim_end_ms";
+
+pub const MIN_TRIM_SPAN_MS: u64 = 1_000;
+
+/// Normalizes and validates non-destructive intro/outro trim bounds against track duration.
+pub fn validate_trim_bounds(
+    trim_start_ms: Option<u64>,
+    trim_end_ms: Option<u64>,
+    duration_ms: u64,
+) -> std::result::Result<(Option<u64>, Option<u64>), String> {
+    let mut start = trim_start_ms.map(|s| if duration_ms > 0 { s.min(duration_ms) } else { s });
+    let mut end = trim_end_ms.map(|e| if duration_ms > 0 { e.min(duration_ms) } else { e });
+
+    if start == Some(0) {
+        start = None;
+    }
+    if duration_ms > 0 && end.is_some_and(|e| e >= duration_ms) {
+        end = None;
+    }
+
+    let eff_start = start.unwrap_or(0);
+    if duration_ms > 0 {
+        let eff_end = end.unwrap_or(duration_ms);
+        if eff_start >= eff_end {
+            return Err("Start trim must be earlier than end trim.".to_string());
+        }
+        if eff_end.saturating_sub(eff_start) < MIN_TRIM_SPAN_MS {
+            return Err("Remaining playable region must be at least 1.0 second.".to_string());
+        }
+    } else if let Some(e) = end {
+        if eff_start >= e {
+            return Err("Start trim must be earlier than end trim.".to_string());
+        }
+        if e.saturating_sub(eff_start) < MIN_TRIM_SPAN_MS {
+            return Err("Remaining playable region must be at least 1.0 second.".to_string());
+        }
+    }
+
+    Ok((start, end))
+}
+
 fn map_track_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Track> {
+    let trim_start_ms = row
+        .get::<_, Option<i64>>(20)
+        .ok()
+        .flatten()
+        .and_then(|v| u64::try_from(v).ok());
+    let trim_end_ms = row
+        .get::<_, Option<i64>>(21)
+        .ok()
+        .flatten()
+        .and_then(|v| u64::try_from(v).ok());
     Ok(Track {
         id: row.get(0)?,
         path: row.get(1)?,
@@ -33,6 +96,8 @@ fn map_track_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Track> {
         has_art: row.get::<_, i32>(17)? != 0,
         folder: row.get(18)?,
         added_at: row.get(19)?,
+        trim_start_ms,
+        trim_end_ms,
     })
 }
 
@@ -85,7 +150,9 @@ impl Database {
                 lufs REAL,
                 peak REAL,
                 dr REAL,
-                folder TEXT DEFAULT ''
+                folder TEXT DEFAULT '',
+                trim_start_ms INTEGER DEFAULT NULL,
+                trim_end_ms INTEGER DEFAULT NULL
             );
             CREATE INDEX IF NOT EXISTS ix_artist ON tracks(artist);
             CREATE INDEX IF NOT EXISTS ix_album ON tracks(album);
@@ -167,6 +234,21 @@ impl Database {
             .collect();
         if !pl_cols.is_empty() && !pl_cols.iter().any(|c| c == "cover_path") {
             conn.execute_batch("ALTER TABLE playlists ADD COLUMN cover_path TEXT DEFAULT NULL;")?;
+        }
+
+        // Safely add non-destructive trim columns to legacy `tracks` tables if missing.
+        let mut tr_stmt = conn.prepare("PRAGMA table_info(tracks)")?;
+        let tr_cols: Vec<String> = tr_stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .filter_map(|r| r.ok())
+            .collect();
+        if !tr_cols.is_empty() {
+            if !tr_cols.iter().any(|c| c == "trim_start_ms") {
+                conn.execute_batch("ALTER TABLE tracks ADD COLUMN trim_start_ms INTEGER DEFAULT NULL;")?;
+            }
+            if !tr_cols.iter().any(|c| c == "trim_end_ms") {
+                conn.execute_batch("ALTER TABLE tracks ADD COLUMN trim_end_ms INTEGER DEFAULT NULL;")?;
+            }
         }
         Ok(())
     }
@@ -338,14 +420,10 @@ impl Database {
 
     pub fn get_all_tracks(&self) -> Result<Vec<Track>> {
         let conn = self.lock_conn();
-        let mut stmt = conn.prepare(
-            "SELECT id, path, COALESCE(title,''), COALESCE(artist,''), COALESCE(albumartist,''),
-                    COALESCE(album,''), COALESCE(genre,''), COALESCE(year,0), COALESCE(track,0),
-                    COALESCE(duration,0.0), COALESCE(bitrate,0), COALESCE(samplerate,0),
-                    COALESCE(channels,2), COALESCE(codec,''), COALESCE(filesize,0),
-                    COALESCE(play_count,0), COALESCE(favorite,0), COALESCE(has_art,0), COALESCE(folder,''), COALESCE(added,0.0)
-             FROM tracks ORDER BY artist COLLATE NOCASE, album COLLATE NOCASE, track ASC",
-        )?;
+        let sql = format!(
+            "SELECT {TRACK_SELECT_COLS} FROM tracks ORDER BY artist COLLATE NOCASE, album COLLATE NOCASE, track ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
 
         let rows = stmt.query_map([], map_track_row)?;
         let mut list = Vec::new();
@@ -357,14 +435,8 @@ impl Database {
 
     pub fn get_track_by_id(&self, id: i64) -> Result<Option<Track>> {
         let conn = self.lock_conn();
-        let mut stmt = conn.prepare(
-            "SELECT id, path, COALESCE(title,''), COALESCE(artist,''), COALESCE(albumartist,''),
-                    COALESCE(album,''), COALESCE(genre,''), COALESCE(year,0), COALESCE(track,0),
-                    COALESCE(duration,0.0), COALESCE(bitrate,0), COALESCE(samplerate,0),
-                    COALESCE(channels,2), COALESCE(codec,''), COALESCE(filesize,0),
-                    COALESCE(play_count,0), COALESCE(favorite,0), COALESCE(has_art,0), COALESCE(folder,''), COALESCE(added,0.0)
-             FROM tracks WHERE id = ?1",
-        )?;
+        let sql = format!("SELECT {TRACK_SELECT_COLS} FROM tracks WHERE id = ?1");
+        let mut stmt = conn.prepare(&sql)?;
 
         let mut rows = stmt.query_map(params![id], map_track_row)?;
         if let Some(track) = rows.next() {
@@ -410,14 +482,8 @@ impl Database {
 
     pub fn get_track_by_path(&self, path: &str) -> Result<Option<Track>> {
         let conn = self.lock_conn();
-        let mut stmt = conn.prepare(
-            "SELECT id, path, COALESCE(title,''), COALESCE(artist,''), COALESCE(albumartist,''),
-                    COALESCE(album,''), COALESCE(genre,''), COALESCE(year,0), COALESCE(track,0),
-                    COALESCE(duration,0.0), COALESCE(bitrate,0), COALESCE(samplerate,0),
-                    COALESCE(channels,2), COALESCE(codec,''), COALESCE(filesize,0),
-                    COALESCE(play_count,0), COALESCE(favorite,0), COALESCE(has_art,0), COALESCE(folder,''), COALESCE(added,0.0)
-             FROM tracks WHERE path = ?1",
-        )?;
+        let sql = format!("SELECT {TRACK_SELECT_COLS} FROM tracks WHERE path = ?1");
+        let mut stmt = conn.prepare(&sql)?;
 
         let mut rows = stmt.query_map(params![path], map_track_row)?;
         if let Some(track) = rows.next() {
@@ -436,38 +502,52 @@ impl Database {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn update_track_metadata(
         &self,
         track_id: i64,
         title: &str,
         artist: &str,
+        album: &str,
         has_art: bool,
         file_size: u64,
         mtime: f64,
     ) -> Result<()> {
         let conn = self.lock_conn();
         conn.execute(
-            "UPDATE tracks SET title = ?1, artist = ?2, has_art = ?3, filesize = ?4, mtime = ?5 WHERE id = ?6",
-            params![title, artist, has_art as i32, file_size, mtime, track_id],
+            "UPDATE tracks SET title = ?1, artist = ?2, album = ?3, has_art = ?4, filesize = ?5, mtime = ?6 WHERE id = ?7",
+            params![title, artist, album, has_art as i32, file_size, mtime, track_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_track_trim(
+        &self,
+        track_id: i64,
+        trim_start_ms: Option<u64>,
+        trim_end_ms: Option<u64>,
+    ) -> Result<()> {
+        let s: Option<i64> = trim_start_ms.and_then(|v| i64::try_from(v).ok());
+        let e: Option<i64> = trim_end_ms.and_then(|v| i64::try_from(v).ok());
+        let conn = self.lock_conn();
+        conn.execute(
+            "UPDATE tracks SET trim_start_ms = ?1, trim_end_ms = ?2 WHERE id = ?3",
+            params![s, e, track_id],
         )?;
         Ok(())
     }
 
     pub fn get_tracks_with_missing_genre(&self) -> Result<Vec<Track>> {
         let conn = self.lock_conn();
-        let mut stmt = conn.prepare(
-            "SELECT id, path, COALESCE(title,''), COALESCE(artist,''), COALESCE(albumartist,''),
-                    COALESCE(album,''), COALESCE(genre,''), COALESCE(year,0), COALESCE(track,0),
-                    COALESCE(duration,0.0), COALESCE(bitrate,0), COALESCE(samplerate,0),
-                    COALESCE(channels,2), COALESCE(codec,''), COALESCE(filesize,0),
-                    COALESCE(play_count,0), COALESCE(favorite,0), COALESCE(has_art,0), COALESCE(folder,''), COALESCE(added,0.0)
-             FROM tracks
+        let sql = format!(
+            "SELECT {TRACK_SELECT_COLS} FROM tracks
              WHERE genre IS NULL 
                 OR TRIM(genre) = '' 
                 OR LOWER(TRIM(genre)) = 'unknown' 
                 OR LOWER(TRIM(genre)) = 'unknown genre'
-             ORDER BY id ASC",
-        )?;
+             ORDER BY id ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
 
         let rows = stmt.query_map([], map_track_row)?;
         let mut list = Vec::new();
@@ -505,16 +585,12 @@ impl Database {
 
     pub fn get_tracks_by_genre(&self, genre: &str) -> Result<Vec<Track>> {
         let conn = self.lock_conn();
-        let mut stmt = conn.prepare(
-            "SELECT id, path, COALESCE(title,''), COALESCE(artist,''), COALESCE(albumartist,''),
-                    COALESCE(album,''), COALESCE(genre,''), COALESCE(year,0), COALESCE(track,0),
-                    COALESCE(duration,0.0), COALESCE(bitrate,0), COALESCE(samplerate,0),
-                    COALESCE(channels,2), COALESCE(codec,''), COALESCE(filesize,0),
-                    COALESCE(play_count,0), COALESCE(favorite,0), COALESCE(has_art,0), COALESCE(folder,''), COALESCE(added,0.0)
-             FROM tracks
+        let sql = format!(
+            "SELECT {TRACK_SELECT_COLS} FROM tracks
              WHERE LOWER(TRIM(genre)) = LOWER(TRIM(?1))
-             ORDER BY artist COLLATE NOCASE, album COLLATE NOCASE, track ASC",
-        )?;
+             ORDER BY artist COLLATE NOCASE, album COLLATE NOCASE, track ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
 
         let rows = stmt.query_map(params![genre], map_track_row)?;
         let mut list = Vec::new();
@@ -621,17 +697,13 @@ impl Database {
 
     pub fn get_playlist_tracks(&self, playlist_id: i64) -> Result<Vec<Track>> {
         let conn = self.lock_conn();
-        let mut stmt = conn.prepare(
-            "SELECT t.id, t.path, COALESCE(t.title,''), COALESCE(t.artist,''), COALESCE(t.albumartist,''),
-                    COALESCE(t.album,''), COALESCE(t.genre,''), COALESCE(t.year,0), COALESCE(t.track,0),
-                    COALESCE(t.duration,0.0), COALESCE(t.bitrate,0), COALESCE(t.samplerate,0),
-                    COALESCE(t.channels,2), COALESCE(t.codec,''), COALESCE(t.filesize,0),
-                    COALESCE(t.play_count,0), COALESCE(t.favorite,0), COALESCE(t.has_art,0), COALESCE(t.folder,''), COALESCE(t.added,0.0)
-             FROM tracks t
+        let sql = format!(
+            "SELECT {TRACK_SELECT_COLS_T} FROM tracks t
              INNER JOIN playlist_items pi ON t.id = pi.track_id
              WHERE pi.playlist_id = ?1
-             ORDER BY pi.pos ASC",
-        )?;
+             ORDER BY pi.pos ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
 
         let rows = stmt.query_map(params![playlist_id], map_track_row)?;
         let mut list = Vec::new();
@@ -643,18 +715,14 @@ impl Database {
 
     pub fn get_recent_history(&self, limit: usize) -> Result<Vec<Track>> {
         let conn = self.lock_conn();
-        let mut stmt = conn.prepare(
-            "SELECT t.id, t.path, COALESCE(t.title,''), COALESCE(t.artist,''), COALESCE(t.albumartist,''),
-                    COALESCE(t.album,''), COALESCE(t.genre,''), COALESCE(t.year,0), COALESCE(t.track,0),
-                    COALESCE(t.duration,0.0), COALESCE(t.bitrate,0), COALESCE(t.samplerate,0),
-                    COALESCE(t.channels,2), COALESCE(t.codec,''), COALESCE(t.filesize,0),
-                    COALESCE(t.play_count,0), COALESCE(t.favorite,0), COALESCE(t.has_art,0), COALESCE(t.folder,''), COALESCE(t.added,0.0)
-             FROM tracks t
+        let sql = format!(
+            "SELECT {TRACK_SELECT_COLS_T} FROM tracks t
              INNER JOIN (
                  SELECT track_id, MAX(timestamp) as ts FROM history GROUP BY track_id ORDER BY ts DESC LIMIT ?1
              ) h ON t.id = h.track_id
-             ORDER BY h.ts DESC",
-        )?;
+             ORDER BY h.ts DESC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
 
         let rows = stmt.query_map(params![limit as i64], map_track_row)?;
         let mut list = Vec::new();
@@ -670,14 +738,10 @@ impl Database {
             return Ok(history);
         }
         let conn = self.lock_conn();
-        let mut stmt = conn.prepare(
-            "SELECT id, path, COALESCE(title,''), COALESCE(artist,''), COALESCE(albumartist,''),
-                    COALESCE(album,''), COALESCE(genre,''), COALESCE(year,0), COALESCE(track,0),
-                    COALESCE(duration,0.0), COALESCE(bitrate,0), COALESCE(samplerate,0),
-                    COALESCE(channels,2), COALESCE(codec,''), COALESCE(filesize,0),
-                    COALESCE(play_count,0), COALESCE(favorite,0), COALESCE(has_art,0), COALESCE(folder,''), COALESCE(added,0.0)
-             FROM tracks WHERE play_count > 0 ORDER BY COALESCE(last_played, 0) DESC, play_count DESC, id DESC LIMIT ?1",
-        )?;
+        let sql = format!(
+            "SELECT {TRACK_SELECT_COLS} FROM tracks WHERE play_count > 0 ORDER BY COALESCE(last_played, 0) DESC, play_count DESC, id DESC LIMIT ?1"
+        );
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(params![limit as i64], map_track_row)?;
         let mut list = Vec::new();
         for r in rows {
@@ -688,14 +752,10 @@ impl Database {
 
     pub fn get_smart_most_played(&self, limit: usize) -> Result<Vec<Track>> {
         let conn = self.lock_conn();
-        let mut stmt = conn.prepare(
-            "SELECT id, path, COALESCE(title,''), COALESCE(artist,''), COALESCE(albumartist,''),
-                    COALESCE(album,''), COALESCE(genre,''), COALESCE(year,0), COALESCE(track,0),
-                    COALESCE(duration,0.0), COALESCE(bitrate,0), COALESCE(samplerate,0),
-                    COALESCE(channels,2), COALESCE(codec,''), COALESCE(filesize,0),
-                    COALESCE(play_count,0), COALESCE(favorite,0), COALESCE(has_art,0), COALESCE(folder,''), COALESCE(added,0.0)
-             FROM tracks ORDER BY play_count DESC, title COLLATE NOCASE ASC LIMIT ?1",
-        )?;
+        let sql = format!(
+            "SELECT {TRACK_SELECT_COLS} FROM tracks ORDER BY play_count DESC, title COLLATE NOCASE ASC LIMIT ?1"
+        );
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(params![limit as i64], map_track_row)?;
         let mut list = Vec::new();
         for r in rows {
@@ -710,14 +770,10 @@ impl Database {
 
     pub fn get_smart_favorites(&self) -> Result<Vec<Track>> {
         let conn = self.lock_conn();
-        let mut stmt = conn.prepare(
-            "SELECT id, path, COALESCE(title,''), COALESCE(artist,''), COALESCE(albumartist,''),
-                    COALESCE(album,''), COALESCE(genre,''), COALESCE(year,0), COALESCE(track,0),
-                    COALESCE(duration,0.0), COALESCE(bitrate,0), COALESCE(samplerate,0),
-                    COALESCE(channels,2), COALESCE(codec,''), COALESCE(filesize,0),
-                    COALESCE(play_count,0), COALESCE(favorite,0), COALESCE(has_art,0), COALESCE(folder,''), COALESCE(added,0.0)
-             FROM tracks WHERE favorite != 0 ORDER BY artist COLLATE NOCASE, album COLLATE NOCASE, track ASC",
-        )?;
+        let sql = format!(
+            "SELECT {TRACK_SELECT_COLS} FROM tracks WHERE favorite != 0 ORDER BY artist COLLATE NOCASE, album COLLATE NOCASE, track ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map([], map_track_row)?;
         let mut list = Vec::new();
         for r in rows {
@@ -728,14 +784,10 @@ impl Database {
 
     pub fn get_smart_never_played(&self, limit: usize) -> Result<Vec<Track>> {
         let conn = self.lock_conn();
-        let mut stmt = conn.prepare(
-            "SELECT id, path, COALESCE(title,''), COALESCE(artist,''), COALESCE(albumartist,''),
-                    COALESCE(album,''), COALESCE(genre,''), COALESCE(year,0), COALESCE(track,0),
-                    COALESCE(duration,0.0), COALESCE(bitrate,0), COALESCE(samplerate,0),
-                    COALESCE(channels,2), COALESCE(codec,''), COALESCE(filesize,0),
-                    COALESCE(play_count,0), COALESCE(favorite,0), COALESCE(has_art,0), COALESCE(folder,''), COALESCE(added,0.0)
-             FROM tracks WHERE play_count = 0 ORDER BY artist COLLATE NOCASE, album COLLATE NOCASE, track ASC LIMIT ?1",
-        )?;
+        let sql = format!(
+            "SELECT {TRACK_SELECT_COLS} FROM tracks WHERE play_count = 0 ORDER BY artist COLLATE NOCASE, album COLLATE NOCASE, track ASC LIMIT ?1"
+        );
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(params![limit as i64], map_track_row)?;
         let mut list = Vec::new();
         for r in rows {
@@ -746,14 +798,10 @@ impl Database {
 
     pub fn get_smart_random_discovery(&self, limit: usize) -> Result<Vec<Track>> {
         let conn = self.lock_conn();
-        let mut stmt = conn.prepare(
-            "SELECT id, path, COALESCE(title,''), COALESCE(artist,''), COALESCE(albumartist,''),
-                    COALESCE(album,''), COALESCE(genre,''), COALESCE(year,0), COALESCE(track,0),
-                    COALESCE(duration,0.0), COALESCE(bitrate,0), COALESCE(samplerate,0),
-                    COALESCE(channels,2), COALESCE(codec,''), COALESCE(filesize,0),
-                    COALESCE(play_count,0), COALESCE(favorite,0), COALESCE(has_art,0), COALESCE(folder,''), COALESCE(added,0.0)
-             FROM tracks ORDER BY RANDOM() LIMIT ?1",
-        )?;
+        let sql = format!(
+            "SELECT {TRACK_SELECT_COLS} FROM tracks ORDER BY RANDOM() LIMIT ?1"
+        );
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(params![limit as i64], map_track_row)?;
         let mut list = Vec::new();
         for r in rows {
@@ -764,14 +812,10 @@ impl Database {
 
     pub fn get_top_played_tracks(&self, limit: usize) -> Result<Vec<Track>> {
         let conn = self.lock_conn();
-        let mut stmt = conn.prepare(
-            "SELECT id, path, COALESCE(title,''), COALESCE(artist,''), COALESCE(albumartist,''),
-                    COALESCE(album,''), COALESCE(genre,''), COALESCE(year,0), COALESCE(track,0),
-                    COALESCE(duration,0.0), COALESCE(bitrate,0), COALESCE(samplerate,0),
-                    COALESCE(channels,2), COALESCE(codec,''), COALESCE(filesize,0),
-                    COALESCE(play_count,0), COALESCE(favorite,0), COALESCE(has_art,0), COALESCE(folder,''), COALESCE(added,0.0)
-             FROM tracks ORDER BY play_count DESC, id ASC LIMIT ?1",
-        )?;
+        let sql = format!(
+            "SELECT {TRACK_SELECT_COLS} FROM tracks ORDER BY play_count DESC, id ASC LIMIT ?1"
+        );
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(params![limit as i64], map_track_row)?;
         let mut list = Vec::new();
         for r in rows {
@@ -790,14 +834,10 @@ impl Database {
 
     pub fn get_recently_added(&self, limit: usize) -> Result<Vec<Track>> {
         let conn = self.lock_conn();
-        let mut stmt = conn.prepare(
-            "SELECT id, path, COALESCE(title,''), COALESCE(artist,''), COALESCE(albumartist,''),
-                    COALESCE(album,''), COALESCE(genre,''), COALESCE(year,0), COALESCE(track,0),
-                    COALESCE(duration,0.0), COALESCE(bitrate,0), COALESCE(samplerate,0),
-                    COALESCE(channels,2), COALESCE(codec,''), COALESCE(filesize,0),
-                    COALESCE(play_count,0), COALESCE(favorite,0), COALESCE(has_art,0), COALESCE(folder,''), COALESCE(added,0.0)
-             FROM tracks ORDER BY COALESCE(added, 0.0) DESC, id DESC LIMIT ?1",
-        )?;
+        let sql = format!(
+            "SELECT {TRACK_SELECT_COLS} FROM tracks ORDER BY COALESCE(added, 0.0) DESC, id DESC LIMIT ?1"
+        );
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(params![limit as i64], map_track_row)?;
         let mut list = Vec::new();
         for r in rows {
@@ -813,16 +853,8 @@ impl Database {
             }
         }
         let conn = self.conn.lock().ok()?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, path, COALESCE(title,''), COALESCE(artist,''), COALESCE(albumartist,''),
-                        COALESCE(album,''), COALESCE(genre,''), COALESCE(year,0), COALESCE(track,0),
-                        COALESCE(duration,0.0), COALESCE(bitrate,0), COALESCE(samplerate,0),
-                        COALESCE(channels,2), COALESCE(codec,''), COALESCE(filesize,0),
-                        COALESCE(play_count,0), COALESCE(favorite,0), COALESCE(has_art,0), COALESCE(folder,''), COALESCE(added,0.0)
-                 FROM tracks ORDER BY id ASC LIMIT 1",
-            )
-            .ok()?;
+        let sql = format!("SELECT {TRACK_SELECT_COLS} FROM tracks ORDER BY id ASC LIMIT 1");
+        let mut stmt = conn.prepare(&sql).ok()?;
         let mut rows = stmt.query_map([], map_track_row).ok()?;
         rows.next()?.ok()
     }
@@ -1015,6 +1047,16 @@ impl Database {
                  source = excluded.source,
                  updated_at = excluded.updated_at;",
             params![track_key, raw_lyrics, source, now],
+        )?;
+        Ok(())
+    }
+
+    /// Delete cached lyrics for `track_key` (used by explicit `lyrics refetch`).
+    pub fn delete_cached_lyrics(&self, track_key: &str) -> Result<()> {
+        let conn = self.lock_conn();
+        conn.execute(
+            "DELETE FROM lyrics_cache WHERE track_key = ?1",
+            params![track_key],
         )?;
         Ok(())
     }
@@ -1367,34 +1409,34 @@ impl Database {
                         let combined_fav = if old_fav || dup_fav { 1 } else { 0 };
 
                         // 1. Re-link playlist items
-                        let _ = stmt_relink_playlist_items.execute(params![old_id, dup_id]);
-                        let _ = stmt_clean_playlist_items.execute(params![dup_id]);
+                        stmt_relink_playlist_items.execute(params![old_id, dup_id])?;
+                        stmt_clean_playlist_items.execute(params![dup_id])?;
 
                         if has_playlist_tracks {
-                            let _ = tx.execute(
+                            tx.execute(
                                 "UPDATE OR IGNORE playlist_tracks SET track_id = ?1 WHERE track_id = ?2",
                                 params![old_id, dup_id],
-                            );
-                            let _ = tx.execute(
+                            )?;
+                            tx.execute(
                                 "DELETE FROM playlist_tracks WHERE track_id = ?1",
                                 params![dup_id],
-                            );
+                            )?;
                         }
 
                         // 2. Re-link history
-                        let _ = stmt_relink_history.execute(params![old_id, dup_id]);
+                        stmt_relink_history.execute(params![old_id, dup_id])?;
 
                         // 3. Delete duplicate track from tracks
-                        let _ = stmt_delete_track.execute(params![dup_id]);
+                        stmt_delete_track.execute(params![dup_id])?;
 
                         // 4. Update original track to the new path
-                        let _ = stmt_update_track.execute(params![
+                        stmt_update_track.execute(params![
                             new_path_str,
                             new_folder_str,
                             combined_play_count,
                             combined_fav,
                             old_id,
-                        ]);
+                        ])?;
 
                         relocated_count += 1;
                         continue;
@@ -1402,13 +1444,13 @@ impl Database {
                 }
 
                 // No duplicate row exists: simply update the track's path and folder
-                let _ = stmt_update_track.execute(params![
+                stmt_update_track.execute(params![
                     new_path_str,
                     new_folder_str,
                     old_play_count,
                     if old_fav { 1 } else { 0 },
                     old_id,
-                ]);
+                ])?;
                 relocated_count += 1;
             }
         }
@@ -1666,8 +1708,6 @@ pub fn save_playlist_cover_to_dir(
     std::fs::create_dir_all(covers_dir)
         .map_err(|e| format!("Failed to create cover directory: {e}"))?;
 
-    delete_playlist_cover_files(covers_dir, playlist_id);
-
     let ext = source_image
         .extension()
         .and_then(|e| e.to_str())
@@ -1676,22 +1716,44 @@ pub fn save_playlist_cover_to_dir(
     let max_dim = 1024_u32;
     let needs_resize = dyn_img.width() > max_dim || dyn_img.height() > max_dim;
 
-    if !needs_resize && matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp") {
-        let dest_ext = if ext == "jpeg" { "jpg" } else { ext.as_str() };
-        let dest = covers_dir.join(format!("{playlist_id}.{dest_ext}"));
-        std::fs::write(&dest, &raw).map_err(|e| format!("Failed to store cover image: {e}"))?;
-        return Ok(dest);
-    }
+    let (dest_ext, tmp_path) =
+        if !needs_resize && matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp") {
+            let dest_ext = if ext == "jpeg" { "jpg" } else { ext.as_str() };
+            let tmp = covers_dir.join(format!("{playlist_id}.tmp.{dest_ext}"));
+            std::fs::write(&tmp, &raw)
+                .map_err(|e| format!("Failed to store cover image: {e}"))?;
+            (dest_ext, tmp)
+        } else {
+            let resized = if needs_resize {
+                dyn_img.resize(max_dim, max_dim, image::imageops::FilterType::Triangle)
+            } else {
+                dyn_img
+            };
+            let tmp = covers_dir.join(format!("{playlist_id}.tmp.png"));
+            resized
+                .save_with_format(&tmp, image::ImageFormat::Png)
+                .map_err(|e| format!("Failed to save normalized cover: {e}"))?;
+            ("png", tmp)
+        };
 
-    let resized = if needs_resize {
-        dyn_img.resize(max_dim, max_dim, image::imageops::FilterType::Triangle)
-    } else {
-        dyn_img
-    };
-    let dest = covers_dir.join(format!("{playlist_id}.png"));
-    resized
-        .save_with_format(&dest, image::ImageFormat::Png)
-        .map_err(|e| format!("Failed to save normalized cover: {e}"))?;
+    let dest = covers_dir.join(format!("{playlist_id}.{dest_ext}"));
+    // Replace destination atomically after temp write succeeds so failed writes keep the old cover.
+    if dest.exists() {
+        let _ = std::fs::remove_file(&dest);
+    }
+    std::fs::rename(&tmp_path, &dest).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        format!("Failed to finalize cover image: {e}")
+    })?;
+
+    for other_ext in ["png", "jpg", "jpeg", "webp"] {
+        if other_ext != dest_ext {
+            let stale = covers_dir.join(format!("{playlist_id}.{other_ext}"));
+            if stale.exists() {
+                let _ = std::fs::remove_file(stale);
+            }
+        }
+    }
     Ok(dest)
 }
 
@@ -1721,6 +1783,7 @@ mod tests {
             has_art: false,
             folder: "C:/music".to_string(),
             added_at: 0.0,
+            ..Default::default()
         }
     }
 
@@ -1951,6 +2014,7 @@ mod tests {
             has_art: false,
             folder: "C:\\music".to_string(),
             added_at: 0.0,
+            ..Default::default()
         };
         db.upsert_track(&track)?;
         let loaded = db.get_track_by_path("C:\\music\\art_test.flac")?.expect("found track");
@@ -1991,6 +2055,7 @@ mod tests {
             has_art: false,
             folder: "C:\\music".to_string(),
             added_at: 0.0,
+            ..Default::default()
         };
         let track2 = Track {
             id: 0,
@@ -2013,6 +2078,7 @@ mod tests {
             has_art: false,
             folder: "C:\\music".to_string(),
             added_at: 0.0,
+            ..Default::default()
         };
         let track3 = Track {
             id: 0,
@@ -2035,6 +2101,7 @@ mod tests {
             has_art: false,
             folder: "C:\\music".to_string(),
             added_at: 0.0,
+            ..Default::default()
         };
 
         let id1 = db.upsert_track(&track1)?;
@@ -2097,6 +2164,7 @@ mod tests {
             has_art: false,
             folder: "C:\\music".to_string(),
             added_at: 0.0,
+            ..Default::default()
         };
 
         let stream_track1 = Track {
@@ -2120,6 +2188,7 @@ mod tests {
             has_art: false,
             folder: String::new(),
             added_at: 0.0,
+            ..Default::default()
         };
 
         let stream_track2 = Track {
@@ -2143,6 +2212,7 @@ mod tests {
             has_art: false,
             folder: String::new(),
             added_at: 0.0,
+            ..Default::default()
         };
 
         let local_id = db.upsert_track(&local_track)?;
@@ -2217,6 +2287,7 @@ mod tests {
             has_art: false,
             folder: "C:\\music".to_string(),
             added_at: 0.0,
+            ..Default::default()
         };
 
         let track_id = db.upsert_track(&track)?;
@@ -2312,13 +2383,14 @@ mod tests {
             has_art: false,
             folder: temp_dir.to_string_lossy().to_string(),
             added_at: 0.0,
+            ..Default::default()
         };
 
         let track_id = db.upsert_track(&track)?;
         assert!(db.get_track_by_id(track_id)?.is_some());
 
         // First test: file still exists, so prune should NOT delete it
-        let pruned_before = db.prune_missing_local_tracks(&[temp_dir.clone()])?;
+        let pruned_before = db.prune_missing_local_tracks(std::slice::from_ref(&temp_dir))?;
         assert!(pruned_before.is_empty());
         assert!(db.get_track_by_id(track_id)?.is_some());
 
@@ -2327,7 +2399,7 @@ mod tests {
         assert!(!temp_file.exists());
 
         // Now run pruning
-        let pruned_after = db.prune_missing_local_tracks(&[temp_dir.clone()])?;
+        let pruned_after = db.prune_missing_local_tracks(std::slice::from_ref(&temp_dir))?;
         assert_eq!(pruned_after, vec![track_id]);
 
         // Assert track is gone from database
@@ -2365,6 +2437,7 @@ mod tests {
             has_art: false,
             folder: String::new(),
             added_at: 0.0,
+            ..Default::default()
         };
 
         let stream_track2 = Track {
@@ -2388,6 +2461,7 @@ mod tests {
             has_art: false,
             folder: String::new(),
             added_at: 0.0,
+            ..Default::default()
         };
 
         let stream_track3 = Track {
@@ -2411,6 +2485,7 @@ mod tests {
             has_art: false,
             folder: String::new(),
             added_at: 0.0,
+            ..Default::default()
         };
 
         // 2. Track on an unmounted / non-existent root folder (e.g. unplugged external drive)
@@ -2438,6 +2513,7 @@ mod tests {
             has_art: false,
             folder: "Z:\\EclipseNonExistentDrive\\Music".to_string(),
             added_at: 0.0,
+            ..Default::default()
         };
 
         let s1_id = db.upsert_track(&stream_track1)?;
@@ -2506,6 +2582,7 @@ mod tests {
             has_art: false,
             folder: temp_old.to_string_lossy().to_string(),
             added_at: 0.0,
+            ..Default::default()
         };
 
         let old_id = db.upsert_track(&old_track)?;
@@ -2518,7 +2595,7 @@ mod tests {
         db.add_track_to_playlist(pl_id, old_id)?;
 
         // Part 1: Relocate single missing file when no duplicate exists
-        let relocated = db.relocate_missing_tracks(&[temp_new.clone()])?;
+        let relocated = db.relocate_missing_tracks(std::slice::from_ref(&temp_new))?;
         assert_eq!(relocated, 1);
 
         let healed = db.get_track_by_id(old_id)?.expect("track must still exist");
@@ -2557,6 +2634,7 @@ mod tests {
             has_art: false,
             folder: temp_old.to_string_lossy().to_string(),
             added_at: 0.0,
+            ..Default::default()
         };
         let orig_id2 = db.upsert_track(&old_track2)?;
         db.set_track_play_count(orig_id2, 35)?;
@@ -2573,7 +2651,7 @@ mod tests {
         let dup_id = db.upsert_track(&dup_track)?;
 
         assert_ne!(orig_id2, dup_id);
-        let relocated2 = db.relocate_missing_tracks(&[temp_new.clone()])?;
+        let relocated2 = db.relocate_missing_tracks(std::slice::from_ref(&temp_new))?;
         assert_eq!(relocated2, 1);
 
         // Verify duplicate row was deleted
@@ -2779,8 +2857,84 @@ mod tests {
         assert!(saved_jpg.is_file());
         assert!(!saved_cover.exists(), "old png extension file should be removed");
 
+        // Corrupt replacement must fail while keeping the existing valid .jpg cover untouched
+        let corrupt = dir.path().join("corrupt.png");
+        std::fs::write(&corrupt, b"not a valid image")?;
+        assert!(save_playlist_cover_to_dir(&covers_dir, 7, &corrupt).is_err());
+        assert!(saved_jpg.is_file(), "existing cover must survive failed replacement");
+
         delete_playlist_cover_files(&covers_dir, 7);
         assert!(!saved_jpg.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn test_track_trim_migration_rescan_preservation_and_validation() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::TempDir::new()?;
+        let db_path = dir.path().join("legacy_trim.db");
+        {
+            let raw = Connection::open(&db_path)?;
+            raw.execute_batch(
+                "CREATE TABLE tracks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    path TEXT UNIQUE NOT NULL,
+                    title TEXT DEFAULT '',
+                    artist TEXT DEFAULT '',
+                    albumartist TEXT DEFAULT '',
+                    album TEXT DEFAULT '',
+                    genre TEXT DEFAULT '',
+                    year INTEGER DEFAULT 0,
+                    track INTEGER DEFAULT 0,
+                    duration REAL DEFAULT 0.0,
+                    bitrate INTEGER DEFAULT 0,
+                    samplerate INTEGER DEFAULT 0,
+                    channels INTEGER DEFAULT 2,
+                    codec TEXT DEFAULT '',
+                    filesize INTEGER DEFAULT 0,
+                    play_count INTEGER DEFAULT 0,
+                    favorite INTEGER DEFAULT 0,
+                    has_art INTEGER DEFAULT 0,
+                    folder TEXT DEFAULT '',
+                    added REAL DEFAULT 0
+                );
+                INSERT INTO tracks (id, path, title, duration) VALUES (1, 'song.flac', 'Track One', 200.0);",
+            )?;
+        }
+
+        let db = Database::open_at(&db_path)?;
+        let initial = db.get_track_by_id(1)?.expect("migrated track");
+        assert_eq!(initial.trim_start_ms, None);
+        assert_eq!(initial.trim_end_ms, None);
+
+        // Save valid trim bounds
+        db.update_track_trim(1, Some(12_500), Some(180_000))?;
+        let trimmed = db.get_track_by_id(1)?.expect("trimmed track");
+        assert_eq!(trimmed.trim_start_ms, Some(12_500));
+        assert_eq!(trimmed.trim_end_ms, Some(180_000));
+
+        // Simulate library rescan via upsert_tracks_batch + upsert_track -> trims must persist!
+        let mut rescanned = dummy_track("song.flac", "Track One Updated", "Artist", 200.0);
+        rescanned.trim_start_ms = None;
+        rescanned.trim_end_ms = None;
+        db.upsert_tracks_batch(&[rescanned.clone()])?;
+        db.upsert_track(&rescanned)?;
+
+        let after_rescan = db.get_track_by_path("song.flac")?.expect("rescanned track");
+        assert_eq!(after_rescan.title, "Track One Updated");
+        assert_eq!(after_rescan.trim_start_ms, Some(12_500));
+        assert_eq!(after_rescan.trim_end_ms, Some(180_000));
+
+        // Validation rules
+        assert!(validate_trim_bounds(Some(50_000), Some(40_000), 200_000).is_err());
+        assert!(validate_trim_bounds(Some(50_000), Some(50_500), 200_000).is_err());
+        assert_eq!(
+            validate_trim_bounds(Some(0), Some(200_000), 200_000),
+            Ok((None, None))
+        );
+        assert_eq!(
+            validate_trim_bounds(Some(10_000), Some(190_000), 200_000),
+            Ok((Some(10_000), Some(190_000)))
+        );
         Ok(())
     }
 }

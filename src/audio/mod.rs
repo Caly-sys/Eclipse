@@ -1,8 +1,72 @@
-﻿pub mod engine;
+﻿pub mod dsp;
+pub mod engine;
 pub mod symphonia_decoder;
 pub mod visualizer;
+#[cfg(target_os = "windows")]
+pub mod wasapi_exclusive;
 
-pub use engine::AudioEngine;
+pub use dsp::should_crossfade;
+pub use engine::{AudioEngine, OutputStatus};
+
+pub const MIN_AB_LOOP_SPAN_MS: u64 = 250;
+
+/// Ephemeral per-track A-B section loop state (auto-cleared on track change).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AbLoopState {
+    #[default]
+    Off,
+    PointA(u64),
+    Active {
+        a_ms: u64,
+        b_ms: u64,
+    },
+}
+
+impl AbLoopState {
+    pub fn set_a(&mut self, pos_ms: u64) {
+        match *self {
+            Self::Active { b_ms, .. } if pos_ms != b_ms => {
+                let (lo, hi) = if pos_ms < b_ms {
+                    (pos_ms, b_ms)
+                } else {
+                    (b_ms, pos_ms)
+                };
+                if hi - lo >= MIN_AB_LOOP_SPAN_MS {
+                    *self = Self::Active { a_ms: lo, b_ms: hi };
+                } else {
+                    *self = Self::PointA(pos_ms);
+                }
+            }
+            _ => *self = Self::PointA(pos_ms),
+        }
+    }
+
+    pub fn set_b(&mut self, pos_ms: u64) -> Result<(u64, u64), &'static str> {
+        let a_base = match *self {
+            Self::PointA(a) | Self::Active { a_ms: a, .. } => a,
+            Self::Off => {
+                if pos_ms < MIN_AB_LOOP_SPAN_MS {
+                    return Err("Loop span must be at least 0.25 seconds.");
+                }
+                0
+            }
+        };
+        let (a_ms, b_ms) = if pos_ms < a_base {
+            (pos_ms, a_base)
+        } else {
+            (a_base, pos_ms)
+        };
+        if b_ms.saturating_sub(a_ms) < MIN_AB_LOOP_SPAN_MS {
+            return Err("A-B loop span must be at least 0.25 seconds.");
+        }
+        *self = Self::Active { a_ms, b_ms };
+        Ok((a_ms, b_ms))
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self::Off;
+    }
+}
 pub use visualizer::{AudioTapBuffer, Visualizer};
 
 use crate::config::{AppConfig, AudioSettings, RepeatMode};
@@ -39,6 +103,7 @@ pub struct PlayerController {
     pub manual_search_results: Option<Vec<LrclibRecord>>,
     pub manual_search_error: Option<String>,
     pub lyrics_req_id: u64,
+    manual_search_req_id: u64,
     pub auto_fetch_lyrics: bool,
     pub save_lrc_locally: bool,
     pub synced_autoscroll: bool,
@@ -52,8 +117,8 @@ pub struct PlayerController {
     lyrics_tx: Sender<(u64, Option<Lyrics>)>,
     synced_lyrics_rx: Receiver<(u64, Option<SyncedLyrics>)>,
     synced_lyrics_tx: Sender<(u64, Option<SyncedLyrics>)>,
-    manual_search_rx: Receiver<Result<Vec<LrclibRecord>, String>>,
-    manual_search_tx: Sender<Result<Vec<LrclibRecord>, String>>,
+    manual_search_rx: Receiver<(u64, Result<Vec<LrclibRecord>, String>)>,
+    manual_search_tx: Sender<(u64, Result<Vec<LrclibRecord>, String>)>,
     /// Legacy field kept for backward compatibility; now mirrors `shuffle_order`.
     shuffled_indices: Vec<usize>,
     // ── Two-Tier Queue State ──────────────────────────────────────────
@@ -67,6 +132,8 @@ pub struct PlayerController {
     pub queue_pos: usize,
     /// Bounded backward navigation stack of previously played track indices.
     pub history: Vec<usize>,
+    /// Ephemeral per-track A-B section loop state (cleared on track change).
+    pub ab_loop: AbLoopState,
 }
 
 impl PlayerController {
@@ -99,6 +166,7 @@ impl PlayerController {
             manual_search_results: None,
             manual_search_error: None,
             lyrics_req_id: 0,
+            manual_search_req_id: 0,
             auto_fetch_lyrics: cfg.lyrics.auto_fetch_lrclib,
             save_lrc_locally: cfg.lyrics.save_lrc_locally,
             synced_autoscroll: cfg.lyrics.synced_autoscroll,
@@ -120,6 +188,7 @@ impl PlayerController {
             shuffle_order: Vec::new(),
             queue_pos: 0,
             history: Vec::new(),
+            ab_loop: AbLoopState::Off,
         };
 
         controller.apply_audio_settings(&cfg.audio);
@@ -127,13 +196,17 @@ impl PlayerController {
     }
 
     pub fn apply_audio_settings(&mut self, settings: &AudioSettings) {
+        let dev_name = settings.display_output_device();
+        let excl = settings.is_exclusive_enabled();
         self.engine.set_output_config(
-            &settings.output_device,
+            dev_name,
             settings.buffer_ms,
-            settings.exclusive_mode,
+            excl,
         );
         self.engine.set_fade_pause_resume_ms(settings.fade_pause_resume_ms);
         self.engine.set_crossfade_sec(settings.crossfade_sec);
+        self.engine
+            .set_crossfade_skip_same_album(settings.crossfade_skip_same_album);
         self.engine.set_gapless(settings.gapless_playback);
 
         let (rg_track, rg_album) = if let Some(track) = self.current_track() {
@@ -242,6 +315,7 @@ impl PlayerController {
     }
 
     pub fn switch_to_stream(&mut self, provider_id: &str, track: Option<StreamTrack>) -> u64 {
+        self.ab_loop.clear();
         let req_id = self.next_stream_req_id();
         self.engine.pause();
         self.playback_source = PlaybackSource::Stream(provider_id.to_string());
@@ -393,6 +467,7 @@ impl PlayerController {
         queue_pos: Option<usize>,
         user_queue: Option<VecDeque<usize>>,
     ) {
+        self.ab_loop.clear();
         self.playback_source = PlaybackSource::Local;
         self.active_stream_track = None;
         self.is_buffering_stream = false;
@@ -442,6 +517,7 @@ impl PlayerController {
     }
 
     fn apply_local_track_setup(&mut self, track: &Track) {
+        self.ab_loop.clear();
         self.switch_to_local();
 
         let path = Path::new(&track.path);
@@ -486,7 +562,13 @@ impl PlayerController {
             self.apply_local_track_setup(&track);
 
             let path = Path::new(&track.path);
-            if let Err(e) = self.engine.play_file(path, track.duration_secs) {
+            if let Err(e) = self.engine.play_file_with_meta(
+                path,
+                track.duration_secs,
+                &track.album,
+                track.trim_start_ms,
+                track.trim_end_ms,
+            ) {
                 eprintln!("Playback error: {}", e);
             }
         }
@@ -559,6 +641,28 @@ impl PlayerController {
         }
 
         // 3. Online fetch (LRCLIB), saving to DB cache + file cache + optional sidecar
+        self.spawn_online_lyrics_fetch(
+            req_id,
+            track_path,
+            track_key,
+            artist,
+            title,
+            album,
+            duration_secs,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_online_lyrics_fetch(
+        &self,
+        req_id: u64,
+        track_path: std::path::PathBuf,
+        track_key: String,
+        artist: String,
+        title: String,
+        album: String,
+        duration_secs: f64,
+    ) {
         let tx = self.lyrics_tx.clone();
         let stx = self.synced_lyrics_tx.clone();
         let db_opt = self.lyrics_db.clone();
@@ -591,12 +695,60 @@ impl PlayerController {
         });
     }
 
+    /// Force an online LRCLIB refetch for the currently playing track or stream, bypassing DB cache.
+    pub fn refetch_lyrics_for_current(&mut self) -> Result<String, String> {
+        let (track_path, track_key, artist, title, album, duration_secs) =
+            if let Some(track) = self.current_track().cloned() {
+                (
+                    Path::new(&track.path).to_path_buf(),
+                    track.path,
+                    track.artist,
+                    track.title,
+                    track.album,
+                    track.duration_secs,
+                )
+            } else if let Some(ref stream) = self.active_stream_track {
+                (
+                    std::path::PathBuf::new(),
+                    format!("stream_{}_{}", stream.artist, stream.title),
+                    stream.artist.clone(),
+                    stream.title.clone(),
+                    stream.album.clone(),
+                    stream.duration_secs,
+                )
+            } else {
+                return Err("Nothing is currently playing.".to_string());
+            };
+
+        if let Some(ref db) = self.lyrics_db {
+            let _ = db.delete_cached_lyrics(&track_key);
+        }
+        self.lyrics = None;
+        self.synced_lyrics = None;
+        self.is_loading_lyrics = true;
+        self.lyrics_req_id = self.lyrics_req_id.wrapping_add(1);
+        let req_id = self.lyrics_req_id;
+        let display_label = format!("{artist} - {title}");
+        self.spawn_online_lyrics_fetch(
+            req_id,
+            track_path,
+            track_key,
+            artist,
+            title,
+            album,
+            duration_secs,
+        );
+        Ok(format!("Refetching online lyrics for '{display_label}'..."))
+    }
+
     pub fn search_lyrics_manual(
         &mut self,
         query: &str,
         track_name: Option<&str>,
         artist_name: Option<&str>,
     ) {
+        self.manual_search_req_id = self.manual_search_req_id.wrapping_add(1);
+        let req_id = self.manual_search_req_id;
         self.is_searching_lyrics = true;
         self.manual_search_results = None;
         self.manual_search_error = None;
@@ -608,7 +760,7 @@ impl PlayerController {
 
         thread::spawn(move || {
             let res = crate::lyrics::search_lrclib_manual(&q, t.as_deref(), a.as_deref());
-            let _ = tx.send(res);
+            let _ = tx.send((req_id, res));
         });
     }
 
@@ -636,6 +788,7 @@ impl PlayerController {
     }
 
     pub fn clear_manual_search(&mut self) {
+        self.manual_search_req_id = self.manual_search_req_id.wrapping_add(1);
         self.is_searching_lyrics = false;
         self.manual_search_results = None;
         self.manual_search_error = None;
@@ -1023,18 +1176,51 @@ impl PlayerController {
         Some(title)
     }
 
-    /// Returns true if gapless pre-queuing is eligible for the current playback state.
+    /// Returns true if gapless / auto-crossfade pre-queuing is eligible for the current playback state.
     pub fn should_prequeue_gapless(&self) -> bool {
         if self.repeat == RepeatMode::One
-            || !self.engine.is_gapless()
-            || self.engine.crossfade_sec() > 0.0
             || self.engine.has_prequeued()
+            || matches!(self.ab_loop, AbLoopState::Active { .. })
         {
+            return false;
+        }
+        let crossfade_active = self.engine.crossfade_sec() > 0.01;
+        if !self.engine.is_gapless() && !crossfade_active {
             return false;
         }
         self.peek_next_index()
             .and_then(|idx| self.queue.get(idx))
             .is_some_and(|t| !t.is_stream())
+    }
+
+    /// Consumes a synchronous mixer deck promotion (gapless splice or natural crossfade)
+    /// and advances queue state, metadata, lyrics, and ReplayGain cleanly.
+    fn advance_queue_on_mixer_promotion(&mut self) {
+        let Some(next_idx) = self.peek_next_index() else {
+            return;
+        };
+        let Some(next_track) = self.queue.get(next_idx).cloned() else {
+            return;
+        };
+        if let Some(curr) = self.current_index {
+            self.history.push(curr);
+            if self.history.len() > HISTORY_MAX {
+                self.history.remove(0);
+            }
+        }
+        let from_user_queue = !self.user_queue.is_empty();
+        if from_user_queue {
+            self.user_queue.pop_front();
+        } else if self.queue_pos + 1 < self.shuffle_order.len() {
+            self.queue_pos += 1;
+        }
+        self.current_index = Some(next_idx);
+        if !from_user_queue {
+            if let Some(pos) = self.shuffle_order.iter().position(|&x| x == next_idx) {
+                self.queue_pos = pos;
+            }
+        }
+        self.apply_local_track_setup(&next_track);
     }
 
     pub fn update(&mut self) {
@@ -1051,8 +1237,11 @@ impl PlayerController {
             }
         }
 
-        // Poll manual lyrics search
-        if let Ok(res) = self.manual_search_rx.try_recv() {
+        // Poll manual lyrics search (ignore stale out-of-order responses)
+        while let Ok((req_id, res)) = self.manual_search_rx.try_recv() {
+            if req_id != self.manual_search_req_id {
+                continue;
+            }
             self.is_searching_lyrics = false;
             match res {
                 Ok(records) => {
@@ -1066,16 +1255,46 @@ impl PlayerController {
             }
         }
 
-        // Advance crossfade transition if active
+        // Advance crossfade / output disconnect state and poll exact sample-boundary deck promotions
         self.engine.update_crossfade();
+        if self.repeat != RepeatMode::One
+            && !matches!(self.ab_loop, AbLoopState::Active { .. })
+            && self.engine.take_deck_advanced().is_some()
+        {
+            self.advance_queue_on_mixer_promotion();
+        }
 
-        // Gapless pre-queueing when approaching EOF (never when Repeat One is active)
+        // Ephemeral A-B loop jump with ~8 ms anti-click fade (suppresses EOF skip while looping)
+        if let AbLoopState::Active { a_ms, b_ms } = self.ab_loop {
+            if self.engine.has_prequeued() {
+                self.engine.flush_prequeue();
+            }
+            if self.engine.is_playing() {
+                let pos_ms = self.engine.position().as_millis() as u64;
+                if pos_ms >= b_ms {
+                    self.engine.seek_with_fade(Duration::from_millis(a_ms), 8);
+                    return;
+                }
+            } else if self.engine.is_finished() && !self.engine.is_paused() {
+                self.engine.seek_with_fade(Duration::from_millis(a_ms), 8);
+                return;
+            }
+        }
+
+        // Pre-buffer Deck B ahead of EOF / crossfade point so splice has zero disk latency
+        let prequeue_window_ms = ((self.engine.crossfade_sec() * 1000.0) as u64).saturating_add(1500);
         if self.should_prequeue_gapless()
-            && self.engine.is_approaching_eof(Duration::from_millis(1500))
+            && self.engine.is_approaching_eof(Duration::from_millis(prequeue_window_ms))
         {
             if let Some(next_idx) = self.peek_next_index() {
                 if let Some(next_track) = self.queue.get(next_idx) {
-                    let _ = self.engine.prequeue_file(Path::new(&next_track.path));
+                    let _ = self.engine.prequeue_file_with_meta(
+                        Path::new(&next_track.path),
+                        next_track.duration_secs,
+                        &next_track.album,
+                        next_track.trim_start_ms,
+                        next_track.trim_end_ms,
+                    );
                 }
             }
         }
@@ -1084,18 +1303,12 @@ impl PlayerController {
         let pos_secs = self.engine.position().as_secs_f64();
         self.visualizer.update(is_playing, pos_secs);
 
-        // If Repeat One was toggled after a track was already prequeued, restart current track at EOF
-        if self.repeat == RepeatMode::One
-            && self.engine.has_prequeued()
-            && self.engine.has_track_reached_end()
-        {
-            if let Some(curr) = self.current_index {
-                self.play_index(curr);
-                return;
-            }
+        // If Repeat One was toggled after a track was already prequeued, drop Deck B immediately
+        if self.repeat == RepeatMode::One && self.engine.has_prequeued() {
+            self.engine.flush_prequeue();
         }
 
-        // Gapless seamless transition check
+        // Fallback gapless check (e.g. if Exclusive track switched sample rate or sink reported end)
         if self.repeat != RepeatMode::One
             && self.engine.has_prequeued()
             && self.engine.has_track_reached_end()
@@ -1104,48 +1317,10 @@ impl PlayerController {
                 if let Some(next_track) = self.queue.get(next_idx).cloned() {
                     let next_path = Path::new(&next_track.path);
                     self.engine.transition_to_prequeued(next_path, next_track.duration_secs);
-                    // Push outgoing track to history
-                    if let Some(curr) = self.current_index {
-                        self.history.push(curr);
-                        if self.history.len() > HISTORY_MAX {
-                            self.history.remove(0);
-                        }
-                    }
-                    // Advance queue state (user_queue or queue_pos)
-                    let from_user_queue = !self.user_queue.is_empty();
-                    if from_user_queue {
-                        self.user_queue.pop_front();
-                    } else if self.queue_pos + 1 < self.shuffle_order.len() {
-                        self.queue_pos += 1;
-                    }
-                    self.current_index = Some(next_idx);
-                    if !from_user_queue {
-                        if let Some(pos) = self.shuffle_order.iter().position(|&x| x == next_idx) {
-                            self.queue_pos = pos;
-                        }
-                    }
-                    // Shared track setup: resets streaming state, updates ReplayGain, loads lyrics
-                    self.apply_local_track_setup(&next_track);
+                    self.advance_queue_on_mixer_promotion();
                     return;
                 }
             }
-        }
-
-        // Natural-end crossfade trigger (coordinates with Gapless off / Repeat One)
-        let cf_sec = self.engine.crossfade_sec();
-        if self.repeat != RepeatMode::One
-            && cf_sec > 0.0
-            && self.engine.is_playing()
-            && !self.engine.is_crossfading()
-            && self.current_track().is_some_and(|t| t.duration_secs > f64::from(cf_sec) + 1.0)
-            && self
-                .peek_next_index()
-                .and_then(|idx| self.queue.get(idx))
-                .is_some_and(|t| !t.is_stream())
-            && self.engine.is_approaching_eof(Duration::from_secs_f32(cf_sec))
-        {
-            self.next();
-            return;
         }
 
         // Check if track ended (EOF)
@@ -1318,12 +1493,14 @@ impl PlayerController {
         track_id: i64,
         title: &str,
         artist: &str,
+        album: &str,
         has_art: bool,
     ) {
         for q in &mut self.queue {
             if q.id == track_id {
                 q.title = title.to_string();
                 q.artist = artist.to_string();
+                q.album = album.to_string();
                 q.has_art = has_art;
             }
         }
@@ -1400,6 +1577,7 @@ mod tests {
             has_art: false,
             folder: "C:/music".to_string(),
             added_at: 0.0,
+            ..Default::default()
         }
     }
 
@@ -1594,6 +1772,7 @@ mod tests {
             gapless_playback: false,
             volume_leveling: "smart_lufs".to_string(),
             smart_target_lufs: -16.0,
+            ..Default::default()
         };
 
         player.apply_audio_settings(&settings);
@@ -2426,5 +2605,43 @@ mod tests {
         assert!(player3.remove_track_by_id(40));
         // Only index 0 (id 10) remains after queue_pos; with Repeat Off, stops cleanly
         assert_eq!(player3.current_index, None);
+    }
+
+    #[test]
+    fn test_ab_loop_state_transitions_swap_and_track_autoclear() {
+        let mut loop_state = AbLoopState::default();
+        assert_eq!(loop_state, AbLoopState::Off);
+
+        loop_state.set_a(10_000);
+        assert_eq!(loop_state, AbLoopState::PointA(10_000));
+
+        // Rejects span < 250 ms
+        assert!(loop_state.set_b(10_100).is_err());
+        assert_eq!(loop_state, AbLoopState::PointA(10_000));
+
+        // Swaps cleanly when B < A
+        assert_eq!(loop_state.set_b(4_000), Ok((4_000, 10_000)));
+        assert_eq!(
+            loop_state,
+            AbLoopState::Active {
+                a_ms: 4_000,
+                b_ms: 10_000
+            }
+        );
+
+        loop_state.clear();
+        assert_eq!(loop_state, AbLoopState::Off);
+
+        // Verify track switch on PlayerController auto-clears ab_loop & blocks gapless prequeue
+        let cfg = AppConfig::default();
+        let mut player = PlayerController::new(&cfg);
+        let tracks = vec![dummy_track(1, "One"), dummy_track(2, "Two")];
+        player.load_queue(tracks, 0);
+        player.ab_loop.set_a(2_000);
+        assert!(player.ab_loop.set_b(8_000).is_ok());
+        assert!(!player.should_prequeue_gapless());
+
+        player.play_index(1);
+        assert_eq!(player.ab_loop, AbLoopState::Off);
     }
 }

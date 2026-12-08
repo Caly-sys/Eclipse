@@ -2,7 +2,7 @@
 use crate::library::model::{Playlist, Track};
 use crate::streams::controller::StreamController;
 use crate::streams::provider::StreamTrack;
-use crate::ui::art::AlbumArtManager;
+use crate::ui::art::{AlbumArtManager, ThumbTier};
 use crate::ui::components::{dark_pill_button, glass_button, white_pill_button};
 use crate::ui::context_menu::TrackContextMenuState;
 use crate::ui::icons::{icon_button, paint_icon, Icon};
@@ -57,7 +57,11 @@ pub fn render_playlists(
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Name:").color(theme.text_secondary));
                     ui.add(egui::TextEdit::singleline(&mut state.new_playlist_name).desired_width(200.0));
-                    let save_btn = egui::Button::new(RichText::new("Save").color(Color32::from_rgb(11, 9, 20)).strong())
+                    let save_btn = egui::Button::new(
+                        RichText::new("Save")
+                            .color(crate::ui::theme::contrast_text_for(theme.accent))
+                            .strong(),
+                    )
                         .fill(theme.accent)
                         .rounding(Rounding::same(6.0));
                     if ui.add(save_btn).clicked() {
@@ -84,16 +88,29 @@ pub fn render_playlists(
         state.selected_playlist_id = Some(playlists[0].id);
     }
 
-    // Top playlist switcher bar
+    // Top playlist switcher bar (reserve space for "New Playlist" button on the right)
     ui.horizontal(|ui| {
+        let switcher_w = (ui.available_width() - 136.0).max(80.0);
         ScrollArea::horizontal()
-            .auto_shrink([false, false])
+            .id_salt("playlists_top_switcher_scroll")
+            .max_width(switcher_w)
+            .auto_shrink([false, true])
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
                 for pl in playlists {
                     let is_active = state.selected_playlist_id == Some(pl.id);
-                    let label = format!("{} ({})", pl.name, pl.track_count);
+                    let short_name = if pl.name.chars().count() > 24 {
+                        format!("{}...", pl.name.chars().take(21).collect::<String>())
+                    } else {
+                        pl.name.clone()
+                    };
+                    let label = format!("{} ({})", short_name, pl.track_count);
                     let pill_resp = glass_button(ui, &label, is_active, theme);
+                    let pill_resp = if short_name != pl.name {
+                        pill_resp.on_hover_text(&pl.name)
+                    } else {
+                        pill_resp
+                    };
                     if pill_resp.clicked() {
                         state.selected_playlist_id = Some(pl.id);
                     }
@@ -116,7 +133,11 @@ pub fn render_playlists(
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Name:").color(theme.text_secondary));
                 ui.add(egui::TextEdit::singleline(&mut state.new_playlist_name).desired_width(200.0));
-                let create_btn = egui::Button::new(RichText::new("Create").color(Color32::from_rgb(11, 9, 20)).strong())
+                let create_btn = egui::Button::new(
+                    RichText::new("Create")
+                        .color(crate::ui::theme::contrast_text_for(theme.accent))
+                        .strong(),
+                )
                     .fill(theme.accent)
                     .rounding(Rounding::same(6.0));
                 if ui.add(create_btn).clicked() {
@@ -212,18 +233,20 @@ pub fn render_playlist_detail(
             });
         } else {
             let query = state.filter_query.trim().to_lowercase();
-            let filtered_tracks: Vec<Track> = if query.is_empty() {
-                tracks.to_vec()
+            let filtered_tracks: std::borrow::Cow<'_, [Track]> = if query.is_empty() {
+                std::borrow::Cow::Borrowed(tracks)
             } else {
-                tracks
-                    .iter()
-                    .filter(|t| {
-                        t.title.to_lowercase().contains(&query)
-                            || t.artist.to_lowercase().contains(&query)
-                            || t.album.to_lowercase().contains(&query)
-                    })
-                    .cloned()
-                    .collect()
+                std::borrow::Cow::Owned(
+                    tracks
+                        .iter()
+                        .filter(|t| {
+                            t.title.to_lowercase().contains(&query)
+                                || t.artist.to_lowercase().contains(&query)
+                                || t.album.to_lowercase().contains(&query)
+                        })
+                        .cloned()
+                        .collect(),
+                )
             };
 
             if filtered_tracks.is_empty() {
@@ -303,7 +326,7 @@ pub fn render_playlist_hero_header(
 
     let mut painted_cover = false;
     if let Some(ref custom_cover) = playlist.cover_path {
-        if let Some(tex) = art_manager.get_or_load(ui.ctx(), custom_cover) {
+        if let Some(tex) = art_manager.get_or_load_thumb_tier(ui.ctx(), custom_cover, ThumbTier::Card) {
             let img = egui::Image::new(tex).rounding(Rounding::same(12.0));
             img.paint_at(ui, cover_rect);
             painted_cover = true;
@@ -311,7 +334,7 @@ pub fn render_playlist_hero_header(
     }
     if !painted_cover {
         if let Some(first_track) = tracks.first() {
-            if let Some(tex) = art_manager.get_or_load(ui.ctx(), &first_track.path) {
+            if let Some(tex) = art_manager.get_or_load_thumb_tier(ui.ctx(), &first_track.path, ThumbTier::Card) {
                 let img = egui::Image::new(tex).rounding(Rounding::same(12.0));
                 img.paint_at(ui, cover_rect);
                 painted_cover = true;
@@ -407,7 +430,8 @@ pub fn render_playlist_action_bar(
     on_delete_playlist: &mut Option<i64>,
     playlist_id: i64,
 ) {
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.y = 6.0;
         let is_this_playlist_active = player.active_playlist_id.as_deref() == Some(&playlist_id.to_string());
         let is_playing = player.engine.is_playing() && is_this_playlist_active;
 
@@ -576,6 +600,7 @@ mod tests {
             has_art: false,
             folder: "C:/music".to_string(),
             added_at: 0.0,
+            ..Default::default()
         }
     }
 

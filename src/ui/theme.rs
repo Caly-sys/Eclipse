@@ -34,6 +34,9 @@ mod hex_color {
 
     pub fn parse_hex_color(raw: &str) -> Result<Color32, String> {
         let hex = raw.trim().strip_prefix('#').unwrap_or(raw.trim());
+        if !hex.is_ascii() {
+            return Err(format!("expected ASCII hex color, got '{raw}'"));
+        }
         match hex.len() {
             6 => {
                 let r = u8::from_str_radix(&hex[0..2], 16).map_err(|e| format!("invalid hex color '{raw}': {e}"))?;
@@ -159,7 +162,7 @@ impl Default for Theme {
             chip_active_bg: Color32::from_rgb(156, 108, 255),
             chip_active_fg: Color32::from_rgb(16, 18, 22),
             play_btn_bg: Color32::from_rgb(156, 108, 255),
-            play_btn_fg: Color32::WHITE,
+            play_btn_fg: contrast_text_for(Color32::from_rgb(156, 108, 255)),
             lyric_active: Color32::from_rgb(240, 242, 246),
             lyric_near: Color32::from_rgb(176, 182, 196),
             lyric_far: Color32::from_rgb(112, 118, 132),
@@ -190,6 +193,18 @@ pub fn contrast_text_for(bg: Color32) -> Color32 {
         Color32::from_rgb(17, 17, 20)
     } else {
         Color32::from_rgb(244, 244, 246)
+    }
+}
+
+/// Keeps `accent` as foreground text/icon color when contrast against `surface` is sufficient,
+/// falling back to `contrast_text_for(surface)` for very dark/light custom accents.
+pub fn readable_accent_fg(accent: Color32, surface: Color32) -> Color32 {
+    let lum =
+        |c: Color32| 0.299_f32 * c.r() as f32 + 0.587_f32 * c.g() as f32 + 0.114_f32 * c.b() as f32;
+    if (lum(accent) - lum(surface)).abs() < 65.0 {
+        contrast_text_for(surface)
+    } else {
+        accent
     }
 }
 
@@ -263,7 +278,7 @@ impl Theme {
                     (g as f32 * 0.78).round() as u8,
                     (b as f32 * 0.78).round() as u8,
                 );
-                self.accent_text = contrast_text_for(self.accent_muted);
+                self.accent_text = contrast_text_for(acc);
             }
             if let Some([r, g, b]) = terminal.border {
                 self.border_frame = Color32::from_rgb(r, g, b);
@@ -316,8 +331,11 @@ impl Theme {
         let mut t = Self {
             accent,
             accent_muted: Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 34),
+            accent_text: contrast_text_for(accent),
             chip_active_bg: accent,
+            chip_active_fg: contrast_text_for(accent),
             play_btn_bg: accent,
+            play_btn_fg: contrast_text_for(accent),
             ..Self::default()
         };
         t.sync_compat_fields();
@@ -972,5 +990,26 @@ accent = "#F59E0B"
         // Warm gold (#E5B552) & cream (#F2ECE4) -> near-black
         assert_eq!(contrast_text_for(Color32::from_rgb(0xE5, 0xB5, 0x52)), dark);
         assert_eq!(contrast_text_for(Color32::from_rgb(0xF2, 0xEC, 0xE4)), dark);
+    }
+
+    #[test]
+    fn test_parse_hex_color_rejects_non_ascii_without_panic() {
+        // 6 UTF-8 bytes ("日本") and 8 UTF-8 bytes ("あいう" / emoji) must return Err, never panic.
+        assert!(Theme::parse_hex_rgb("日本").is_err());
+        assert!(Theme::parse_hex_rgb("#日本").is_err());
+        assert!(hex_color::parse_hex_color("日本").is_err());
+        assert!(hex_color::parse_hex_color("#\u{1F600}\u{1F600}").is_err());
+        assert_eq!(Theme::parse_hex_rgb("#7A1F1F").unwrap(), [0x7A, 0x1F, 0x1F]);
+    }
+
+    #[test]
+    fn test_readable_accent_fg_lifts_low_contrast_custom_accents() {
+        let black = Color32::from_rgb(0, 0, 0);
+        let light = Color32::from_rgb(244, 244, 246);
+        let dark = Color32::from_rgb(17, 17, 20);
+        assert_eq!(readable_accent_fg(Color32::from_rgb(0x0A, 0x0A, 0x0A), black), light);
+        assert_eq!(readable_accent_fg(Color32::from_rgb(0x7A, 0x1F, 0x1F), black), light);
+        assert_eq!(readable_accent_fg(Color32::from_rgb(0xB3, 0x88, 0xFF), black), Color32::from_rgb(0xB3, 0x88, 0xFF));
+        assert_eq!(readable_accent_fg(Color32::WHITE, Color32::from_rgb(0xF2, 0xEC, 0xE4)), dark);
     }
 }

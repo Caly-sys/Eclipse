@@ -41,7 +41,7 @@ pub fn glass_button(ui: &mut Ui, label: &str, is_active: bool, theme: &Theme) ->
 pub fn accent_button(ui: &mut Ui, label: &str, theme: &Theme) -> Response {
     let button = egui::Button::new(
         egui::RichText::new(label)
-            .color(Color32::from_rgb(10, 10, 12))
+            .color(crate::ui::theme::contrast_text_for(theme.accent))
             .size(13.0)
             .strong(),
     )

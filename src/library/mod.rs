@@ -1,4 +1,5 @@
 ﻿pub mod art_fetcher;
+pub mod artist_parse;
 pub mod db;
 pub mod genre_fetcher;
 pub mod model;

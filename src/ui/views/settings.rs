@@ -1,8 +1,8 @@
-﻿use crate::config::{list_audio_devices, AppConfig};
+﻿use crate::config::{AppConfig, KeyBinding, ShortcutAction};
 use crate::streams::credentials::CredentialStore;
 use crate::ui::components::{dark_pill_button, pill_badge, white_pill_button};
 use crate::ui::icons::{icon_button, paint_icon, render_icon, Icon};
-use crate::ui::theme::Theme;
+use crate::ui::theme::{contrast_text_for, readable_accent_fg, Theme};
 use egui::{
     vec2, Color32, Frame, Layout, Margin, Rect, RichText, Rounding, ScrollArea, Stroke, TextEdit, Ui,
 };
@@ -133,7 +133,7 @@ pub fn pill_toggle_switch(ui: &mut Ui, value: &mut bool, theme: &Theme) -> egui:
         let knob_x = egui::lerp((rect.min.x + radius)..=(rect.max.x - radius), how_on);
         let knob_center = egui::pos2(knob_x, rect.center().y);
         let knob_color = if *value {
-            Color32::WHITE
+            contrast_text_for(palette.accent)
         } else {
             palette.text_secondary
         };
@@ -331,6 +331,7 @@ pub fn render_settings(
     updater: Option<&mut crate::updater::UpdaterController>,
     custom_themes: &[Theme],
     on_reload_themes: &mut bool,
+    output_status: Option<&crate::audio::OutputStatus>,
 ) {
     let old_cfg = cfg.clone();
     let palette = theme.bento_palette();
@@ -364,8 +365,8 @@ pub fn render_settings(
                 .data_mut(|d| *d.get_temp_mut_or_insert_with(tab_id, SettingsTab::default));
             let prev_tab: Option<SettingsTab> = ui.ctx().data(|d| d.get_temp(prev_tab_id));
 
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
                 for tab in SettingsTab::ALL {
                     let is_active = current_tab == tab;
                     let text_color = if is_active {
@@ -446,7 +447,7 @@ pub fn render_settings(
                     );
                 }
                 SettingsTab::Audio => {
-                    render_audio_tab(ui, cfg, theme);
+                    render_audio_tab(ui, cfg, theme, output_status);
                 }
                 SettingsTab::Library => {
                     render_library_tab(ui, cfg, theme, on_rescan, on_add_folder, db, on_refresh_library);
@@ -577,11 +578,12 @@ fn render_appearance_tab(
                             egui::Align2::CENTER_CENTER,
                             "CLI",
                             egui::FontId::monospace(9.5),
-                            crate::ui::theme::contrast_text_for(preset.accent_muted),
+                            contrast_text_for(preset.accent_muted),
                         );
                     }
 
-                    ui.painter().text(
+                    let label_clip = rect.shrink2(vec2(8.0, 0.0));
+                    ui.painter().with_clip_rect(label_clip).text(
                         egui::pos2(rect.min.x + 10.0, rect.max.y - 18.0),
                         egui::Align2::LEFT_CENTER,
                         &preset.name,
@@ -1033,38 +1035,96 @@ fn render_appearance_tab(
     );
 }
 
-fn render_audio_tab(ui: &mut Ui, cfg: &mut AppConfig, theme: &Theme) {
-    let devices_id = egui::Id::new("eclipse_cached_audio_devices");
+fn render_audio_tab(
+    ui: &mut Ui,
+    cfg: &mut AppConfig,
+    theme: &Theme,
+    output_status: Option<&crate::audio::OutputStatus>,
+) {
+    let devices_id = egui::Id::new("eclipse_cached_output_devices");
     let devices = ui.ctx().data_mut(|d| {
-        d.get_temp_mut_or_insert_with(devices_id, list_audio_devices)
+        d.get_temp_mut_or_insert_with(devices_id, crate::config::list_output_devices)
             .clone()
     });
+    let palette = theme.bento_palette();
 
     // SECTION 1: OUTPUT
     section_header(ui, "OUTPUT", theme);
 
-    // 1. Output device
+    // 1. Output device (with refresh button & System Default option)
     setting_row_card(
         ui,
         theme,
         "Output device",
-        "Choose WASAPI devices for the cleanest path on Windows.",
+        "Select render endpoint; click Refresh after plugging in a DAC or headphones.",
         |ui| {
-            let combo_width = (ui.available_width() - 20.0).clamp(240.0, 380.0);
-            egui::ComboBox::from_id_salt("settings_audio_output_device")
-                .width(combo_width)
-                .selected_text(&cfg.audio.output_device)
-                .show_ui(ui, |ui| {
-                    for dev in &devices {
-                        let is_sel = cfg.audio.output_device == *dev;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
+                let current_label = cfg.audio.display_output_device().to_string();
+                let combo_width = (ui.available_width() - 60.0).clamp(200.0, 340.0);
+                egui::ComboBox::from_id_salt("settings_audio_output_device")
+                    .width(combo_width)
+                    .selected_text(RichText::new(&current_label).color(theme.text_primary))
+                    .show_ui(ui, |ui| {
+                        let is_def = cfg.audio.resolved_output_device().is_none();
                         if ui
-                            .selectable_label(is_sel, RichText::new(dev).color(theme.text_primary))
+                            .selectable_label(is_def, RichText::new("System Default").color(theme.text_primary))
                             .clicked()
                         {
-                            cfg.audio.output_device = dev.clone();
+                            cfg.audio.set_output_device(None);
                         }
+                        for dev in &devices {
+                            let is_sel = cfg.audio.resolved_output_device() == Some(dev.name.as_str());
+                            let label = if dev.is_default {
+                                format!("{} (Default)", dev.name)
+                            } else {
+                                dev.name.clone()
+                            };
+                            if ui
+                                .selectable_label(is_sel, RichText::new(label).color(theme.text_primary))
+                                .clicked()
+                            {
+                                cfg.audio.set_output_device(Some(dev.name.clone()));
+                            }
+                        }
+                    });
+                if dark_pill_button(ui, "Refresh", Some(Icon::Refresh)).clicked() {
+                    let fresh = crate::config::list_output_devices();
+                    ui.ctx().data_mut(|d| d.insert_temp(devices_id, fresh));
+                }
+            });
+        },
+    );
+
+    // 2. WASAPI Exclusive Mode (Bit-Perfect)
+    setting_row_card(
+        ui,
+        theme,
+        "WASAPI Exclusive (Bit-Perfect)",
+        "Bypass Windows mixer for direct DAC hardware output at native sample rate.",
+        |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = vec2(10.0, 0.0);
+                let mut excl = cfg.audio.is_exclusive_enabled();
+                ui.add_enabled_ui(cfg!(target_os = "windows"), |ui| {
+                    if pill_toggle_switch(ui, &mut excl, theme).changed() {
+                        cfg.audio.set_exclusive_enabled(excl);
                     }
                 });
+                if let Some(st) = output_status {
+                    let pill_bg = if st.exclusive_active {
+                        palette.accent
+                    } else {
+                        palette.bg_sidebar
+                    };
+                    let pill_fg = if st.exclusive_active {
+                        contrast_text_for(pill_bg)
+                    } else {
+                        palette.text_secondary
+                    };
+                    pill_badge(ui, &st.status_pill_label(), pill_bg, pill_fg);
+                }
+            });
         },
     );
 
@@ -1087,22 +1147,39 @@ fn render_audio_tab(ui: &mut Ui, cfg: &mut AppConfig, theme: &Theme) {
         ui,
         theme,
         "Crossfade",
-        "Equal-power crossfade between tracks. 0 = off.",
+        "Equal-power crossfade between tracks (0 = true gapless).",
         |ui| {
             ui.horizontal(|ui| {
+                cfg.audio.crossfade_sec = cfg.audio.crossfade_sec.clamp(0.0, 8.0);
                 ui.add(
-                    egui::Slider::new(&mut cfg.audio.crossfade_sec, 0.0..=12.0)
+                    egui::Slider::new(&mut cfg.audio.crossfade_sec, 0.0..=8.0)
                         .step_by(0.5)
                         .show_value(false),
                 );
                 ui.add_space(8.0);
+                let cf_label = if cfg.audio.crossfade_sec <= 0.01 {
+                    "Off (Gapless)".to_string()
+                } else {
+                    format!("{:.1} s", cfg.audio.crossfade_sec)
+                };
                 ui.label(
-                    RichText::new(format!("{:>4.1} s", cfg.audio.crossfade_sec))
+                    RichText::new(cf_label)
                         .monospace()
                         .size(12.5)
                         .color(theme.text_primary),
                 );
             });
+        },
+    );
+
+    // 5b. Skip crossfade for consecutive same-album tracks
+    setting_row_card(
+        ui,
+        theme,
+        "Preserve album transitions",
+        "Skip crossfade and keep true gapless joins for consecutive tracks from the same album.",
+        |ui| {
+            pill_toggle_switch(ui, &mut cfg.audio.crossfade_skip_same_album, theme);
         },
     );
 
@@ -1205,13 +1282,14 @@ fn render_library_tab(
                         egui::pos2(add_rect.min.x + 14.0, add_rect.center().y),
                         vec2(11.0, 11.0),
                     );
-                    paint_icon(ui.painter(), Icon::Plus, icon_r, palette.accent);
+                    let add_fg = readable_accent_fg(palette.accent, add_bg);
+                    paint_icon(ui.painter(), Icon::Plus, icon_r, add_fg);
                     ui.painter().text(
                         egui::pos2(add_rect.min.x + 26.0, add_rect.center().y),
                         egui::Align2::LEFT_CENTER,
                         "Add Folder",
                         egui::FontId::proportional(11.5),
-                        palette.accent,
+                        add_fg,
                     );
                     if add_resp.hovered() {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -1241,20 +1319,33 @@ fn render_library_tab(
                             Icon::Folder,
                             14.0,
                             if folder_exists {
-                                palette.accent
+                                readable_accent_fg(palette.accent, palette.bg_card)
                             } else {
                                 Color32::from_rgb(255, 170, 60)
                             },
                         );
                         ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(folder)
-                                .size(12.5)
-                                .color(if folder_exists {
-                                    palette.text_primary
-                                } else {
-                                    palette.text_muted
-                                }),
+                        let reserve_w = if folder_exists { 34.0 } else { 134.0 };
+                        let path_w = (ui.available_width() - reserve_w).max(80.0);
+                        ui.allocate_ui_with_layout(
+                            vec2(path_w, 20.0),
+                            Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.set_clip_rect(ui.max_rect());
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(folder)
+                                            .size(12.5)
+                                            .color(if folder_exists {
+                                                palette.text_primary
+                                            } else {
+                                                palette.text_muted
+                                            }),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(folder);
+                            },
                         );
 
                         if !folder_exists {
@@ -1324,13 +1415,14 @@ fn render_library_tab(
                 egui::pos2(scan_rect.min.x + 16.0, scan_rect.center().y),
                 vec2(12.0, 12.0),
             );
-            paint_icon(ui.painter(), Icon::Refresh, scan_icon_r, palette.accent);
+            let scan_fg = readable_accent_fg(palette.accent, scan_bg);
+            paint_icon(ui.painter(), Icon::Refresh, scan_icon_r, scan_fg);
             ui.painter().text(
                 egui::pos2(scan_rect.min.x + 30.0, scan_rect.center().y),
                 egui::Align2::LEFT_CENTER,
                 "Rescan Library Now",
                 egui::FontId::proportional(12.0),
-                palette.accent,
+                scan_fg,
             );
             if scan_resp.hovered() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -1646,7 +1738,7 @@ fn render_streaming_tab(
         "YouTube API Key",
         "Google Cloud YouTube Data API v3 Key for music and playlist queries.",
         |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if has_youtube {
                     pill_badge(
                         ui,
@@ -1668,23 +1760,36 @@ fn render_streaming_tab(
                     TextEdit::singleline(&mut youtube_input)
                         .password(true)
                         .hint_text("Enter API Key...")
-                        .desired_width(170.0),
+                        .desired_width(150.0),
                 );
 
                 if white_pill_button(ui, "Save", None).clicked() {
                     let trimmed = youtube_input.trim();
                     if !trimmed.is_empty() {
-                        let _ = CredentialStore::save_youtube_api_key(trimmed);
-                        tab_cache.has_youtube = true;
-                        youtube_msg = Some("YouTube API key saved to Windows vault.".to_string());
+                        match CredentialStore::save_youtube_api_key(trimmed) {
+                            Ok(()) => {
+                                tab_cache.has_youtube = true;
+                                youtube_msg =
+                                    Some("YouTube API key saved to Windows vault.".to_string());
+                            }
+                            Err(err) => {
+                                youtube_msg = Some(format!("Failed to save API key: {err}"));
+                            }
+                        }
                     }
                 }
 
                 if dark_pill_button(ui, "Clear", None).clicked() {
-                    let _ = CredentialStore::clear_youtube_credentials();
-                    youtube_input.clear();
-                    tab_cache.has_youtube = false;
-                    youtube_msg = Some("YouTube API key cleared.".to_string());
+                    match CredentialStore::clear_youtube_credentials() {
+                        Ok(()) => {
+                            youtube_input.clear();
+                            tab_cache.has_youtube = false;
+                            youtube_msg = Some("YouTube API key cleared.".to_string());
+                        }
+                        Err(err) => {
+                            youtube_msg = Some(format!("Failed to clear API key: {err}"));
+                        }
+                    }
                 }
             });
         },
@@ -1793,9 +1898,6 @@ fn render_streaming_tab(
     });
 }
 
-use crate::config::{KeyBinding, ShortcutAction};
-use crate::ui::theme::contrast_text_for;
-
 const SHORTCUT_CAPTURE_STATE_ID: &str = "eclipse_shortcut_capture_state";
 
 #[derive(Clone, Default)]
@@ -1818,7 +1920,7 @@ pub fn is_capturing_shortcut(ctx: &egui::Context) -> bool {
     })
 }
 
-fn clear_shortcut_capture_state(ctx: &egui::Context) {
+pub fn clear_shortcut_capture_state(ctx: &egui::Context) {
     ctx.data_mut(|d| {
         d.remove::<ShortcutCaptureState>(egui::Id::new(SHORTCUT_CAPTURE_STATE_ID));
     });
@@ -2162,6 +2264,7 @@ mod tests {
                     None,
                     &[],
                     &mut on_reload_themes,
+                    None,
                 );
             });
         });
@@ -2195,6 +2298,7 @@ mod tests {
                         None,
                         &[],
                         &mut on_reload_themes,
+                        None,
                     );
                 }
             });
@@ -2263,6 +2367,7 @@ mod tests {
             has_art: false,
             folder: String::new(),
             added_at: 0.0,
+            ..Default::default()
         };
         db.upsert_track(&stream_track).expect("insert stream track");
         assert_eq!(db.get_stream_tracks_count().unwrap(), 1);

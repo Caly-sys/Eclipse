@@ -1,6 +1,6 @@
 ﻿use crate::audio::PlayerController;
 use crate::library::model::Track;
-use crate::ui::art::AlbumArtManager;
+use crate::ui::art::{AlbumArtManager, ThumbTier};
 use crate::ui::bento_theme::BentoPalette;
 use crate::ui::icons::{paint_icon, Icon};
 use crate::ui::sidebar::NavTab;
@@ -1400,7 +1400,7 @@ fn render_row3_jump_back_in(
                                         }
 
                                         let mut painted = false;
-                                        if let Some(tex) = art_manager.get_or_load(ui.ctx(), &album.sample_track.path) {
+                                        if let Some(tex) = art_manager.get_or_load_thumb_tier(ui.ctx(), &album.sample_track.path, ThumbTier::Card) {
                                             let img = egui::Image::new(tex).rounding(Rounding::same(8.0));
                                             img.paint_at(ui, art_box);
                                             painted = true;
@@ -1524,6 +1524,7 @@ mod tests {
                     play_count: 12,
                     file_size: 4096,
                     added_at: 0.0,
+                    ..Default::default()
                 }];
 
                 render_home(
@@ -1578,6 +1579,7 @@ mod tests {
                         play_count: i as u32 * 3,
                         file_size: 4096,
                         added_at: 0.0,
+                    ..Default::default()
                     })
                     .collect();
 

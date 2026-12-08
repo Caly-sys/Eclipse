@@ -61,20 +61,22 @@ pub fn render_songs_view(
     context_menu: &mut Option<TrackContextMenuState>,
 ) {
     let query = search_query.trim().to_lowercase();
-    let filtered_tracks: Vec<Track> = tracks
-        .iter()
-        .filter(|t| {
-            if query.is_empty() {
-                true
-            } else {
-                t.title.to_lowercase().contains(&query)
-                    || t.artist.to_lowercase().contains(&query)
-                    || t.album.to_lowercase().contains(&query)
-                    || t.genre.to_lowercase().contains(&query)
-            }
-        })
-        .cloned()
-        .collect();
+    let filtered_tracks: std::borrow::Cow<'_, [Track]> = if query.is_empty() {
+        std::borrow::Cow::Borrowed(tracks)
+    } else {
+        std::borrow::Cow::Owned(
+            tracks
+                .iter()
+                .filter(|t| {
+                    t.title.to_lowercase().contains(&query)
+                        || t.artist.to_lowercase().contains(&query)
+                        || t.album.to_lowercase().contains(&query)
+                        || t.genre.to_lowercase().contains(&query)
+                })
+                .cloned()
+                .collect(),
+        )
+    };
 
     ui.vertical(|ui| {
         // Section header banner
@@ -91,27 +93,48 @@ pub fn render_songs_view(
 
                 ui.add_space(10.0);
 
-                ui.vertical(|ui| {
-                    ui.label(RichText::new(title).size(17.0).color(theme.text_primary).strong());
-                    let desc_text = if !query.is_empty() {
-                        format!(
-                            "{} · {} of {} tracks match \"{}\"",
-                            description,
-                            filtered_tracks.len(),
-                            tracks.len(),
-                            query
+                let text_reserve = if !filtered_tracks.is_empty() { 210.0 } else { 8.0 };
+                let header_text_w = (ui.available_width() - text_reserve).max(120.0);
+                ui.allocate_ui_with_layout(
+                    vec2(header_text_w, 38.0),
+                    Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_clip_rect(ui.max_rect());
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(title)
+                                    .size(17.0)
+                                    .color(theme.text_primary)
+                                    .strong(),
+                            )
+                            .truncate(),
+                        );
+                        let desc_text = if !query.is_empty() {
+                            format!(
+                                "{} · {} of {} tracks match \"{}\"",
+                                description,
+                                filtered_tracks.len(),
+                                tracks.len(),
+                                query
+                            )
+                        } else {
+                            format!("{} · {} tracks", description, tracks.len())
+                        };
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&desc_text).size(11.5).color(theme.text_muted),
+                            )
+                            .truncate(),
                         )
-                    } else {
-                        format!("{} · {} tracks", description, tracks.len())
-                    };
-                    ui.label(RichText::new(desc_text).size(11.5).color(theme.text_muted));
-                });
+                        .on_hover_text(desc_text);
+                    },
+                );
 
                 if !filtered_tracks.is_empty() {
                     ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
                         let shuf_resp = dark_pill_button(ui, "Shuffle", Some(Icon::Shuffle));
                         if shuf_resp.clicked() {
-                            let mut list = filtered_tracks.clone();
+                            let mut list = filtered_tracks.to_vec();
                             let mut rng = rand::thread_rng();
                             list.shuffle(&mut rng);
                             player.load_queue(list, 0);
@@ -121,7 +144,7 @@ pub fn render_songs_view(
 
                         let play_resp = white_pill_button(ui, "Play All", Some(Icon::Play));
                         if play_resp.clicked() {
-                            player.load_queue(filtered_tracks.clone(), 0);
+                            player.load_queue(filtered_tracks.to_vec(), 0);
                         }
                     });
                 }
@@ -145,7 +168,14 @@ pub fn render_songs_view(
                     };
                     ui.label(RichText::new(hint).size(12.0).color(theme.text_muted));
                 } else {
-                    ui.label(RichText::new(format!("No results for \"{}\"", query)).size(16.0).color(theme.text_muted));
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("No results for \"{}\"", query))
+                                .size(16.0)
+                                .color(theme.text_muted),
+                        )
+                        .wrap(),
+                    );
                 }
             });
         } else {
@@ -534,6 +564,7 @@ mod tests {
             has_art: false,
             folder: "C:/music".to_string(),
             added_at: 0.0,
+            ..Default::default()
         }
     }
 

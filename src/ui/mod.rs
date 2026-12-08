@@ -3,6 +3,7 @@ pub mod art;
 pub mod bento_player_bar;
 pub mod bento_sidebar;
 pub mod bento_theme;
+pub mod changelog;
 pub mod cli_mode;
 pub mod components;
 pub mod context_menu;
@@ -28,9 +29,9 @@ pub mod views;
 pub use bento_player_bar::{render_bento_player_dock, BentoPlayerDockAction};
 pub use bento_sidebar::{render_bento_sidebar, BentoSidebarAction};
 pub use bento_theme::{
-    apply_bento_visuals, bento_dock_frame, bento_panel_frame, BentoPalette, BG_BAR, BG_CANVAS,
-    BG_CARD, BG_CENTER, BG_DOCK, BG_PANEL, BG_SIDEBAR, BENTO_GAP, BENTO_RADIUS, BORDER_SUBTLE,
-    SEAM_DARK, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    apply_bento_visuals, BentoPalette, BG_BAR, BG_CANVAS, BG_CARD, BG_CENTER, BG_DOCK, BG_PANEL,
+    BG_SIDEBAR, BENTO_GAP, BENTO_RADIUS, BORDER_SUBTLE, SEAM_DARK, TEXT_MUTED, TEXT_PRIMARY,
+    TEXT_SECONDARY,
 };
 pub use context_menu::{render_track_context_menu, TrackContextMenuAction, TrackContextMenuState};
 pub use playerbar::{current_playback_time, seek_to};
@@ -92,6 +93,7 @@ pub struct EclipseApp {
     pub pending_delete_opened_frame: Option<u64>,
     pub tag_editor_modal: Option<TagEditorModalState>,
     pub playlist_editor_modal: Option<PlaylistEditorModalState>,
+    pub trim_editor_modal: Option<TrimEditorModalState>,
     pub library_watcher: Option<crate::library::LibraryWatcher>,
     pub tray_manager: Option<tray::TrayManager>,
     pub is_window_visible: bool,
@@ -107,9 +109,31 @@ pub struct EclipseApp {
     pub updater: crate::updater::UpdaterController,
     pub custom_themes: Vec<Theme>,
     pub cli_mode_active: bool,
+    pub cli_prev_fullscreen: bool,
+    pub cli_fullscreen_applied_on_start: bool,
     pub cli_state: cli_mode::CliModeState,
     pub overlay_art: cli_mode::OverlayArtState,
     pub cli_wallpaper: cli_mode::WallpaperState,
+    pub tab_tracks_cache: TabTracksCache,
+}
+
+#[derive(Default)]
+pub struct TabTracksCache {
+    rev: u64,
+    cached_rev: u64,
+    key: Option<(NavTab, Option<i64>)>,
+    tracks: std::sync::Arc<Vec<Track>>,
+}
+
+impl TabTracksCache {
+    pub fn rev(&self) -> u64 {
+        self.rev
+    }
+
+    pub fn invalidate(&mut self) {
+        self.rev = self.rev.wrapping_add(1);
+        self.key = None;
+    }
 }
 
 const MAX_CONSECUTIVE_STREAM_FAILURES: u32 = 3;
@@ -118,6 +142,7 @@ pub struct TagEditorModalState {
     pub track: crate::library::model::Track,
     pub title: String,
     pub artist: String,
+    pub album: String,
     pub existing_cover_bytes: Option<Vec<u8>>,
     pub cover_edit: crate::library::tag_editor::CoverEdit,
     pub preview_texture: Option<egui::TextureHandle>,
@@ -143,6 +168,44 @@ pub struct PlaylistEditorModalState {
     pub preview_dirty: bool,
     pub error: Option<String>,
     pub opened_frame: u64,
+}
+
+pub struct TrimEditorModalState {
+    pub track: crate::library::model::Track,
+    pub start_text: String,
+    pub end_text: String,
+    pub error: Option<String>,
+    pub opened_frame: u64,
+}
+
+/// State returned when entering or exiting CLI Mode with auto-fullscreen management.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CliFullscreenTransition {
+    pub fullscreen_cmd: Option<bool>,
+}
+
+/// Computes CLI Mode activation transition and saves/restores prior fullscreen state.
+pub fn transition_cli_mode_fullscreen(
+    cli_mode_active: &mut bool,
+    cli_prev_fullscreen: &mut bool,
+    target_active: bool,
+    currently_fullscreen: bool,
+) -> CliFullscreenTransition {
+    if *cli_mode_active == target_active {
+        return CliFullscreenTransition { fullscreen_cmd: None };
+    }
+    if target_active {
+        *cli_prev_fullscreen = currently_fullscreen;
+        *cli_mode_active = true;
+        CliFullscreenTransition {
+            fullscreen_cmd: Some(true),
+        }
+    } else {
+        *cli_mode_active = false;
+        CliFullscreenTransition {
+            fullscreen_cmd: Some(*cli_prev_fullscreen),
+        }
+    }
 }
 
 fn same_audio_path(a: &std::path::Path, b: &std::path::Path) -> bool {
@@ -243,6 +306,29 @@ fn resolve_active_theme(cfg: &AppConfig, custom_themes: &[Theme]) -> Theme {
 }
 
 impl EclipseApp {
+    fn sync_exclusive_config_from_engine(&mut self) {
+        let engine_excl = self.player.engine.exclusive_mode();
+        if self.cfg.audio.is_exclusive_enabled() != engine_excl {
+            self.cfg.audio.set_exclusive_enabled(engine_excl);
+            if let Err(e) = self.cfg.save() {
+                eprintln!("[WARN] Failed to save exclusive fallback config: {e}");
+            }
+        }
+    }
+
+    fn set_cli_mode_active(&mut self, ctx: &egui::Context, target_active: bool) {
+        let cur_fs = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+        let res = transition_cli_mode_fullscreen(
+            &mut self.cli_mode_active,
+            &mut self.cli_prev_fullscreen,
+            target_active,
+            cur_fs,
+        );
+        if let Some(fs) = res.fullscreen_cmd {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(fs));
+        }
+    }
+
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let fonts = fonts::setup_custom_fonts();
         cc.egui_ctx.set_fonts(fonts);
@@ -372,11 +458,15 @@ impl EclipseApp {
             updater,
             custom_themes,
             cli_mode_active,
+            cli_prev_fullscreen: false,
+            cli_fullscreen_applied_on_start: false,
             cli_state: cli_mode::CliModeState::default(),
             overlay_art: cli_mode::OverlayArtState::default(),
             tag_editor_modal: None,
             playlist_editor_modal: None,
+            trim_editor_modal: None,
             cli_wallpaper: cli_mode::WallpaperState::default(),
+            tab_tracks_cache: TabTracksCache::default(),
         };
 
         app.reload_data();
@@ -490,6 +580,60 @@ impl EclipseApp {
         if let Ok(recent) = self.db.get_recently_added(50) {
             self.recently_added = recent;
         }
+        self.tab_tracks_cache.invalidate();
+    }
+
+    fn get_cached_tab_tracks(
+        &mut self,
+        tab: NavTab,
+        playlist_id: Option<i64>,
+    ) -> std::sync::Arc<Vec<Track>> {
+        if self.tab_tracks_cache.key == Some((tab, playlist_id))
+            && self.tab_tracks_cache.cached_rev == self.tab_tracks_cache.rev
+        {
+            return std::sync::Arc::clone(&self.tab_tracks_cache.tracks);
+        }
+
+        let list = match tab {
+            NavTab::RecentlyPlayed => self
+                .db
+                .get_smart_recently_played(50)
+                .unwrap_or_else(|_| self.recent_history.clone()),
+            NavTab::MostPlayed => self.db.get_smart_most_played(50).unwrap_or_else(|_| {
+                let mut s = self.tracks.clone();
+                s.retain(|t| t.play_count > 0);
+                s.sort_by_key(|a| std::cmp::Reverse(a.play_count));
+                s
+            }),
+            NavTab::Favorites => self.tracks.iter().filter(|t| t.favorite).cloned().collect(),
+            NavTab::NeverPlayed => self.db.get_smart_never_played(100).unwrap_or_else(|_| {
+                self.tracks
+                    .iter()
+                    .filter(|t| t.play_count == 0)
+                    .cloned()
+                    .collect()
+            }),
+            NavTab::RandomDiscovery => {
+                self.db.get_smart_random_discovery(50).unwrap_or_else(|_| {
+                    let mut s = self.tracks.clone();
+                    let mut rng = rand::thread_rng();
+                    s.shuffle(&mut rng);
+                    s.truncate(50);
+                    s
+                })
+            }
+            NavTab::Playlists => playlist_id
+                .map(|id| self.db.get_playlist_tracks(id).unwrap_or_default())
+                .unwrap_or_default(),
+            NavTab::Playlist(id) => self.db.get_playlist_tracks(id).unwrap_or_default(),
+            _ => Vec::new(),
+        };
+
+        let arc = std::sync::Arc::new(list);
+        self.tab_tracks_cache.key = Some((tab, playlist_id));
+        self.tab_tracks_cache.cached_rev = self.tab_tracks_cache.rev;
+        self.tab_tracks_cache.tracks = std::sync::Arc::clone(&arc);
+        arc
     }
 
     pub fn sync_watcher_and_downloader_folders(&mut self) {
@@ -592,10 +736,16 @@ impl EclipseApp {
                 } else {
                     tags.artist
                 };
+                let album = if tags.album.trim().is_empty() {
+                    track.album.clone()
+                } else {
+                    tags.album
+                };
                 self.tag_editor_modal = Some(TagEditorModalState {
                     track,
                     title,
                     artist,
+                    album,
                     existing_cover_bytes: tags.cover_bytes,
                     cover_edit: crate::library::tag_editor::CoverEdit::Keep,
                     preview_texture: None,
@@ -609,6 +759,7 @@ impl EclipseApp {
                 self.tag_editor_modal = Some(TagEditorModalState {
                     title: track.title.clone(),
                     artist: track.artist.clone(),
+                    album: track.album.clone(),
                     track,
                     existing_cover_bytes: None,
                     cover_edit: crate::library::tag_editor::CoverEdit::Keep,
@@ -654,7 +805,7 @@ impl EclipseApp {
             &self.theme,
             state.opened_frame,
             490.0,
-            290.0,
+            340.0,
             |ui, palette| {
                 ui.spacing_mut().item_spacing = vec2(0.0, 12.0);
                 let mut do_save = false;
@@ -802,7 +953,20 @@ impl EclipseApp {
                                 .text_color(palette.text_primary),
                         );
 
-                        if (title_resp.lost_focus() || artist_resp.lost_focus())
+                        ui.add_space(6.0_f32);
+                        ui.label(
+                            RichText::new("Album (optional)")
+                                .size(11.5_f32)
+                                .color(palette.text_secondary),
+                        );
+                        let album_resp = ui.add(
+                            egui::TextEdit::singleline(&mut state.album)
+                                .desired_width(field_w)
+                                .hint_text("Leave empty to clear")
+                                .text_color(palette.text_primary),
+                        );
+
+                        if (title_resp.lost_focus() || artist_resp.lost_focus() || album_resp.lost_focus())
                             && ui.input(|i| i.key_pressed(egui::Key::Enter))
                         {
                             do_save = true;
@@ -889,6 +1053,7 @@ impl EclipseApp {
         if save_requested {
             let new_title = state.title.trim().to_string();
             let new_artist = state.artist.trim().to_string();
+            let new_album = state.album.trim().to_string();
             let track_path = std::path::PathBuf::from(&state.track.path);
 
             let was_active = self
@@ -903,12 +1068,16 @@ impl EclipseApp {
                 self.player.engine.stop();
                 (playing, pos, dur)
             } else {
+                if self.player.engine.is_path_open(&track_path) {
+                    self.player.engine.flush_prequeue();
+                }
                 (false, Duration::ZERO, state.track.duration_secs)
             };
 
             let edit = crate::library::tag_editor::TrackTagEdit {
                 title: new_title.clone(),
                 artist: new_artist.clone(),
+                album: new_album.clone(),
                 cover: state.cover_edit.clone(),
             };
             let write_res = crate::library::tag_editor::write_track_tags(&track_path, &edit);
@@ -943,6 +1112,7 @@ impl EclipseApp {
                         state.track.id,
                         &new_title,
                         &new_artist,
+                        &new_album,
                         has_art,
                         file_size,
                         mtime_secs,
@@ -955,13 +1125,16 @@ impl EclipseApp {
                     if let Some(t) = self.tracks.iter_mut().find(|t| t.id == state.track.id) {
                         t.title = new_title.clone();
                         t.artist = new_artist.clone();
+                        t.album = new_album.clone();
                         t.has_art = has_art;
                         t.file_size = file_size;
                     }
+                    self.tab_tracks_cache.invalidate();
                     self.player.update_track_metadata_in_queue(
                         state.track.id,
                         &new_title,
                         &new_artist,
+                        &new_album,
                         has_art,
                     );
                     self.art_manager.invalidate_path(&state.track.path);
@@ -1223,29 +1396,17 @@ impl EclipseApp {
             }
 
             let covers_dir = crate::library::db::playlist_covers_dir();
+            let remove_cover = matches!(state.cover_edit, PlaylistCoverEdit::Remove);
             let final_cover: Option<String> = match &state.cover_edit {
                 PlaylistCoverEdit::Keep => state.existing_cover_path.clone(),
-                PlaylistCoverEdit::Remove => {
-                    crate::library::db::delete_playlist_cover_files(&covers_dir, state.playlist_id);
-                    if let Some(ref old_p) = state.existing_cover_path {
-                        self.art_manager.invalidate_path(old_p);
-                    }
-                    None
-                }
+                PlaylistCoverEdit::Remove => None,
                 PlaylistCoverEdit::Replace(src) => {
                     match crate::library::db::save_playlist_cover_to_dir(
                         &covers_dir,
                         state.playlist_id,
                         src,
                     ) {
-                        Ok(dest) => {
-                            if let Some(ref old_p) = state.existing_cover_path {
-                                self.art_manager.invalidate_path(old_p);
-                            }
-                            let dest_str = dest.to_string_lossy().to_string();
-                            self.art_manager.invalidate_path(&dest_str);
-                            Some(dest_str)
-                        }
+                        Ok(dest) => Some(dest.to_string_lossy().to_string()),
                         Err(err) => {
                             state.error = Some(err);
                             self.playlist_editor_modal = Some(state);
@@ -1264,11 +1425,1486 @@ impl EclipseApp {
                 return;
             }
 
+            if remove_cover {
+                crate::library::db::delete_playlist_cover_files(&covers_dir, state.playlist_id);
+            }
+            if let Some(ref old_p) = state.existing_cover_path {
+                self.art_manager.invalidate_path(old_p);
+            }
+            if let Some(ref new_p) = final_cover {
+                self.art_manager.invalidate_path(new_p);
+            }
+
             self.reload_data();
             self.set_status(&format!("Updated playlist '{trimmed_name}'"));
             ctx.request_repaint();
         } else {
             self.playlist_editor_modal = Some(state);
+        }
+    }
+
+    pub fn open_trim_editor(&mut self, ctx: &egui::Context, track: crate::library::model::Track) {
+        let start_text = track
+            .trim_start_ms
+            .map(crate::library::model::format_timecode_ms)
+            .unwrap_or_default();
+        let end_text = track
+            .trim_end_ms
+            .map(crate::library::model::format_timecode_ms)
+            .unwrap_or_default();
+        self.trim_editor_modal = Some(TrimEditorModalState {
+            track,
+            start_text,
+            end_text,
+            error: None,
+            opened_frame: ctx.cumulative_pass_nr(),
+        });
+    }
+
+    fn apply_track_trim_to_state(
+        &mut self,
+        track_id: i64,
+        trim_start_ms: Option<u64>,
+        trim_end_ms: Option<u64>,
+    ) {
+        self.tab_tracks_cache.invalidate();
+        if let Some(t) = self.tracks.iter_mut().find(|t| t.id == track_id) {
+            t.trim_start_ms = trim_start_ms;
+            t.trim_end_ms = trim_end_ms;
+        }
+        for q in &mut self.player.queue {
+            if q.id == track_id {
+                q.trim_start_ms = trim_start_ms;
+                q.trim_end_ms = trim_end_ms;
+            }
+        }
+        if self.player.current_track().is_some_and(|t| t.id == track_id) {
+            self.player
+                .engine
+                .set_current_track_trim(trim_start_ms, trim_end_ms);
+            if let Some(start_ms) = trim_start_ms {
+                if (self.player.engine.position().as_millis() as u64) < start_ms {
+                    self.player.engine.seek(Duration::from_millis(start_ms));
+                }
+            }
+        }
+    }
+
+    fn toggle_favorite_for_track(&mut self, track_id: i64) -> Option<bool> {
+        let new_fav = self.db.toggle_favorite(track_id).ok()?;
+        self.tab_tracks_cache.invalidate();
+        if let Some(t) = self.tracks.iter_mut().find(|t| t.id == track_id) {
+            t.favorite = new_fav;
+        }
+        if let Some(t) = self.recently_added.iter_mut().find(|t| t.id == track_id) {
+            t.favorite = new_fav;
+        }
+        for q in &mut self.player.queue {
+            if q.id == track_id {
+                q.favorite = new_fav;
+            }
+        }
+        Some(new_fav)
+    }
+
+    fn apply_and_save_output_device(&mut self, dev: Option<String>) -> Option<String> {
+        self.cfg.audio.set_output_device(dev);
+        self.player.apply_audio_settings(&self.cfg.audio);
+        self.sync_exclusive_config_from_engine();
+        if let Err(e) = self.cfg.save() {
+            eprintln!("[WARN] Failed to save audio device setting: {e}");
+        }
+        self.player.engine.take_output_notice()
+    }
+
+    fn apply_and_save_exclusive(&mut self, enabled: bool) -> (bool, Option<String>) {
+        self.cfg.audio.set_exclusive_enabled(enabled);
+        self.player.apply_audio_settings(&self.cfg.audio);
+        self.sync_exclusive_config_from_engine();
+        if let Err(e) = self.cfg.save() {
+            eprintln!("[WARN] Failed to save exclusive mode setting: {e}");
+        }
+        (
+            self.player.engine.exclusive_mode(),
+            self.player.engine.take_output_notice(),
+        )
+    }
+
+    fn play_track_by_id(&mut self, track_id: i64) -> Option<Track> {
+        let idx = self.tracks.iter().position(|t| t.id == track_id)?;
+        let track = self.tracks[idx].clone();
+        self.consecutive_stream_failures = 0;
+        self.player.load_queue(self.tracks.clone(), idx);
+        Some(track)
+    }
+
+    fn find_artist_group_by_arg(&mut self, arg: &str) -> Option<(String, Vec<Track>)> {
+        let trimmed = arg.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let tracks_rev = self.tab_tracks_cache.rev();
+        let groups = self.artists_state.groups(&self.tracks, tracks_rev);
+        if groups.is_empty() {
+            return None;
+        }
+        let chosen = if let Ok(num) = trimmed.parse::<usize>() {
+            if num >= 1 && num <= groups.len() {
+                Some(&groups[num - 1])
+            } else {
+                None
+            }
+        } else {
+            let q = trimmed.to_ascii_lowercase();
+            groups
+                .iter()
+                .filter_map(|g| {
+                    let name = g.name.to_ascii_lowercase();
+                    let score = if name == q {
+                        400_i32
+                    } else if name.starts_with(&q) {
+                        300
+                    } else if name.contains(&q) {
+                        200
+                    } else {
+                        return None;
+                    };
+                    Some((score * 1000 - name.len().min(200) as i32, g))
+                })
+                .max_by_key(|(rank, _)| *rank)
+                .map(|(_, g)| g)
+        }?;
+
+        let tracks: Vec<Track> = chosen
+            .track_indices
+            .iter()
+            .filter_map(|&idx| self.tracks.get(idx).cloned())
+            .filter(|t| !t.is_stream())
+            .collect();
+        Some((chosen.name.clone(), tracks))
+    }
+
+    fn handle_cli_action(
+        &mut self,
+        ctx: &egui::Context,
+        cli_action: cli_mode::CliModeAction,
+        on_theme_changed: &mut bool,
+    ) {
+        let mut exit_cli_requested = cli_action.exit_cli;
+        if cli_action.open_theme_settings {
+            exit_cli_requested = true;
+            self.navigate_to(NavTab::Settings);
+        }
+        if let Some(theme_name) = cli_action.switch_theme {
+            self.cfg.set_theme(theme_name);
+            *on_theme_changed = true;
+        }
+        if let Some(q) = cli_action.search_query {
+            self.search_query = q;
+            self.navigate_to(NavTab::Songs);
+            exit_cli_requested = true;
+        }
+        if exit_cli_requested {
+            self.set_cli_mode_active(ctx, false);
+        }
+
+        if cli_action.play_pause_toggle {
+            if self.player.playback_source.is_stream() && self.player.engine.current_path().is_none() {
+                let is_playing = self
+                    .stream_controller
+                    .active_state
+                    .as_ref()
+                    .is_some_and(|s| s.is_playing);
+                if is_playing {
+                    self.stream_controller
+                        .pause(self.player.stream_provider_id().unwrap_or("spotify"));
+                    self.cli_state.set_output_text("Playback paused");
+                } else {
+                    self.stream_controller
+                        .resume(self.player.stream_provider_id().unwrap_or("spotify"));
+                    self.cli_state.set_output_text("Playback resumed");
+                }
+            } else if self.player.engine.is_playing() {
+                self.player.engine.pause();
+                self.cli_state.set_output_text("Playback paused");
+            } else if self.player.current_track().is_some() {
+                self.player.engine.play();
+                self.cli_state.set_output_text("Playback resumed");
+            } else if !self.player.queue.is_empty() {
+                self.player.play_index(0);
+                self.cli_state.set_output_text("Playback started");
+            } else {
+                self.cli_state.set_output_text("Queue is empty.");
+            }
+        }
+
+        if let Some(secs) = cli_action.seek_to_secs {
+            let (_, dur) = current_playback_time(&self.player, Some(&self.stream_controller));
+            let clamped = if dur > 0.0 {
+                secs.clamp(0.0, dur)
+            } else {
+                secs.max(0.0)
+            };
+            seek_to(&mut self.player, Some(&self.stream_controller), clamped);
+            self.cli_state.set_output_text(format!(
+                "Seeked to {}",
+                crate::library::model::format_timecode_ms((clamped * 1000.0).round() as u64)
+            ));
+        }
+
+        if let Some(delta) = cli_action.seek_relative_secs {
+            let (pos, dur) = current_playback_time(&self.player, Some(&self.stream_controller));
+            let target = (pos + delta).max(0.0);
+            let clamped = if dur > 0.0 { target.min(dur) } else { target };
+            seek_to(&mut self.player, Some(&self.stream_controller), clamped);
+            self.cli_state.set_output_text(format!(
+                "Seeked to {}",
+                crate::library::model::format_timecode_ms((clamped * 1000.0).round() as u64)
+            ));
+        }
+
+        if let Some(num) = cli_action.pick_list_index {
+            match cli_mode::resolve_last_list_pick(&self.cli_state.last_list, num) {
+                Ok(cli_mode::CliListSelection::TrackId(id)) => {
+                    if let Some(t) = self.play_track_by_id(id) {
+                        self.cli_state.set_output_text(format!(
+                            "Playing: {} - {}",
+                            t.display_title(),
+                            t.display_artist()
+                        ));
+                    } else {
+                        self.cli_state.set_output_text("Selected track is no longer in library.");
+                    }
+                }
+                Ok(cli_mode::CliListSelection::AlbumName(name)) => {
+                    let albums = cli_mode::collect_downloaded_albums(&self.tracks, &self.playlists);
+                    if let Some(al) = albums.into_iter().find(|a| a.name == name) {
+                        let count_str =
+                            crate::ui::views::albums::format_track_count(al.tracks.len())
+                                .to_ascii_lowercase();
+                        let artist = al.artist;
+                        self.player.load_queue(al.tracks, 0);
+                        self.cli_state
+                            .set_output_text(format!("Playing album '{name}' - {artist} ({count_str})"));
+                    } else {
+                        self.cli_state.set_output_text(format!("Album '{name}' not found."));
+                    }
+                }
+                Ok(cli_mode::CliListSelection::ArtistName(name)) => {
+                    if let Some((canonical, tracks)) = self.find_artist_group_by_arg(&name) {
+                        if tracks.is_empty() {
+                            self.cli_state
+                                .set_output_text(format!("No local tracks for artist '{canonical}'."));
+                        } else {
+                            let count = tracks.len();
+                            self.player.load_queue(tracks, 0);
+                            self.cli_state.set_output_text(format!(
+                                "Playing artist '{canonical}' ({count} tracks)"
+                            ));
+                        }
+                    } else {
+                        self.cli_state.set_output_text(format!("Artist '{name}' not found."));
+                    }
+                }
+                Ok(cli_mode::CliListSelection::PlaylistId(pl_id)) => {
+                    if let Some(pl) = self.playlists.iter().find(|p| p.id == pl_id).cloned() {
+                        match self.db.get_playlist_tracks(pl.id) {
+                            Ok(pl_tracks) if !pl_tracks.is_empty() => {
+                                let count = pl_tracks.len();
+                                self.player.load_queue_with_context(
+                                    Some(pl.id.to_string()),
+                                    pl_tracks,
+                                    0,
+                                );
+                                self.cli_state.set_output_text(format!(
+                                    "Playing playlist '{}' ({count} tracks)",
+                                    pl.name
+                                ));
+                            }
+                            Ok(_) => self
+                                .cli_state
+                                .set_output_text(format!("Playlist '{}' is empty.", pl.name)),
+                            Err(e) => self.cli_state.set_output_text(format!(
+                                "Failed to load playlist '{}': {e}",
+                                pl.name
+                            )),
+                        }
+                    } else {
+                        self.cli_state.set_output_text("Selected playlist no longer exists.");
+                    }
+                }
+                Ok(cli_mode::CliListSelection::DeviceName(dev_name)) => {
+                    let target = if dev_name.eq_ignore_ascii_case("System default") {
+                        None
+                    } else {
+                        Some(dev_name.clone())
+                    };
+                    let notice = self.apply_and_save_output_device(target);
+                    if let Some(n) = notice {
+                        self.set_status(&n);
+                        self.cli_state.set_output_text(n);
+                    } else {
+                        self.cli_state.set_output_text(format!(
+                            "Output device set to '{}'",
+                            self.cfg.audio.display_output_device()
+                        ));
+                    }
+                }
+                Err(err) => {
+                    self.cli_state.set_output_text(err);
+                }
+            }
+        }
+
+        if let Some(track_id) = cli_action.play_track_id {
+            if let Some(t) = self.play_track_by_id(track_id) {
+                self.cli_state.set_output_text(format!(
+                    "Playing: {} - {}",
+                    t.display_title(),
+                    t.display_artist()
+                ));
+            }
+        }
+
+        if let Some(query) = cli_action.play_song_query {
+            if let Some(matched) = cli_mode::find_best_track_match(&self.tracks, &query).cloned() {
+                if let Some(t) = self.play_track_by_id(matched.id) {
+                    self.cli_state.set_output_text(format!(
+                        "Playing: {} - {}",
+                        t.display_title(),
+                        t.display_artist()
+                    ));
+                }
+            } else {
+                self.cli_state
+                    .set_output_text(format!("No track matching '{query}'"));
+            }
+        }
+
+        if let Some(query) = cli_action.find_tracks_query {
+            let local_tracks: Vec<Track> =
+                self.tracks.iter().filter(|t| !t.is_stream()).cloned().collect();
+            let matches = cli_mode::find_matching_tracks(&local_tracks, &query, 15);
+            if matches.is_empty() {
+                self.cli_state.last_list = cli_mode::LastCliList::None;
+                self.cli_state
+                    .set_output_text(format!("No tracks matching '{query}'"));
+            } else {
+                let ids: Vec<i64> = matches.iter().map(|t| t.id).collect();
+                let rows = matches
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| cli_mode::CliOutputRow {
+                        label: format!(
+                            "{}. {} - {} ({})",
+                            i + 1,
+                            t.display_title(),
+                            t.display_artist(),
+                            t.display_album()
+                        ),
+                        kind: cli_mode::CliOutputRowKind::Track { track_id: t.id },
+                    })
+                    .collect();
+                self.cli_state.last_list = cli_mode::LastCliList::Tracks(ids);
+                self.cli_state.set_output_panel(
+                    format!(
+                        "Matches for '{query}' ({}) - 'play <N>', 'pick <N>', or 'q next <N>'",
+                        matches.len()
+                    ),
+                    rows,
+                );
+            }
+        }
+
+        if cli_action.list_playlists {
+            if self.playlists.is_empty() {
+                self.cli_state.last_list = cli_mode::LastCliList::None;
+                self.cli_state.set_output_text("No playlists found.");
+            } else {
+                let ids: Vec<i64> = self.playlists.iter().map(|p| p.id).collect();
+                let rows = self
+                    .playlists
+                    .iter()
+                    .enumerate()
+                    .map(|(i, pl)| cli_mode::CliOutputRow {
+                        label: format!("{}. {} ({} tracks)", i + 1, pl.name, pl.track_count),
+                        kind: cli_mode::CliOutputRowKind::Playlist {
+                            index_1_based: i + 1,
+                        },
+                    })
+                    .collect();
+                self.cli_state.last_list = cli_mode::LastCliList::Playlists(ids);
+                self.cli_state.set_output_panel(
+                    format!(
+                        "Playlists ({}) - click or type 'pl <num|name>'",
+                        self.playlists.len()
+                    ),
+                    rows,
+                );
+            }
+        }
+
+        if let Some(arg) = cli_action.play_playlist_arg {
+            if let Some((_, pl)) =
+                cli_mode::find_best_playlist_match(&self.playlists, &arg).map(|(i, p)| (i, p.clone()))
+            {
+                match self.db.get_playlist_tracks(pl.id) {
+                    Ok(pl_tracks) if !pl_tracks.is_empty() => {
+                        let count = pl_tracks.len();
+                        self.player
+                            .load_queue_with_context(Some(pl.id.to_string()), pl_tracks, 0);
+                        self.cli_state.set_output_text(format!(
+                            "Playing playlist '{}' ({count} tracks)",
+                            pl.name
+                        ));
+                    }
+                    Ok(_) => {
+                        self.cli_state
+                            .set_output_text(format!("Playlist '{}' is empty.", pl.name));
+                    }
+                    Err(e) => {
+                        self.cli_state
+                            .set_output_text(format!("Failed to load playlist '{}': {e}", pl.name));
+                    }
+                }
+            } else {
+                self.cli_state
+                    .set_output_text(format!("No playlist matching '{arg}'"));
+            }
+        }
+
+        if let Some(arg) = cli_action.playlist_add_arg {
+            if let Some(curr) = self.player.current_track().cloned() {
+                if let Some((_, pl)) =
+                    cli_mode::find_best_playlist_match(&self.playlists, &arg).map(|(i, p)| (i, p.clone()))
+                {
+                    match self.db.add_track_to_playlist(pl.id, curr.id) {
+                        Ok(()) => {
+                            self.reload_data();
+                            self.cli_state.set_output_text(format!(
+                                "Added '{}' to playlist '{}'",
+                                curr.display_title(),
+                                pl.name
+                            ));
+                        }
+                        Err(e) => {
+                            self.cli_state
+                                .set_output_text(format!("Failed to add to playlist '{}': {e}", pl.name));
+                        }
+                    }
+                } else {
+                    self.cli_state
+                        .set_output_text(format!("No playlist matching '{arg}'"));
+                }
+            } else {
+                self.cli_state
+                    .set_output_text("No active local track playing to add to playlist.");
+            }
+        }
+
+        if cli_action.list_albums {
+            let albums = cli_mode::collect_downloaded_albums(&self.tracks, &self.playlists);
+            if albums.is_empty() {
+                self.cli_state.last_list = cli_mode::LastCliList::None;
+                self.cli_state.set_output_text("No downloaded albums found.");
+            } else {
+                let names: Vec<String> = albums.iter().map(|a| a.name.clone()).collect();
+                let rows = albums
+                    .iter()
+                    .enumerate()
+                    .map(|(i, al)| {
+                        let count_str =
+                            crate::ui::views::albums::format_track_count(al.tracks.len())
+                                .to_ascii_lowercase();
+                        cli_mode::CliOutputRow {
+                            label: format!("{}. {} - {} ({})", i + 1, al.name, al.artist, count_str),
+                            kind: cli_mode::CliOutputRowKind::Album {
+                                index_1_based: i + 1,
+                            },
+                        }
+                    })
+                    .collect();
+                self.cli_state.last_list = cli_mode::LastCliList::Albums(names);
+                self.cli_state.set_output_panel(
+                    format!("Albums ({}) - 'play <N>', 'pick <N>', or 'album <name>'", albums.len()),
+                    rows,
+                );
+            }
+        }
+
+        if let Some(arg) = cli_action.play_album_arg {
+            let albums = cli_mode::collect_downloaded_albums(&self.tracks, &self.playlists);
+            if let Some((_, al)) = cli_mode::find_best_album_match(&albums, &arg) {
+                let count_str = crate::ui::views::albums::format_track_count(al.tracks.len())
+                    .to_ascii_lowercase();
+                let name = al.name.clone();
+                let artist = al.artist.clone();
+                let tracks = al.tracks.clone();
+                self.player.load_queue(tracks, 0);
+                self.cli_state
+                    .set_output_text(format!("Playing album '{name}' - {artist} ({count_str})"));
+            } else {
+                self.cli_state
+                    .set_output_text(format!("No album matching '{arg}'"));
+            }
+        }
+
+        if cli_action.list_artists {
+            let tracks_rev = self.tab_tracks_cache.rev();
+            let groups = self.artists_state.groups(&self.tracks, tracks_rev);
+            if groups.is_empty() {
+                self.cli_state.last_list = cli_mode::LastCliList::None;
+                self.cli_state.set_output_text("No artists found.");
+            } else {
+                let names: Vec<String> = groups.iter().map(|g| g.name.clone()).collect();
+                let rows = groups
+                    .iter()
+                    .enumerate()
+                    .map(|(i, g)| {
+                        let count_str =
+                            crate::ui::views::albums::format_track_count(g.track_indices.len())
+                                .to_ascii_lowercase();
+                        cli_mode::CliOutputRow {
+                            label: format!("{}. {} ({})", i + 1, g.name, count_str),
+                            kind: cli_mode::CliOutputRowKind::Artist {
+                                index_1_based: i + 1,
+                            },
+                        }
+                    })
+                    .collect();
+                self.cli_state.last_list = cli_mode::LastCliList::Artists(names);
+                self.cli_state.set_output_panel(
+                    format!("Artists ({}) - 'play <N>', 'pick <N>', or 'artist <name>'", groups.len()),
+                    rows,
+                );
+            }
+        }
+
+        if let Some(arg) = cli_action.play_artist_arg {
+            if let Some((canonical, tracks)) = self.find_artist_group_by_arg(&arg) {
+                if tracks.is_empty() {
+                    self.cli_state
+                        .set_output_text(format!("No local tracks found for '{canonical}'."));
+                } else {
+                    let count = tracks.len();
+                    self.player.load_queue(tracks, 0);
+                    self.cli_state
+                        .set_output_text(format!("Playing artist '{canonical}' ({count} tracks)"));
+                }
+            } else {
+                self.cli_state
+                    .set_output_text(format!("No artist matching '{arg}'"));
+            }
+        }
+
+        if let Some(query) = cli_action.queue_add_query {
+            if let Some(matched) = cli_mode::find_best_track_match(&self.tracks, &query).cloned() {
+                let label = format!("{} - {}", matched.display_title(), matched.display_artist());
+                self.player.enqueue_track(matched, false);
+                self.cli_state.set_output_text(format!("Queued: {label}"));
+            } else {
+                self.cli_state
+                    .set_output_text(format!("No track matching '{query}'"));
+            }
+        }
+
+        if let Some(target) = cli_action.queue_next_target {
+            match target {
+                cli_mode::QueueNextTarget::Index(num) => {
+                    match cli_mode::resolve_last_list_pick(&self.cli_state.last_list, num) {
+                        Ok(cli_mode::CliListSelection::TrackId(id)) => {
+                            if let Some(t) = self.tracks.iter().find(|t| t.id == id).cloned() {
+                                let label = format!("{} - {}", t.display_title(), t.display_artist());
+                                self.player.enqueue_track(t, true);
+                                self.cli_state.set_output_text(format!("Play next: {label}"));
+                            } else {
+                                self.cli_state
+                                    .set_output_text("Selected track is no longer in library.");
+                            }
+                        }
+                        Ok(cli_mode::CliListSelection::AlbumName(name)) => {
+                            let albums =
+                                cli_mode::collect_downloaded_albums(&self.tracks, &self.playlists);
+                            if let Some(al) = albums.into_iter().find(|a| a.name == name) {
+                                let count = al.tracks.len();
+                                for t in al.tracks.into_iter().rev() {
+                                    self.player.enqueue_track(t, true);
+                                }
+                                self.cli_state.set_output_text(format!(
+                                    "Queued album '{name}' next ({count} tracks)"
+                                ));
+                            } else {
+                                self.cli_state.set_output_text(format!("Album '{name}' not found."));
+                            }
+                        }
+                        Ok(cli_mode::CliListSelection::ArtistName(name)) => {
+                            if let Some((canonical, tracks)) = self.find_artist_group_by_arg(&name)
+                            {
+                                let count = tracks.len();
+                                for t in tracks.into_iter().rev() {
+                                    self.player.enqueue_track(t, true);
+                                }
+                                self.cli_state.set_output_text(format!(
+                                    "Queued artist '{canonical}' next ({count} tracks)"
+                                ));
+                            }
+                        }
+                        Ok(cli_mode::CliListSelection::PlaylistId(pl_id)) => {
+                            if let Ok(pl_tracks) = self.db.get_playlist_tracks(pl_id) {
+                                if pl_tracks.is_empty() {
+                                    self.cli_state.set_output_text("Selected playlist is empty.");
+                                } else {
+                                    let count = pl_tracks.len();
+                                    for t in pl_tracks.into_iter().rev() {
+                                        self.player.enqueue_track(t, true);
+                                    }
+                                    self.cli_state.set_output_text(format!(
+                                        "Queued playlist next ({count} tracks)"
+                                    ));
+                                }
+                            }
+                        }
+                        Ok(cli_mode::CliListSelection::DeviceName(_)) => {
+                            self.cli_state.set_output_text("Cannot queue an audio device.");
+                        }
+                        Err(err) => {
+                            self.cli_state.set_output_text(err);
+                        }
+                    }
+                }
+                cli_mode::QueueNextTarget::Query(q) => {
+                    if let Some(matched) = cli_mode::find_best_track_match(&self.tracks, &q).cloned()
+                    {
+                        let label =
+                            format!("{} - {}", matched.display_title(), matched.display_artist());
+                        self.player.enqueue_track(matched, true);
+                        self.cli_state.set_output_text(format!("Play next: {label}"));
+                    } else {
+                        self.cli_state
+                            .set_output_text(format!("No track matching '{q}'"));
+                    }
+                }
+            }
+        }
+
+        if let Some(num) = cli_action.queue_remove {
+            if num >= 1 {
+                if let Some(removed_q_idx) = self.player.remove_from_user_queue(num - 1) {
+                    let label = self
+                        .player
+                        .queue
+                        .get(removed_q_idx)
+                        .map(|t| t.display_title().to_string())
+                        .unwrap_or_else(|| format!("slot #{num}"));
+                    self.cli_state
+                        .set_output_text(format!("Removed #{num} ({label}) from Up Next"));
+                } else {
+                    self.cli_state.set_output_text(format!(
+                        "Up Next slot #{num} is out of range (queued: {}).",
+                        self.player.user_queue.len()
+                    ));
+                }
+            }
+        }
+
+        if cli_action.queue_clear {
+            self.player.clear_user_queue();
+            self.cli_state.set_output_text("Cleared upcoming user queue");
+        }
+
+        if let Some(num) = cli_action.queue_jump {
+            if let Some(title) = self.player.jump_to_upcoming(num) {
+                self.cli_state
+                    .set_output_text(format!("Jumped to #{num}: {title}"));
+            } else {
+                self.cli_state
+                    .set_output_text(format!("Queue slot #{num} is out of range"));
+            }
+        }
+
+        if cli_action.show_queue {
+            let mut rows = Vec::new();
+            if let Some(curr) = self.player.current_track() {
+                rows.push(cli_mode::CliOutputRow {
+                    label: format!("NOW: {} - {}", curr.display_title(), curr.display_artist()),
+                    kind: cli_mode::CliOutputRowKind::QueueTrack {
+                        upcoming_1_based: None,
+                    },
+                });
+            }
+            let upcoming = self.player.peek_upcoming_tracks(10);
+            for (i, t) in upcoming.iter().enumerate() {
+                rows.push(cli_mode::CliOutputRow {
+                    label: format!("{}. {} - {}", i + 1, t.display_title(), t.display_artist()),
+                    kind: cli_mode::CliOutputRowKind::QueueTrack {
+                        upcoming_1_based: Some(i + 1),
+                    },
+                });
+            }
+            if rows.is_empty() {
+                self.cli_state.set_output_text("Queue is empty.");
+            } else {
+                self.cli_state
+                    .set_output_panel("Queue (click or type 'q <num>' / 'q rm <num>')", rows);
+            }
+        }
+
+        if cli_action.toggle_favorite {
+            if let Some(curr) = self.player.current_track().cloned() {
+                if let Some(new_fav) = self.toggle_favorite_for_track(curr.id) {
+                    let state_str = if new_fav { "Added to" } else { "Removed from" };
+                    self.cli_state.set_output_text(format!(
+                        "{state_str} favorites: {} - {}",
+                        curr.display_title(),
+                        curr.display_artist()
+                    ));
+                } else {
+                    self.cli_state.set_output_text("Failed to toggle favorite in database.");
+                }
+            } else {
+                self.cli_state
+                    .set_output_text("No local track currently playing.");
+            }
+        }
+
+        if cli_action.list_favorites {
+            let favs: Vec<Track> = self
+                .tracks
+                .iter()
+                .filter(|t| !t.is_stream() && t.favorite)
+                .cloned()
+                .collect();
+            if favs.is_empty() {
+                self.cli_state.last_list = cli_mode::LastCliList::None;
+                self.cli_state.set_output_text("No favorite tracks found.");
+            } else {
+                let ids: Vec<i64> = favs.iter().map(|t| t.id).collect();
+                let rows = favs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| cli_mode::CliOutputRow {
+                        label: format!("{}. {} - {}", i + 1, t.display_title(), t.display_artist()),
+                        kind: cli_mode::CliOutputRowKind::Track { track_id: t.id },
+                    })
+                    .collect();
+                self.cli_state.last_list = cli_mode::LastCliList::Tracks(ids);
+                self.cli_state.set_output_panel(
+                    format!("Favorites ({}) - 'play <N>', 'pick <N>', or 'q next <N>'", favs.len()),
+                    rows,
+                );
+            }
+        }
+
+        if let Some(count_opt) = cli_action.random_mix {
+            use rand::seq::SliceRandom;
+            let mut pool: Vec<Track> =
+                self.tracks.iter().filter(|t| !t.is_stream()).cloned().collect();
+            if pool.is_empty() {
+                self.cli_state.set_output_text("No local tracks available for random mix.");
+            } else {
+                pool.shuffle(&mut rand::thread_rng());
+                if let Some(limit) = count_opt {
+                    pool.truncate(limit);
+                }
+                let count = pool.len();
+                self.player.load_queue(pool, 0);
+                self.cli_state
+                    .set_output_text(format!("Playing random mix ({count} tracks)"));
+            }
+        }
+
+        if cli_action.list_devices {
+            let enumerated = crate::config::list_output_devices();
+            let mut devices = vec!["System default".to_string()];
+            let mut cache_only = Vec::new();
+            for d in enumerated {
+                if !d.name.eq_ignore_ascii_case("System default") && !devices.contains(&d.name) {
+                    devices.push(d.name.clone());
+                    cache_only.push(d.name);
+                }
+            }
+            self.cli_state.cached_devices = cache_only;
+            let active = self.cfg.audio.display_output_device();
+            let rows = devices
+                .iter()
+                .enumerate()
+                .map(|(i, name)| {
+                    let marker = if name.eq_ignore_ascii_case(active) {
+                        "* "
+                    } else {
+                        "  "
+                    };
+                    cli_mode::CliOutputRow {
+                        label: format!("{}. {marker}{name}", i + 1),
+                        kind: cli_mode::CliOutputRowKind::Device {
+                            index_1_based: i + 1,
+                        },
+                    }
+                })
+                .collect();
+            self.cli_state.last_list = cli_mode::LastCliList::Devices(devices);
+            self.cli_state.set_output_panel(
+                format!("Output Devices (active: {active}) - click or type 'device <N|name>'"),
+                rows,
+            );
+        }
+
+        if let Some(arg) = cli_action.select_device_arg {
+            let trimmed = arg.trim();
+            if trimmed.eq_ignore_ascii_case("default")
+                || trimmed.eq_ignore_ascii_case("System default")
+            {
+                let notice = self.apply_and_save_output_device(None);
+                self.cli_state
+                    .set_output_text(notice.unwrap_or_else(|| "Output device set to 'System default'".to_string()));
+            } else {
+                let mut resolved_name: Option<String> = None;
+                if let Ok(num) = trimmed.parse::<usize>() {
+                    if let cli_mode::LastCliList::Devices(ref list) = self.cli_state.last_list {
+                        if num >= 1 && num <= list.len() {
+                            resolved_name = Some(list[num - 1].clone());
+                        }
+                    } else {
+                        if self.cli_state.cached_devices.is_empty() {
+                            self.cli_state.cached_devices = crate::config::list_output_devices()
+                                .into_iter()
+                                .map(|d| d.name)
+                                .collect();
+                        }
+                        if num == 1 {
+                            resolved_name = Some("System default".to_string());
+                        } else if num >= 2 && num - 2 < self.cli_state.cached_devices.len() {
+                            resolved_name = Some(self.cli_state.cached_devices[num - 2].clone());
+                        }
+                    }
+                } else {
+                    if self.cli_state.cached_devices.is_empty() {
+                        self.cli_state.cached_devices = crate::config::list_output_devices()
+                            .into_iter()
+                            .map(|d| d.name)
+                            .collect();
+                    }
+                    let q = trimmed.to_ascii_lowercase();
+                    resolved_name = self
+                        .cli_state
+                        .cached_devices
+                        .iter()
+                        .filter_map(|name| {
+                            let lower = name.to_ascii_lowercase();
+                            let score = if lower == q {
+                                400_i32
+                            } else if lower.starts_with(&q) {
+                                300
+                            } else if lower.contains(&q) {
+                                200
+                            } else {
+                                return None;
+                            };
+                            Some((score * 1000 - lower.len().min(200) as i32, name.clone()))
+                        })
+                        .max_by_key(|(rank, _)| *rank)
+                        .map(|(_, name)| name);
+                }
+
+                if let Some(dev_name) = resolved_name {
+                    let target = if dev_name.eq_ignore_ascii_case("System default") {
+                        None
+                    } else {
+                        Some(dev_name)
+                    };
+                    let notice = self.apply_and_save_output_device(target);
+                    if let Some(n) = notice {
+                        self.set_status(&n);
+                        self.cli_state.set_output_text(n);
+                    } else {
+                        self.cli_state.set_output_text(format!(
+                            "Output device set to '{}'",
+                            self.cfg.audio.display_output_device()
+                        ));
+                    }
+                } else {
+                    self.cli_state
+                        .set_output_text(format!("No output device matching '{trimmed}'. Run 'device' to list."));
+                }
+            }
+        }
+
+        if let Some(opt) = cli_action.exclusive_mode {
+            let target = opt.unwrap_or(!self.cfg.audio.is_exclusive_enabled());
+            let (actual, notice) = self.apply_and_save_exclusive(target);
+            let label = if actual { "ON" } else { "OFF" };
+            if let Some(n) = notice {
+                self.set_status(&n);
+                self.cli_state
+                    .set_output_text(format!("WASAPI Exclusive: {label} ({n})"));
+            } else {
+                self.cli_state
+                    .set_output_text(format!("WASAPI Exclusive: {label}"));
+            }
+        }
+
+        if cli_action.crossfade_show {
+            if self.cfg.audio.crossfade_sec <= 0.05 {
+                self.cli_state.set_output_text("Crossfade: OFF");
+            } else {
+                self.cli_state
+                    .set_output_text(format!("Crossfade: {:.1}s", self.cfg.audio.crossfade_sec));
+            }
+        }
+
+        if let Some(secs) = cli_action.crossfade_secs {
+            let clamped = secs.clamp(
+                crate::config::AudioSettings::CROSSFADE_MIN_SEC,
+                crate::config::AudioSettings::CROSSFADE_MAX_SEC,
+            );
+            self.cfg.audio.crossfade_sec = clamped;
+            self.player.apply_audio_settings(&self.cfg.audio);
+            if let Err(e) = self.cfg.save() {
+                eprintln!("[WARN] Failed to save crossfade setting: {e}");
+            }
+            if clamped <= 0.05 {
+                self.cli_state.set_output_text("Crossfade: OFF");
+            } else {
+                self.cli_state
+                    .set_output_text(format!("Crossfade set to {clamped:.1}s"));
+            }
+        }
+
+        if let Some(trim_act) = cli_action.trim_action {
+            if let Some(curr) = self.player.current_track().cloned() {
+                let pos_ms = self.player.engine.position().as_millis() as u64;
+                let mut start_ms = curr.trim_start_ms;
+                let mut end_ms = curr.trim_end_ms;
+                match trim_act {
+                    cli_mode::CliTrimAction::Show => {
+                        let s_str = start_ms
+                            .map(crate::library::model::format_timecode_ms)
+                            .unwrap_or_else(|| "0:00.0".to_string());
+                        let e_str = end_ms
+                            .map(crate::library::model::format_timecode_ms)
+                            .unwrap_or_else(|| "end".to_string());
+                        self.cli_state
+                            .set_output_text(format!("Track trim: {s_str} -> {e_str}"));
+                    }
+                    cli_mode::CliTrimAction::SetStart => {
+                        if end_ms.is_some_and(|e| pos_ms >= e) {
+                            self.cli_state
+                                .set_output_text("Trim start must be earlier than current trim end.");
+                        } else {
+                            start_ms = Some(pos_ms);
+                            if self.db.update_track_trim(curr.id, start_ms, end_ms).is_ok() {
+                                self.apply_track_trim_to_state(curr.id, start_ms, end_ms);
+                                self.cli_state.set_output_text(format!(
+                                    "Trim start set to {}",
+                                    crate::library::model::format_timecode_ms(pos_ms)
+                                ));
+                            }
+                        }
+                    }
+                    cli_mode::CliTrimAction::SetEnd => {
+                        if pos_ms == 0 || start_ms.is_some_and(|s| pos_ms <= s) {
+                            self.cli_state
+                                .set_output_text("Trim end must be later than trim start.");
+                        } else {
+                            end_ms = Some(pos_ms);
+                            if self.db.update_track_trim(curr.id, start_ms, end_ms).is_ok() {
+                                self.apply_track_trim_to_state(curr.id, start_ms, end_ms);
+                                self.cli_state.set_output_text(format!(
+                                    "Trim end set to {}",
+                                    crate::library::model::format_timecode_ms(pos_ms)
+                                ));
+                            }
+                        }
+                    }
+                    cli_mode::CliTrimAction::Clear => {
+                        if self.db.update_track_trim(curr.id, None, None).is_ok() {
+                            self.apply_track_trim_to_state(curr.id, None, None);
+                            self.cli_state.set_output_text("Track trim cleared");
+                        }
+                    }
+                }
+            } else {
+                self.cli_state
+                    .set_output_text("Trim is only supported while playing a local track.");
+            }
+        }
+
+        if cli_action.show_info {
+            let text_row = |label: String| cli_mode::CliOutputRow {
+                label,
+                kind: cli_mode::CliOutputRowKind::Text,
+            };
+            let mut rows = Vec::new();
+            if let Some(t) = self.player.current_track() {
+                rows.push(text_row(format!(
+                    "Track:   {} - {}",
+                    t.display_title(),
+                    t.display_artist()
+                )));
+                rows.push(text_row(format!(
+                    "Album:   {} | {} | {}",
+                    t.display_album(),
+                    t.bit_depth_sample_rate_str(),
+                    t.formatted_duration()
+                )));
+                let trim_label = match (t.trim_start_ms, t.trim_end_ms) {
+                    (None, None) => "off".to_string(),
+                    (s, e) => format!(
+                        "{} -> {}",
+                        s.map(crate::library::model::format_timecode_ms)
+                            .unwrap_or_else(|| "0:00".to_string()),
+                        e.map(crate::library::model::format_timecode_ms)
+                            .unwrap_or_else(|| "end".to_string())
+                    ),
+                };
+                rows.push(text_row(format!(
+                    "Fav: {} | Trim: {trim_label} | Plays: {}",
+                    if t.favorite { "YES" } else { "NO" },
+                    t.play_count
+                )));
+            } else if let Some(ref st) = self.player.active_stream_track {
+                rows.push(text_row(format!(
+                    "Stream:  {} - {} ({})",
+                    st.display_title(),
+                    st.display_artist(),
+                    st.album
+                )));
+            } else {
+                rows.push(text_row("Track:   Nothing playing".to_string()));
+            }
+            rows.push(text_row(format!(
+                "Output:  {} | Exclusive: {} | Crossfade: {:.1}s",
+                self.cfg.audio.display_output_device(),
+                if self.player.engine.exclusive_mode() {
+                    "ON"
+                } else {
+                    "OFF"
+                },
+                self.cfg.audio.crossfade_sec
+            )));
+            rows.push(text_row(format!(
+                "DSP:     Speed {:.2}x (PitchLock: {}) | Vol {:.0}% | Offset {:+}ms",
+                self.player.engine.speed(),
+                if self.player.engine.pitch_lock() {
+                    "ON"
+                } else {
+                    "OFF"
+                },
+                self.player.engine.volume() * 100.0,
+                self.player.lyrics_offset_ms + self.cfg.lyrics.global_lyrics_offset_ms
+            )));
+            self.cli_state.set_output_panel("Now Playing & Signal Info", rows);
+        }
+
+        if cli_action.lyrics_refetch {
+            match self.player.refetch_lyrics_for_current() {
+                Ok(msg) | Err(msg) => self.cli_state.set_output_text(msg),
+            }
+        }
+
+        if let Some(opt) = cli_action.romaji_mode {
+            let romaji_id = egui::Id::new("now_playing_lyrics_show_romaji");
+            let inspector_romaji_id = egui::Id::new("right_inspector_show_romaji");
+            let cur: bool = ctx
+                .data(|d| d.get_temp(romaji_id).or_else(|| d.get_temp(inspector_romaji_id)))
+                .unwrap_or(true);
+            let next = opt.unwrap_or(!cur);
+            ctx.data_mut(|d| {
+                d.insert_temp(romaji_id, next);
+                d.insert_temp(inspector_romaji_id, next);
+            });
+            self.cli_state.set_output_text(format!(
+                "Romaji sub-lines: {}",
+                if next { "ON" } else { "OFF" }
+            ));
+        }
+
+        if cli_action.wallpaper_off {
+            self.cfg.appearance.cli_wallpaper_enabled = false;
+            if let Err(e) = self.cfg.save() {
+                eprintln!("[WARN] Failed to save config: {e}");
+            }
+            self.cli_wallpaper.sync(ctx, None);
+            self.cli_state.set_output_text("CLI wallpaper disabled");
+        }
+        if let Some(dim) = cli_action.wallpaper_dim {
+            self.cfg.appearance.cli_wallpaper_dim = dim.clamp(0.0, 0.90);
+            if let Err(e) = self.cfg.save() {
+                eprintln!("[WARN] Failed to save config: {e}");
+            }
+            self.cli_state.set_output_text(format!(
+                "CLI wallpaper dim set to {:.0}%",
+                self.cfg.appearance.cli_wallpaper_dim * 100.0
+            ));
+        }
+        if cli_action.overlay_status {
+            self.cli_state.set_output_text(format!(
+                "Overlay: {} | scale: {:.2}x ('overlay <on|off|scale N|reset>')",
+                if self.cfg.appearance.overlay_enabled {
+                    "ON"
+                } else {
+                    "OFF"
+                },
+                self.cfg.appearance.overlay_scale
+            ));
+        }
+        if let Some(enabled) = cli_action.overlay_enabled {
+            self.cfg.appearance.overlay_enabled = enabled;
+            if let Err(e) = self.cfg.save() {
+                eprintln!("[WARN] Failed to save config: {e}");
+            }
+            self.cli_state.set_output_text(format!(
+                "Overlay: {}",
+                if enabled { "ON" } else { "OFF" }
+            ));
+        }
+        if let Some(scale) = cli_action.overlay_scale {
+            self.cfg.appearance.overlay_scale = scale.clamp(0.25, 2.0);
+            if let Err(e) = self.cfg.save() {
+                eprintln!("[WARN] Failed to save config: {e}");
+            }
+            self.cli_state.set_output_text(format!(
+                "Overlay scale set to {:.2}x",
+                self.cfg.appearance.overlay_scale
+            ));
+        }
+        if cli_action.overlay_reset {
+            self.cfg.appearance.overlay_anchor = crate::config::OverlayAnchor::BottomRight;
+            self.cfg.appearance.overlay_pos_x = None;
+            self.cfg.appearance.overlay_pos_y = None;
+            self.cfg.appearance.overlay_scale = 1.0;
+            if let Err(e) = self.cfg.save() {
+                eprintln!("[WARN] Failed to save config: {e}");
+            }
+            self.cli_state
+                .set_output_text("Overlay position & scale reset to default");
+        }
+
+        if cli_action.offset_show {
+            let track_ms = self.player.lyrics_offset_ms;
+            let global_ms = self.cfg.lyrics.global_lyrics_offset_ms;
+            let file_ms = self
+                .player
+                .synced_lyrics
+                .as_ref()
+                .map(|s| s.default_offset_ms)
+                .unwrap_or(0);
+            self.cli_state.set_output_text(format!(
+                "Lyrics offset -> track: {:+}ms | global: {:+}ms | lrc: {:+}ms | total: {:+}ms",
+                track_ms,
+                global_ms,
+                file_ms,
+                track_ms + global_ms + file_ms
+            ));
+        }
+        if let Some(ms) = cli_action.offset_track_ms {
+            self.player.set_lyrics_offset_ms(ms);
+            self.cli_state
+                .set_output_text(format!("Track lyrics offset set to {:+}ms", ms));
+        }
+        if let Some(ms) = cli_action.offset_global_ms {
+            self.cfg.lyrics.global_lyrics_offset_ms = ms.clamp(-5_000, 5_000);
+            self.player.apply_lyrics_settings(&self.cfg.lyrics);
+            if let Err(e) = self.cfg.save() {
+                eprintln!("[WARN] Failed to save config: {e}");
+            }
+            self.cli_state.set_output_text(format!(
+                "Global lyrics offset set to {:+}ms",
+                self.cfg.lyrics.global_lyrics_offset_ms
+            ));
+        }
+        let mut reapply_colors = cli_action.colors_changed;
+        if let Some(rgb) = cli_action.color_accent {
+            self.cfg.appearance.terminal_colors.accent = Some(rgb);
+            reapply_colors = true;
+            self.cli_state.set_output_text(format!(
+                "Terminal accent set to #{:02X}{:02X}{:02X}",
+                rgb[0], rgb[1], rgb[2]
+            ));
+        }
+        if let Some(rgb) = cli_action.color_bg {
+            self.cfg.appearance.terminal_colors.canvas_bg = Some(rgb);
+            reapply_colors = true;
+            self.cli_state.set_output_text(format!(
+                "Terminal canvas set to #{:02X}{:02X}{:02X}",
+                rgb[0], rgb[1], rgb[2]
+            ));
+        }
+        if let Some(rgb) = cli_action.color_lyrics {
+            self.cfg.lyrics.lyrics_colors.active_color = Some(rgb);
+            reapply_colors = true;
+            self.cli_state.set_output_text(format!(
+                "Active lyrics color set to #{:02X}{:02X}{:02X}",
+                rgb[0], rgb[1], rgb[2]
+            ));
+        }
+        if cli_action.color_reset {
+            self.cfg.appearance.terminal_colors = Default::default();
+            self.cfg.lyrics.lyrics_colors = Default::default();
+            reapply_colors = true;
+            self.cli_state
+                .set_output_text("Reset terminal & lyrics colors to theme preset defaults");
+        }
+        if reapply_colors {
+            self.theme = resolve_active_theme(&self.cfg, &self.custom_themes);
+        }
+        if cli_action.config_changed {
+            self.player.apply_lyrics_settings(&self.cfg.lyrics);
+        }
+        if reapply_colors || cli_action.config_changed {
+            if let Err(e) = self.cfg.save() {
+                eprintln!("[WARN] Failed to save config: {e}");
+            }
+        }
+        if let Some(msg) = cli_action.status_message {
+            self.set_status(&msg);
+        }
+    }
+
+    pub fn render_trim_editor_modal(&mut self, ctx: &egui::Context) {
+        let Some(mut state) = self.trim_editor_modal.take() else {
+            return;
+        };
+
+        let is_active_track = self
+            .player
+            .current_track()
+            .is_some_and(|t| t.id == state.track.id);
+        let current_pos_ms = if is_active_track {
+            self.player.engine.position().as_millis() as u64
+        } else {
+            0
+        };
+        let duration_ms = state.track.effective_duration_ms();
+        let end_hint = if duration_ms > 0 {
+            crate::library::model::format_timecode_ms(duration_ms)
+        } else {
+            "mm:ss.s".to_string()
+        };
+
+        let mut close_modal = false;
+        let mut save_bounds: Option<(Option<u64>, Option<u64>)> = None;
+
+        let (inner_res, outside_closed) = render_modal_shell(
+            ctx,
+            "trim_editor_modal_area",
+            &self.theme,
+            state.opened_frame,
+            430.0,
+            255.0,
+            |ui, palette| {
+                ui.spacing_mut().item_spacing = vec2(0.0, 10.0);
+                let mut do_cancel = false;
+                let mut do_save = false;
+                let mut do_clear = false;
+
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
+                    render_icon(ui, Icon::Sliders, 18.0_f32, palette.accent);
+                    ui.label(
+                        RichText::new("Trim Intro / Outro")
+                            .size(16.0_f32)
+                            .strong()
+                            .color(palette.text_primary),
+                    );
+                });
+
+                ui.label(
+                    RichText::new(format!(
+                        "{} — {} ({})",
+                        state.track.display_title(),
+                        state.track.display_artist(),
+                        state.track.formatted_duration()
+                    ))
+                    .size(11.5_f32)
+                    .color(palette.text_secondary),
+                );
+
+                ui.add_space(2.0);
+
+                let cur_label = crate::library::model::format_timecode_ms(current_pos_ms);
+
+                // Start Trim Row
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
+                    ui.allocate_ui_with_layout(
+                        vec2(82.0, 26.0),
+                        Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.label(
+                                RichText::new("Intro Start")
+                                    .size(12.0_f32)
+                                    .color(palette.text_secondary),
+                            );
+                        },
+                    );
+                    ui.add_sized(
+                        [130.0, 26.0],
+                        egui::TextEdit::singleline(&mut state.start_text)
+                            .hint_text("00:00.0")
+                            .font(egui::FontId::monospace(12.0_f32)),
+                    );
+                    ui.add_enabled_ui(is_active_track, |ui| {
+                        let btn = egui::Button::new(
+                            RichText::new("Set = Current")
+                                .size(11.0_f32)
+                                .color(palette.text_primary),
+                        )
+                        .fill(palette.bg_card_hover)
+                        .stroke(Stroke::new(1.0_f32, palette.seam))
+                        .rounding(Rounding::same(5.0_f32));
+                        if ui
+                            .add(btn)
+                            .on_hover_text(format!("Use current playback time ({cur_label})"))
+                            .clicked()
+                        {
+                            state.start_text = cur_label.clone();
+                            state.error = None;
+                        }
+                    });
+                });
+
+                // End Trim Row
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
+                    ui.allocate_ui_with_layout(
+                        vec2(82.0, 26.0),
+                        Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.label(
+                                RichText::new("Outro End")
+                                    .size(12.0_f32)
+                                    .color(palette.text_secondary),
+                            );
+                        },
+                    );
+                    ui.add_sized(
+                        [130.0, 26.0],
+                        egui::TextEdit::singleline(&mut state.end_text)
+                            .hint_text(&end_hint)
+                            .font(egui::FontId::monospace(12.0_f32)),
+                    );
+                    ui.add_enabled_ui(is_active_track, |ui| {
+                        let btn = egui::Button::new(
+                            RichText::new("Set = Current")
+                                .size(11.0_f32)
+                                .color(palette.text_primary),
+                        )
+                        .fill(palette.bg_card_hover)
+                        .stroke(Stroke::new(1.0_f32, palette.seam))
+                        .rounding(Rounding::same(5.0_f32));
+                        if ui
+                            .add(btn)
+                            .on_hover_text(format!("Use current playback time ({cur_label})"))
+                            .clicked()
+                        {
+                            state.end_text = cur_label.clone();
+                            state.error = None;
+                        }
+                    });
+                });
+
+                if let Some(ref err) = state.error {
+                    ui.label(
+                        RichText::new(err)
+                            .size(11.5_f32)
+                            .color(Color32::from_rgb(240, 110, 118)),
+                    );
+                }
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
+                    let clr_btn = egui::Button::new(
+                        RichText::new("Clear Trim")
+                            .size(12.0_f32)
+                            .color(palette.text_secondary),
+                    )
+                    .fill(Color32::TRANSPARENT)
+                    .stroke(Stroke::new(1.0_f32, palette.seam))
+                    .rounding(Rounding::same(6.0_f32));
+                    if ui.add_sized([92.0, 30.0], clr_btn).clicked() {
+                        do_clear = true;
+                    }
+
+                    ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                        let save_fg = crate::ui::theme::contrast_text_for(palette.accent);
+                        let save_btn = egui::Button::new(
+                            RichText::new("Save")
+                                .size(12.5_f32)
+                                .strong()
+                                .color(save_fg),
+                        )
+                        .fill(palette.accent)
+                        .stroke(Stroke::NONE)
+                        .rounding(Rounding::same(6.0_f32));
+                        if ui.add_sized([82.0, 30.0], save_btn).clicked() {
+                            do_save = true;
+                        }
+
+                        let cancel_btn = egui::Button::new(
+                            RichText::new("Cancel")
+                                .size(12.5_f32)
+                                .color(palette.text_secondary),
+                        )
+                        .fill(palette.bg_card_hover)
+                        .stroke(Stroke::new(1.0_f32, palette.seam))
+                        .rounding(Rounding::same(6.0_f32));
+                        if ui.add_sized([82.0, 30.0], cancel_btn).clicked() {
+                            do_cancel = true;
+                        }
+                    });
+                });
+
+                (do_cancel, do_save, do_clear)
+            },
+        );
+
+        if outside_closed {
+            close_modal = true;
+        }
+        if let Some((do_cancel, do_save, do_clear)) = inner_res {
+            if do_cancel {
+                close_modal = true;
+            } else if do_clear {
+                save_bounds = Some((None, None));
+            } else if do_save {
+                let parsed_start = crate::library::model::parse_timecode_ms(&state.start_text);
+                let parsed_end = crate::library::model::parse_timecode_ms(&state.end_text);
+                match (parsed_start, parsed_end) {
+                    (Ok(s), Ok(e)) => {
+                        match crate::library::db::validate_trim_bounds(s, e, duration_ms) {
+                            Ok(valid) => save_bounds = Some(valid),
+                            Err(msg) => state.error = Some(msg),
+                        }
+                    }
+                    (Err(msg), _) | (_, Err(msg)) => {
+                        state.error = Some(msg);
+                    }
+                }
+            }
+        }
+
+        if close_modal {
+            return;
+        }
+
+        if let Some((norm_s, norm_e)) = save_bounds {
+            if let Err(e) = self.db.update_track_trim(state.track.id, norm_s, norm_e) {
+                state.error = Some(format!("Failed to save trim: {e}"));
+                self.trim_editor_modal = Some(state);
+            } else {
+                self.apply_track_trim_to_state(state.track.id, norm_s, norm_e);
+                let msg = if norm_s.is_none() && norm_e.is_none() {
+                    format!("Cleared trim for '{}'", state.track.display_title())
+                } else {
+                    format!("Saved trim for '{}'", state.track.display_title())
+                };
+                self.set_status(&msg);
+                ctx.request_repaint();
+            }
+        } else {
+            self.trim_editor_modal = Some(state);
         }
     }
 
@@ -1284,7 +2920,7 @@ impl EclipseApp {
         // Ignore dismissal inputs on the same frame the modal was opened (e.g. the context-menu click).
         let allow_dismiss = self
             .pending_delete_opened_frame
-            .map_or(true, |opened_frame| ctx.cumulative_pass_nr() > opened_frame);
+            .is_none_or(|opened_frame| ctx.cumulative_pass_nr() > opened_frame);
 
         let screen_rect = ctx.screen_rect();
         let palette = self.theme.bento_palette();
@@ -1493,9 +3129,12 @@ impl EclipseApp {
         } else if action_recycle_bin {
             let track_id = track.id;
             let title = track.display_title().to_string();
-            // Release file handle if currently playing
+            // Release file handle if currently playing or gapless-prequeued
+            let target_path = std::path::Path::new(&track.path);
             if self.player.current_track().is_some_and(|t| t.id == track_id) {
                 self.player.engine.stop();
+            } else if self.player.engine.is_path_open(target_path) {
+                self.player.engine.flush_prequeue();
             }
 
             match crate::ui::file_ops::move_to_recycle_bin(std::path::Path::new(&track.path)) {
@@ -1691,7 +3330,7 @@ impl EclipseApp {
                                             RichText::new(primary_label)
                                                 .size(12.5_f32)
                                                 .strong()
-                                                .color(Color32::from_rgb(16, 18, 22)),
+                                                .color(crate::ui::theme::contrast_text_for(palette.accent)),
                                         )
                                         .fill(palette.accent)
                                         .stroke(Stroke::NONE)
@@ -1801,7 +3440,7 @@ impl EclipseApp {
                                             RichText::new("Install & Restart")
                                                 .size(12.5_f32)
                                                 .strong()
-                                                .color(Color32::from_rgb(16, 18, 22)),
+                                                .color(crate::ui::theme::contrast_text_for(palette.accent)),
                                         )
                                         .fill(palette.accent)
                                         .stroke(Stroke::NONE)
@@ -1851,7 +3490,7 @@ impl EclipseApp {
                                             RichText::new("Retry")
                                                 .size(12.5_f32)
                                                 .strong()
-                                                .color(Color32::from_rgb(16, 18, 22)),
+                                                .color(crate::ui::theme::contrast_text_for(palette.accent)),
                                         )
                                         .fill(palette.accent)
                                         .stroke(Stroke::NONE)
@@ -1934,10 +3573,12 @@ impl EclipseApp {
             self.is_exiting = true;
             self.on_exit(None);
             self.db.checkpoint();
-            self.tray_manager = None;
-            self.library_watcher = None;
             match self.updater.apply_and_restart() {
-                Ok(()) => std::process::exit(0),
+                Ok(()) => {
+                    self.tray_manager = None;
+                    self.library_watcher = None;
+                    std::process::exit(0);
+                }
                 Err(err) => {
                     self.allow_exit = false;
                     self.is_exiting = false;
@@ -2174,6 +3815,7 @@ impl App for EclipseApp {
             self.pending_delete_track.is_some()
                 || self.tag_editor_modal.is_some()
                 || self.playlist_editor_modal.is_some()
+                || self.trim_editor_modal.is_some()
                 || self.updater.show_modal,
         );
         apply_bento_visuals(ctx, &palette);
@@ -2194,21 +3836,31 @@ impl App for EclipseApp {
             self.cli_wallpaper.sync(ctx, None);
         }
 
+        // Apply auto-fullscreen once on first frame if app booted directly into CLI Mode
+        if !self.cli_fullscreen_applied_on_start {
+            self.cli_fullscreen_applied_on_start = true;
+            if self.cli_mode_active && self.theme.supports_cli_mode {
+                self.cli_prev_fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+            }
+        }
+
         if self.theme.supports_cli_mode {
             if !self.cli_mode_active
                 && !self.is_cinematic_fullscreen
                 && self.pending_delete_track.is_none()
                 && self.tag_editor_modal.is_none()
                 && self.playlist_editor_modal.is_none()
+                && self.trim_editor_modal.is_none()
                 && !self.updater.show_modal
                 && !crate::ui::views::settings::is_capturing_shortcut(ctx)
                 && !ctx.wants_keyboard_input()
                 && ctx.input(|i| i.key_pressed(egui::Key::Escape))
             {
-                self.cli_mode_active = true;
+                self.set_cli_mode_active(ctx, true);
             }
-        } else {
-            self.cli_mode_active = false;
+        } else if self.cli_mode_active {
+            self.set_cli_mode_active(ctx, false);
         }
 
         // Live filesystem change monitoring: prune missing and incrementally index new/modified files
@@ -2436,6 +4088,7 @@ impl App for EclipseApp {
                     self.player.next();
                 } else {
                     let _ = self.db.increment_play_count(curr_id);
+                    self.tab_tracks_cache.invalidate();
                     if let Ok(history) = self.db.get_recent_history(10) {
                         self.recent_history = history;
                     }
@@ -2443,10 +4096,15 @@ impl App for EclipseApp {
             }
         }
 
+        if self.current_tab != NavTab::Settings || self.cli_mode_active {
+            crate::ui::views::settings::clear_shortcut_capture_state(ctx);
+        }
+
         // Keyboard shortcuts listener
         let suppress_global = self.pending_delete_track.is_some()
             || self.tag_editor_modal.is_some()
             || self.playlist_editor_modal.is_some()
+            || self.trim_editor_modal.is_some()
             || self.updater.show_modal
             || crate::ui::views::settings::is_capturing_shortcut(ctx);
         let shortcut = shortcuts::handle_shortcuts(
@@ -2474,8 +4132,13 @@ impl App for EclipseApp {
             let _ = self.cfg.save();
         }
         if shortcut.toggle_fullscreen {
-            self.is_cinematic_fullscreen = !self.is_cinematic_fullscreen;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.is_cinematic_fullscreen));
+            if self.cli_mode_active && self.theme.supports_cli_mode {
+                let cur_fs = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!cur_fs));
+            } else {
+                self.is_cinematic_fullscreen = !self.is_cinematic_fullscreen;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.is_cinematic_fullscreen));
+            }
         }
         if shortcut.toggle_lyrics {
             if self.cli_mode_active && self.theme.supports_cli_mode {
@@ -2492,7 +4155,8 @@ impl App for EclipseApp {
             let _ = self.cfg.save();
         }
         if shortcut.toggle_cli_mode && self.theme.supports_cli_mode {
-            self.cli_mode_active = !self.cli_mode_active;
+            let next_active = !self.cli_mode_active;
+            self.set_cli_mode_active(ctx, next_active);
         }
 
         // Escape exits Cinematic Fullscreen
@@ -2591,11 +4255,15 @@ impl App for EclipseApp {
             std::process::exit(0);
         }
 
-        // Display toast when audio engine encounters a seek error
+        // Display toast when audio engine encounters a seek error or output fallback/disconnect notice
         if let Some(err) = self.player.engine.last_seek_error() {
             self.set_status(&format!("Seek error: {}", err));
             self.player.engine.clear_seek_error();
         }
+        if let Some(notice) = self.player.engine.take_output_notice() {
+            self.set_status(&notice);
+        }
+        self.sync_exclusive_config_from_engine();
 
         // Check if background scanning finished
         if let Ok((total, updated)) = self.scan_rx.try_recv() {
@@ -2606,17 +4274,6 @@ impl App for EclipseApp {
             let _ = self.db.prune_missing_local_tracks(&music_roots);
             self.reload_data();
             self.set_status(&format!("Scan finished: {} files found, {} updated", total, updated));
-        }
-
-        // Auto-navigate to Songs view if user presses Enter on a global search from other views
-        if !self.search_query.trim().is_empty()
-            && ctx.input(|i| i.key_pressed(egui::Key::Enter))
-            && self.current_tab != NavTab::Songs
-            && self.current_tab != NavTab::Albums
-            && self.current_tab != NavTab::Artists
-            && self.current_tab != NavTab::Genres
-        {
-            self.navigate_to(NavTab::Songs);
         }
 
         let mut on_scan = false;
@@ -2631,7 +4288,6 @@ impl App for EclipseApp {
         let mut on_edit_playlist = None;
         let mut on_delete_playlist = None;
         let mut on_refresh_library = false;
-        let toggle_now_playing = false;
         let mut on_navigate = None;
         let mut on_close = false;
         let mut on_enter_fullscreen = false;
@@ -2698,7 +4354,7 @@ impl App for EclipseApp {
                         }
                         let update_badge = self.updater.badge_label();
                         let mut on_open_update = false;
-                        titlebar::render_titlebar(
+                        let search_submitted = titlebar::render_titlebar(
                             ui,
                             &self.theme,
                             &mut self.search_query,
@@ -2717,6 +4373,16 @@ impl App for EclipseApp {
                             self.theme.supports_cli_mode,
                             &mut on_cli_back,
                         );
+                        if search_submitted
+                            && !suppress_global
+                            && !self.search_query.trim().is_empty()
+                            && !matches!(
+                                self.current_tab,
+                                NavTab::Songs | NavTab::Albums | NavTab::Artists | NavTab::Genres
+                            )
+                        {
+                            self.navigate_to(NavTab::Songs);
+                        }
                         if on_open_update {
                             self.updater.show_modal = true;
                             self.updater.modal_opened_frame = Some(ctx.cumulative_pass_nr());
@@ -2788,6 +4454,10 @@ impl App for EclipseApp {
 
             if is_cli_mode {
                 let mut cli_action = cli_mode::CliModeAction::default();
+                let tracks_rev = self.tab_tracks_cache.rev();
+                self.cli_state
+                    .sync_completion_sources(tracks_rev, &self.tracks, &self.playlists);
+
                 let cli_resp = ui.allocate_ui_with_layout(
                     vec2(ui.available_width(), workspace_height),
                     Layout::top_down(egui::Align::Min),
@@ -2805,8 +4475,8 @@ impl App for EclipseApp {
                         );
                     },
                 );
-                // Keep the frameless window draggable / maximizable from the top edge without a visible bar
-                if !resize_state.resize_claimed_pointer {
+                // Keep the frameless window draggable / maximizable from the top edge when windowed
+                if !is_fullscreen && !resize_state.resize_claimed_pointer {
                     let canvas_rect = cli_resp.response.rect;
                     let drag_rect = Rect::from_min_size(
                         canvas_rect.min,
@@ -2824,248 +4494,7 @@ impl App for EclipseApp {
                         ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
                     }
                 }
-                if cli_action.exit_cli {
-                    self.cli_mode_active = false;
-                }
-                if cli_action.open_theme_settings {
-                    self.cli_mode_active = false;
-                    self.navigate_to(NavTab::Settings);
-                }
-                if let Some(theme_name) = cli_action.switch_theme {
-                    self.cfg.set_theme(theme_name);
-                    on_theme_changed = true;
-                }
-                if let Some(q) = cli_action.search_query {
-                    self.search_query = q;
-                    self.navigate_to(NavTab::Songs);
-                    self.cli_mode_active = false;
-                }
-                if let Some(secs) = cli_action.seek_to_secs {
-                    seek_to(&mut self.player, Some(&self.stream_controller), secs);
-                }
-                if let Some(query) = cli_action.play_song_query {
-                    if let Some(matched) = cli_mode::find_best_track_match(&self.tracks, &query).cloned() {
-                        let start_idx = self.tracks.iter().position(|t| t.id == matched.id).unwrap_or(0);
-                        self.player.load_queue(self.tracks.clone(), start_idx);
-                        self.cli_state.set_output_text(format!(
-                            "Playing: {} - {}",
-                            matched.display_title(),
-                            matched.display_artist()
-                        ));
-                    } else {
-                        self.cli_state
-                            .set_output_text(format!("No track matching '{query}'"));
-                    }
-                }
-                if cli_action.list_playlists {
-                    if self.playlists.is_empty() {
-                        self.cli_state.set_output_text("No playlists found.");
-                    } else {
-                        let rows = self
-                            .playlists
-                            .iter()
-                            .enumerate()
-                            .map(|(i, pl)| cli_mode::CliOutputRow {
-                                label: format!("{}. {} ({} tracks)", i + 1, pl.name, pl.track_count),
-                                kind: cli_mode::CliOutputRowKind::Playlist {
-                                    index_1_based: i + 1,
-                                },
-                            })
-                            .collect();
-                        self.cli_state.set_output_panel(
-                            format!("Playlists ({}) - click or type 'playlist <num|name>'", self.playlists.len()),
-                            rows,
-                        );
-                    }
-                }
-                if let Some(arg) = cli_action.play_playlist_arg {
-                    if let Some((_, pl)) = cli_mode::find_best_playlist_match(&self.playlists, &arg).map(|(i, p)| (i, p.clone())) {
-                        match self.db.get_playlist_tracks(pl.id) {
-                            Ok(pl_tracks) if !pl_tracks.is_empty() => {
-                                let count = pl_tracks.len();
-                                self.player.load_queue_with_context(
-                                    Some(pl.id.to_string()),
-                                    pl_tracks,
-                                    0,
-                                );
-                                self.cli_state.set_output_text(format!(
-                                    "Playing playlist '{}' ({count} tracks)",
-                                    pl.name
-                                ));
-                            }
-                            Ok(_) => {
-                                self.cli_state
-                                    .set_output_text(format!("Playlist '{}' is empty.", pl.name));
-                            }
-                            Err(e) => {
-                                self.cli_state
-                                    .set_output_text(format!("Failed to load playlist '{}': {e}", pl.name));
-                            }
-                        }
-                    } else {
-                        self.cli_state
-                            .set_output_text(format!("No playlist matching '{arg}'"));
-                    }
-                }
-                if let Some(query) = cli_action.queue_add_query {
-                    if let Some(matched) = cli_mode::find_best_track_match(&self.tracks, &query).cloned() {
-                        let label = format!("{} - {}", matched.display_title(), matched.display_artist());
-                        self.player.enqueue_track(matched, false);
-                        self.cli_state.set_output_text(format!("Queued: {label}"));
-                    } else {
-                        self.cli_state
-                            .set_output_text(format!("No track matching '{query}'"));
-                    }
-                }
-                if cli_action.queue_clear {
-                    self.player.clear_user_queue();
-                    self.cli_state.set_output_text("Cleared upcoming user queue");
-                }
-                if let Some(num) = cli_action.queue_jump {
-                    if let Some(title) = self.player.jump_to_upcoming(num) {
-                        self.cli_state
-                            .set_output_text(format!("Jumped to #{num}: {title}"));
-                    } else {
-                        self.cli_state
-                            .set_output_text(format!("Queue slot #{num} is out of range"));
-                    }
-                }
-                if cli_action.show_queue {
-                    let mut rows = Vec::new();
-                    if let Some(curr) = self.player.current_track() {
-                        rows.push(cli_mode::CliOutputRow {
-                            label: format!("NOW: {} - {}", curr.display_title(), curr.display_artist()),
-                            kind: cli_mode::CliOutputRowKind::QueueTrack {
-                                upcoming_1_based: None,
-                            },
-                        });
-                    }
-                    let upcoming = self.player.peek_upcoming_tracks(10);
-                    for (i, t) in upcoming.iter().enumerate() {
-                        rows.push(cli_mode::CliOutputRow {
-                            label: format!("{}. {} - {}", i + 1, t.display_title(), t.display_artist()),
-                            kind: cli_mode::CliOutputRowKind::QueueTrack {
-                                upcoming_1_based: Some(i + 1),
-                            },
-                        });
-                    }
-                    if rows.is_empty() {
-                        self.cli_state.set_output_text("Queue is empty.");
-                    } else {
-                        self.cli_state.set_output_panel(
-                            "Queue (click or type 'queue <num>')",
-                            rows,
-                        );
-                    }
-                }
-                if cli_action.wallpaper_off {
-                    self.cfg.appearance.cli_wallpaper_enabled = false;
-                    if let Err(e) = self.cfg.save() {
-                        eprintln!("[WARN] Failed to save config: {e}");
-                    }
-                    self.cli_wallpaper.sync(ctx, None);
-                    self.cli_state.set_output_text("CLI wallpaper disabled");
-                }
-                if cli_action.overlay_reset {
-                    self.cfg.appearance.overlay_anchor = crate::config::OverlayAnchor::BottomRight;
-                    self.cfg.appearance.overlay_pos_x = None;
-                    self.cfg.appearance.overlay_pos_y = None;
-                    self.cfg.appearance.overlay_scale = 1.0;
-                    if let Err(e) = self.cfg.save() {
-                        eprintln!("[WARN] Failed to save config: {e}");
-                    }
-                    self.cli_state
-                        .set_output_text("Overlay position & scale reset to default");
-                }
-                if let Some(dim) = cli_action.wallpaper_dim {
-                    self.cfg.appearance.cli_wallpaper_dim = dim.clamp(0.0, 0.90);
-                    if let Err(e) = self.cfg.save() {
-                        eprintln!("[WARN] Failed to save config: {e}");
-                    }
-                    self.cli_state.set_output_text(format!(
-                        "CLI wallpaper dim set to {:.0}%",
-                        self.cfg.appearance.cli_wallpaper_dim * 100.0
-                    ));
-                }
-                if cli_action.offset_show {
-                    let track_ms = self.player.lyrics_offset_ms;
-                    let global_ms = self.cfg.lyrics.global_lyrics_offset_ms;
-                    let file_ms = self
-                        .player
-                        .synced_lyrics
-                        .as_ref()
-                        .map(|s| s.default_offset_ms)
-                        .unwrap_or(0);
-                    self.cli_state.set_output_text(format!(
-                        "Lyrics offset -> track: {:+}ms | global: {:+}ms | lrc: {:+}ms | total: {:+}ms",
-                        track_ms,
-                        global_ms,
-                        file_ms,
-                        track_ms + global_ms + file_ms
-                    ));
-                }
-                if let Some(ms) = cli_action.offset_track_ms {
-                    self.player.set_lyrics_offset_ms(ms);
-                    self.cli_state
-                        .set_output_text(format!("Track lyrics offset set to {:+}ms", ms));
-                }
-                if let Some(ms) = cli_action.offset_global_ms {
-                    self.cfg.lyrics.global_lyrics_offset_ms = ms.clamp(-5_000, 5_000);
-                    self.player.apply_lyrics_settings(&self.cfg.lyrics);
-                    if let Err(e) = self.cfg.save() {
-                        eprintln!("[WARN] Failed to save config: {e}");
-                    }
-                    self.cli_state.set_output_text(format!(
-                        "Global lyrics offset set to {:+}ms",
-                        self.cfg.lyrics.global_lyrics_offset_ms
-                    ));
-                }
-                let mut reapply_colors = cli_action.colors_changed;
-                if let Some(rgb) = cli_action.color_accent {
-                    self.cfg.appearance.terminal_colors.accent = Some(rgb);
-                    reapply_colors = true;
-                    self.cli_state.set_output_text(format!(
-                        "Terminal accent set to #{:02X}{:02X}{:02X}",
-                        rgb[0], rgb[1], rgb[2]
-                    ));
-                }
-                if let Some(rgb) = cli_action.color_bg {
-                    self.cfg.appearance.terminal_colors.canvas_bg = Some(rgb);
-                    reapply_colors = true;
-                    self.cli_state.set_output_text(format!(
-                        "Terminal canvas set to #{:02X}{:02X}{:02X}",
-                        rgb[0], rgb[1], rgb[2]
-                    ));
-                }
-                if let Some(rgb) = cli_action.color_lyrics {
-                    self.cfg.lyrics.lyrics_colors.active_color = Some(rgb);
-                    reapply_colors = true;
-                    self.cli_state.set_output_text(format!(
-                        "Active lyrics color set to #{:02X}{:02X}{:02X}",
-                        rgb[0], rgb[1], rgb[2]
-                    ));
-                }
-                if cli_action.color_reset {
-                    self.cfg.appearance.terminal_colors = Default::default();
-                    self.cfg.lyrics.lyrics_colors = Default::default();
-                    reapply_colors = true;
-                    self.cli_state
-                        .set_output_text("Reset terminal & lyrics colors to theme preset defaults");
-                }
-                if reapply_colors {
-                    self.theme = resolve_active_theme(&self.cfg, &self.custom_themes);
-                }
-                if cli_action.config_changed {
-                    self.player.apply_lyrics_settings(&self.cfg.lyrics);
-                }
-                if reapply_colors || cli_action.config_changed {
-                    if let Err(e) = self.cfg.save() {
-                        eprintln!("[WARN] Failed to save config: {e}");
-                    }
-                }
-                if let Some(msg) = cli_action.status_message {
-                    self.set_status(&msg);
-                }
+                self.handle_cli_action(ctx, cli_action, &mut on_theme_changed);
             } else {
             ui.allocate_ui_with_layout(
                 vec2(ui.available_width(), workspace_height),
@@ -3185,25 +4614,41 @@ impl App for EclipseApp {
                                     );
                                 }
                                 NavTab::Albums => {
-                                    render_albums(
+                                    if render_albums(
                                         ui,
                                         &self.tracks,
+                                        &self.playlists,
                                         &self.search_query,
                                         &mut self.albums_state,
+                                        &mut self.cfg.library.albums_filter,
+                                        &mut self.cfg.library.albums_sort,
                                         &mut self.player,
                                         &self.theme,
                                         &mut self.art_manager,
-                                    );
+                                    ) {
+                                        if let Err(e) = self.cfg.save() {
+                                            eprintln!("[WARN] Failed to save album view config: {e}");
+                                        }
+                                    }
                                 }
                                 NavTab::Artists => {
-                                    render_artists(
+                                    let tracks_rev = self.tab_tracks_cache.rev();
+                                    if render_artists(
                                         ui,
                                         &self.tracks,
+                                        tracks_rev,
                                         &self.search_query,
                                         &mut self.artists_state,
+                                        &mut self.cfg.library.artists_filter,
+                                        &mut self.cfg.library.artists_sort,
                                         &mut self.player,
                                         &self.theme,
-                                    );
+                                        &mut self.art_manager,
+                                    ) {
+                                        if let Err(e) = self.cfg.save() {
+                                            eprintln!("[WARN] Failed to save artist view config: {e}");
+                                        }
+                                    }
                                 }
                                 NavTab::Genres => {
                                     render_genres(
@@ -3230,7 +4675,7 @@ impl App for EclipseApp {
                                     );
                                 }
                                 NavTab::RecentlyPlayed => {
-                                    let list = self.db.get_smart_recently_played(50).unwrap_or_else(|_| self.recent_history.clone());
+                                    let list = self.get_cached_tab_tracks(NavTab::RecentlyPlayed, None);
                                     render_songs_view(
                                         ui,
                                         "Recently Played",
@@ -3247,12 +4692,7 @@ impl App for EclipseApp {
                                     );
                                 }
                                 NavTab::MostPlayed => {
-                                    let list = self.db.get_smart_most_played(50).unwrap_or_else(|_| {
-                                        let mut s = self.tracks.clone();
-                                        s.retain(|t| t.play_count > 0);
-                                        s.sort_by_key(|a| std::cmp::Reverse(a.play_count));
-                                        s
-                                    });
+                                    let list = self.get_cached_tab_tracks(NavTab::MostPlayed, None);
                                     render_songs_view(
                                         ui,
                                         "Most Played",
@@ -3286,7 +4726,7 @@ impl App for EclipseApp {
                                     );
                                 }
                                 NavTab::Favorites => {
-                                    let list: Vec<Track> = self.tracks.iter().filter(|t| t.favorite).cloned().collect();
+                                    let list = self.get_cached_tab_tracks(NavTab::Favorites, None);
                                     render_songs_view(
                                         ui,
                                         "Favorites",
@@ -3303,9 +4743,7 @@ impl App for EclipseApp {
                                     );
                                 }
                                 NavTab::NeverPlayed => {
-                                    let list = self.db.get_smart_never_played(100).unwrap_or_else(|_| {
-                                        self.tracks.iter().filter(|t| t.play_count == 0).cloned().collect()
-                                    });
+                                    let list = self.get_cached_tab_tracks(NavTab::NeverPlayed, None);
                                     render_songs_view(
                                         ui,
                                         "Never Played",
@@ -3322,13 +4760,7 @@ impl App for EclipseApp {
                                     );
                                 }
                                 NavTab::RandomDiscovery => {
-                                    let list = self.db.get_smart_random_discovery(50).unwrap_or_else(|_| {
-                                        let mut s = self.tracks.clone();
-                                        let mut rng = rand::thread_rng();
-                                        s.shuffle(&mut rng);
-                                        s.truncate(50);
-                                        s
-                                    });
+                                    let list = self.get_cached_tab_tracks(NavTab::RandomDiscovery, None);
                                     render_songs_view(
                                         ui,
                                         "Random Discovery",
@@ -3349,11 +4781,8 @@ impl App for EclipseApp {
                                         self.playlists_state.selected_playlist_id = Some(self.playlists[0].id);
                                     }
 
-                                    let playlist_tracks = if let Some(pl_id) = self.playlists_state.selected_playlist_id {
-                                        self.db.get_playlist_tracks(pl_id).unwrap_or_default()
-                                    } else {
-                                        Vec::new()
-                                    };
+                                    let selected_id = self.playlists_state.selected_playlist_id;
+                                    let playlist_tracks = self.get_cached_tab_tracks(NavTab::Playlists, selected_id);
 
                                     render_playlists(
                                         ui,
@@ -3373,7 +4802,7 @@ impl App for EclipseApp {
                                 }
                                 NavTab::Playlist(id) => {
                                     self.playlists_state.selected_playlist_id = Some(id);
-                                    let playlist_tracks = self.db.get_playlist_tracks(id).unwrap_or_default();
+                                    let playlist_tracks = self.get_cached_tab_tracks(NavTab::Playlist(id), Some(id));
                                     let pl = self
                                         .playlists
                                         .iter()
@@ -3404,6 +4833,8 @@ impl App for EclipseApp {
                                     );
                                 }
                                 NavTab::Settings => {
+                                    let old_audio = self.cfg.audio.clone();
+                                    let old_lyrics = self.cfg.lyrics.clone();
                                     let old_compact = self.cfg.appearance.compact_sidebar;
                                     let old_spectrum = self.cfg.appearance.show_spectrum_default;
                                     let old_folders = self.cfg.music_folders.clone();
@@ -3411,6 +4842,7 @@ impl App for EclipseApp {
                                     let old_term_colors = self.cfg.appearance.terminal_colors.clone();
                                     let old_lyric_colors = self.cfg.lyrics.lyrics_colors.clone();
                                     let old_global_offset = self.cfg.lyrics.global_lyrics_offset_ms;
+                                    let out_status = self.player.engine.output_status();
                                     render_settings(
                                         ui,
                                         &mut self.cfg,
@@ -3423,6 +4855,7 @@ impl App for EclipseApp {
                                         Some(&mut self.updater),
                                         &self.custom_themes,
                                         &mut on_reload_themes,
+                                        Some(&out_status),
                                     );
                                     if self.cfg.appearance.terminal_colors != old_term_colors
                                         || self.cfg.lyrics.lyrics_colors != old_lyric_colors
@@ -3450,13 +4883,16 @@ impl App for EclipseApp {
                                         self.stream_controller
                                             .set_write_genre_tags(self.cfg.library.write_genre_tags_to_files);
                                     }
-                                    if !self.cfg.streaming.enable_streaming
-                                        && matches!(self.current_tab, NavTab::Spotify | NavTab::YouTubeMusic)
-                                    {
-                                        self.current_tab = NavTab::Home;
+                                    if self.cfg.audio != old_audio {
+                                        self.player.apply_audio_settings(&self.cfg.audio);
+                                        self.sync_exclusive_config_from_engine();
+                                        if let Some(notice) = self.player.engine.take_output_notice() {
+                                            self.set_status(&notice);
+                                        }
                                     }
-                                    self.player.apply_audio_settings(&self.cfg.audio);
-                                    self.player.apply_lyrics_settings(&self.cfg.lyrics);
+                                    if self.cfg.lyrics != old_lyrics {
+                                        self.player.apply_lyrics_settings(&self.cfg.lyrics);
+                                    }
                                 }
                                 NavTab::Spotify => {
                                     render_spotify_view(
@@ -3587,6 +5023,17 @@ impl App for EclipseApp {
                 BentoPlayerDockAction::OpenFullscreen => {
                     on_enter_fullscreen = true;
                 },
+                BentoPlayerDockAction::SelectOutputDevice(dev) => {
+                    if let Some(notice) = self.apply_and_save_output_device(dev) {
+                        self.set_status(&notice);
+                    }
+                },
+                BentoPlayerDockAction::ToggleExclusiveMode(enabled) => {
+                    let (_, notice) = self.apply_and_save_exclusive(enabled);
+                    if let Some(notice) = notice {
+                        self.set_status(&notice);
+                    }
+                },
             }
         },
     );
@@ -3630,7 +5077,7 @@ impl App for EclipseApp {
         }
 
         if on_cli_back && self.theme.supports_cli_mode {
-            self.cli_mode_active = true;
+            self.set_cli_mode_active(ctx, true);
         }
 
         if on_reload_themes {
@@ -3641,7 +5088,9 @@ impl App for EclipseApp {
 
         if on_theme_changed {
             self.theme = resolve_active_theme(&self.cfg, &self.custom_themes);
-            cli_mode::sync_cli_mode_on_theme_change(&mut self.cli_mode_active, &self.theme);
+            let mut next_cli = self.cli_mode_active;
+            cli_mode::sync_cli_mode_on_theme_change(&mut next_cli, &self.theme);
+            self.set_cli_mode_active(ctx, next_cli);
             let _ = self.cfg.save();
         }
 
@@ -3651,22 +5100,7 @@ impl App for EclipseApp {
         }
 
         if let Some(track_id) = on_toggle_fav {
-            if let Ok(new_fav) = self.db.toggle_favorite(track_id) {
-                // Update in memory tracks
-                if let Some(t) = self.tracks.iter_mut().find(|t| t.id == track_id) {
-                    t.favorite = new_fav;
-                }
-                if let Some(t) = self.recently_added.iter_mut().find(|t| t.id == track_id) {
-                    t.favorite = new_fav;
-                }
-                if self.player.current_track().is_some() {
-                    for q in &mut self.player.queue {
-                        if q.id == track_id {
-                            q.favorite = new_fav;
-                        }
-                    }
-                }
-            }
+            let _ = self.toggle_favorite_for_track(track_id);
         }
 
         if let Some(track) = on_play_track {
@@ -3713,15 +5147,6 @@ impl App for EclipseApp {
             }
         }
 
-        if toggle_now_playing {
-            let target = if self.current_tab == NavTab::NowPlaying {
-                NavTab::Songs
-            } else {
-                NavTab::NowPlaying
-            };
-            self.navigate_to(target);
-        }
-
         // Render Desktop PiP Overlay Viewport Window
         let prev_pip_enabled = self.cfg.pip.enabled;
         if self.cfg.pip.enabled {
@@ -3739,6 +5164,7 @@ impl App for EclipseApp {
             );
             if let Some(track_id) = pip_fav {
                 if let Ok(new_fav) = self.db.toggle_favorite(track_id) {
+                    self.tab_tracks_cache.invalidate();
                     if let Some(t) = self.tracks.iter_mut().find(|t| t.id == track_id) {
                         t.favorite = new_fav;
                     }
@@ -3792,6 +5218,7 @@ impl App for EclipseApp {
                 }
                 TrackContextMenuAction::ToggleFavorite(track_id) => {
                     if let Ok(new_fav) = self.db.toggle_favorite(track_id) {
+                        self.tab_tracks_cache.invalidate();
                         if let Some(t) = self.tracks.iter_mut().find(|t| t.id == track_id) {
                             t.favorite = new_fav;
                         }
@@ -3821,6 +5248,10 @@ impl App for EclipseApp {
                     self.track_context_menu = None;
                     self.open_tag_editor(ctx, track);
                 }
+                TrackContextMenuAction::EditTrim(track) => {
+                    self.track_context_menu = None;
+                    self.open_trim_editor(ctx, track);
+                }
                 TrackContextMenuAction::RequestDelete(track) => {
                     self.track_context_menu = None;
                     self.pending_delete_track = Some(track);
@@ -3843,6 +5274,11 @@ impl App for EclipseApp {
         // Render Playlist Editor Modal (Order::Foreground)
         if self.playlist_editor_modal.is_some() {
             self.render_playlist_editor_modal(ctx);
+        }
+
+        // Render Track Trim Editor Modal (Order::Foreground)
+        if self.trim_editor_modal.is_some() {
+            self.render_trim_editor_modal(ctx);
         }
 
         // Render Software Update Modal (Order::Foreground)
@@ -4066,11 +5502,15 @@ mod tests {
             updater: crate::updater::UpdaterController::new_for_test(),
             custom_themes: Vec::new(),
             cli_mode_active: false,
+            cli_prev_fullscreen: false,
+            cli_fullscreen_applied_on_start: false,
             cli_state: cli_mode::CliModeState::default(),
             overlay_art: cli_mode::OverlayArtState::default(),
             tag_editor_modal: None,
             playlist_editor_modal: None,
+            trim_editor_modal: None,
             cli_wallpaper: cli_mode::WallpaperState::default(),
+            tab_tracks_cache: TabTracksCache::default(),
         };
 
         // Create a temporary valid WAV file so engine.play() successfully initializes playback
@@ -4188,11 +5628,15 @@ mod tests {
             updater: crate::updater::UpdaterController::new_for_test(),
             custom_themes: Vec::new(),
             cli_mode_active: false,
+            cli_prev_fullscreen: false,
+            cli_fullscreen_applied_on_start: false,
             cli_state: cli_mode::CliModeState::default(),
             overlay_art: cli_mode::OverlayArtState::default(),
             tag_editor_modal: None,
             playlist_editor_modal: None,
+            trim_editor_modal: None,
             cli_wallpaper: cli_mode::WallpaperState::default(),
+            tab_tracks_cache: TabTracksCache::default(),
         };
 
         // 1. Initial state: window visible, not hidden in background, allow_exit false
@@ -4286,11 +5730,15 @@ mod tests {
             updater: crate::updater::UpdaterController::new_for_test(),
             custom_themes: Vec::new(),
             cli_mode_active: false,
+            cli_prev_fullscreen: false,
+            cli_fullscreen_applied_on_start: false,
             cli_state: cli_mode::CliModeState::default(),
             overlay_art: cli_mode::OverlayArtState::default(),
             tag_editor_modal: None,
             playlist_editor_modal: None,
+            trim_editor_modal: None,
             cli_wallpaper: cli_mode::WallpaperState::default(),
+            tab_tracks_cache: TabTracksCache::default(),
         };
 
         assert!(!app.is_cinematic_fullscreen);
@@ -4353,11 +5801,15 @@ mod tests {
             updater: crate::updater::UpdaterController::new_for_test(),
             custom_themes: Vec::new(),
             cli_mode_active: false,
+            cli_prev_fullscreen: false,
+            cli_fullscreen_applied_on_start: false,
             cli_state: cli_mode::CliModeState::default(),
             overlay_art: cli_mode::OverlayArtState::default(),
             tag_editor_modal: None,
             playlist_editor_modal: None,
+            trim_editor_modal: None,
             cli_wallpaper: cli_mode::WallpaperState::default(),
+            tab_tracks_cache: TabTracksCache::default(),
         };
 
         // 1. Initial state is non-fullscreen
@@ -4370,6 +5822,41 @@ mod tests {
         // 3. Exit fullscreen
         app.is_cinematic_fullscreen = false;
         assert!(!app.is_cinematic_fullscreen);
+    }
+
+    #[test]
+    fn test_cli_mode_fullscreen_save_and_restore() {
+        let mut cli_active = false;
+        let mut prev_fs = false;
+
+        // Entering CLI from windowed saves false and requests fullscreen(true).
+        let enter_win = transition_cli_mode_fullscreen(&mut cli_active, &mut prev_fs, true, false);
+        assert!(cli_active);
+        assert!(!prev_fs);
+        assert_eq!(enter_win.fullscreen_cmd, Some(true));
+
+        // Re-entering CLI while already active is a no-op.
+        let noop_enter = transition_cli_mode_fullscreen(&mut cli_active, &mut prev_fs, true, true);
+        assert_eq!(noop_enter.fullscreen_cmd, None);
+
+        // Exiting CLI restores the prior windowed state (false).
+        let exit_win = transition_cli_mode_fullscreen(&mut cli_active, &mut prev_fs, false, true);
+        assert!(!cli_active);
+        assert_eq!(exit_win.fullscreen_cmd, Some(false));
+
+        // Re-exiting CLI while already inactive is a no-op.
+        let noop_exit = transition_cli_mode_fullscreen(&mut cli_active, &mut prev_fs, false, false);
+        assert_eq!(noop_exit.fullscreen_cmd, None);
+
+        // Entering CLI when already fullscreen preserves true on exit.
+        let enter_fs = transition_cli_mode_fullscreen(&mut cli_active, &mut prev_fs, true, true);
+        assert!(cli_active);
+        assert!(prev_fs);
+        assert_eq!(enter_fs.fullscreen_cmd, Some(true));
+
+        let exit_fs = transition_cli_mode_fullscreen(&mut cli_active, &mut prev_fs, false, true);
+        assert!(!cli_active);
+        assert_eq!(exit_fs.fullscreen_cmd, Some(true));
     }
 
     #[test]
@@ -4429,11 +5916,15 @@ mod tests {
             updater: crate::updater::UpdaterController::new_for_test(),
             custom_themes: Vec::new(),
             cli_mode_active: false,
+            cli_prev_fullscreen: false,
+            cli_fullscreen_applied_on_start: false,
             cli_state: cli_mode::CliModeState::default(),
             overlay_art: cli_mode::OverlayArtState::default(),
             tag_editor_modal: None,
             playlist_editor_modal: None,
+            trim_editor_modal: None,
             cli_wallpaper: cli_mode::WallpaperState::default(),
+            tab_tracks_cache: TabTracksCache::default(),
         };
 
         // 1. Initial state is None
@@ -4660,6 +6151,7 @@ mod tests {
             has_art: false,
             folder: "C:/music".to_string(),
             added_at: 0.0,
+            ..Default::default()
         }
     }
 
@@ -4672,10 +6164,7 @@ mod tests {
 
         let ghost_path = "C:/non_existent_folder_xyz/ghost_song.mp3";
         let mut track = dummy_test_track(0, ghost_path);
-        let inserted_id = match db.insert_track(&track) {
-            Ok(id) => id,
-            Err(_) => 1,
-        };
+        let inserted_id = db.insert_track(&track).unwrap_or(1);
         track.id = inserted_id;
 
         let mut app = EclipseApp {
@@ -4729,11 +6218,15 @@ mod tests {
             updater: crate::updater::UpdaterController::new_for_test(),
             custom_themes: Vec::new(),
             cli_mode_active: false,
+            cli_prev_fullscreen: false,
+            cli_fullscreen_applied_on_start: false,
             cli_state: cli_mode::CliModeState::default(),
             overlay_art: cli_mode::OverlayArtState::default(),
             tag_editor_modal: None,
             playlist_editor_modal: None,
+            trim_editor_modal: None,
             cli_wallpaper: cli_mode::WallpaperState::default(),
+            tab_tracks_cache: TabTracksCache::default(),
         };
         app.player.queue = vec![track.clone()];
 
@@ -4808,11 +6301,15 @@ mod tests {
             updater: crate::updater::UpdaterController::new_for_test(),
             custom_themes: Vec::new(),
             cli_mode_active: false,
+            cli_prev_fullscreen: false,
+            cli_fullscreen_applied_on_start: false,
             cli_state: cli_mode::CliModeState::default(),
             overlay_art: cli_mode::OverlayArtState::default(),
             tag_editor_modal: None,
             playlist_editor_modal: None,
+            trim_editor_modal: None,
             cli_wallpaper: cli_mode::WallpaperState::default(),
+            tab_tracks_cache: TabTracksCache::default(),
         };
 
         let ctx = egui::Context::default();
@@ -4894,11 +6391,15 @@ mod tests {
             updater: crate::updater::UpdaterController::new_for_test(),
             custom_themes: Vec::new(),
             cli_mode_active: false,
+            cli_prev_fullscreen: false,
+            cli_fullscreen_applied_on_start: false,
             cli_state: cli_mode::CliModeState::default(),
             overlay_art: cli_mode::OverlayArtState::default(),
             tag_editor_modal: None,
             playlist_editor_modal: None,
+            trim_editor_modal: None,
             cli_wallpaper: cli_mode::WallpaperState::default(),
+            tab_tracks_cache: TabTracksCache::default(),
         };
 
         let ctx = egui::Context::default();
@@ -4998,11 +6499,15 @@ mod tests {
             updater: crate::updater::UpdaterController::new_for_test(),
             custom_themes: Vec::new(),
             cli_mode_active: false,
+            cli_prev_fullscreen: false,
+            cli_fullscreen_applied_on_start: false,
             cli_state: cli_mode::CliModeState::default(),
             overlay_art: cli_mode::OverlayArtState::default(),
             tag_editor_modal: None,
             playlist_editor_modal: None,
+            trim_editor_modal: None,
             cli_wallpaper: cli_mode::WallpaperState::default(),
+            tab_tracks_cache: TabTracksCache::default(),
         };
 
         let ctx = egui::Context::default();
@@ -5165,11 +6670,15 @@ mod tests {
             updater: crate::updater::UpdaterController::new_for_test(),
             custom_themes: Vec::new(),
             cli_mode_active: false,
+            cli_prev_fullscreen: false,
+            cli_fullscreen_applied_on_start: false,
             cli_state: cli_mode::CliModeState::default(),
             overlay_art: cli_mode::OverlayArtState::default(),
             tag_editor_modal: None,
             playlist_editor_modal: None,
+            trim_editor_modal: None,
             cli_wallpaper: cli_mode::WallpaperState::default(),
+            tab_tracks_cache: TabTracksCache::default(),
         };
         app.reload_data();
         app.player.queue = app.tracks.clone();
@@ -5206,5 +6715,92 @@ mod tests {
         let mut single_track_failures = 0u32;
         assert!(!should_skip_failed_stream(&mut single_track_failures, false));
         assert_eq!(single_track_failures, 1);
+    }
+
+    #[test]
+    fn test_cli_mode_zero_gap_above_player_dock() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 720.0));
+        let theme = Theme::crimson_terminal();
+        let palette = theme.bento_palette();
+        let mut cfg = AppConfig::default();
+        let mut player = PlayerController::new(&cfg);
+        let mut art_manager = art::AlbumArtManager::with_cache_dir(
+            crate::config::TestTempDir::new("cli_gap").path().to_path_buf(),
+        );
+        let wallpaper = cli_mode::WallpaperState::default();
+        let overlay = cli_mode::OverlayArtState::default();
+        let mut cli_state = cli_mode::CliModeState::default();
+
+        let mut cli_rect_out = egui::Rect::NOTHING;
+        let mut dock_wrapper_rect = egui::Rect::NOTHING;
+
+        let raw_input = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw_input, |ctx| {
+            let central_frame = egui::Frame::none().fill(palette.bg_bar);
+            egui::CentralPanel::default().frame(central_frame).show(ctx, |ui| {
+                ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                let dock_total_height = 75.0;
+                let workspace_height = (ui.available_height() - dock_total_height).max(100.0);
+
+                let cli_resp = ui.allocate_ui_with_layout(
+                    vec2(ui.available_width(), workspace_height),
+                    Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        cli_mode::render_cli_mode(
+                            ui,
+                            &mut player,
+                            None,
+                            &theme,
+                            &mut cfg.appearance,
+                            &mut cfg.lyrics,
+                            &wallpaper,
+                            &overlay,
+                            &mut cli_state,
+                        );
+                    },
+                );
+                cli_rect_out = cli_resp.response.rect;
+
+                let pb_w = ui.available_width();
+                let dock_resp = ui.allocate_ui_with_layout(
+                    vec2(pb_w, 75.0),
+                    Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        render_bento_player_dock(
+                            ui,
+                            &mut player,
+                            None,
+                            &mut art_manager,
+                            &theme,
+                            false,
+                        );
+                    },
+                );
+                dock_wrapper_rect = dock_resp.response.rect;
+            });
+        });
+
+        assert!(
+            (cli_rect_out.max.y - (screen.max.y - 75.0)).abs() < 0.01,
+            "CLI canvas must end at workspace bottom (got {} vs {})",
+            cli_rect_out.max.y,
+            screen.max.y - 75.0
+        );
+        assert!(
+            (cli_rect_out.max.y - dock_wrapper_rect.min.y).abs() < 0.01,
+            "Zero gap between CLI canvas ({}) and player dock ({})",
+            cli_rect_out.max.y,
+            dock_wrapper_rect.min.y
+        );
+        assert!(
+            (dock_wrapper_rect.max.y - screen.max.y).abs() < 0.01,
+            "Player dock bottom ({}) must align flush with screen bottom ({})",
+            dock_wrapper_rect.max.y,
+            screen.max.y
+        );
     }
 }

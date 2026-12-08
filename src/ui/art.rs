@@ -8,17 +8,76 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
 const THUMB_MAX_DIM: u32 = 128;
+const CARD_THUMB_MAX_DIM: u32 = 384;
 const FULL_MAX_DIM: u32 = 512;
 const MAX_THUMB_CACHE_SIZE: usize = 400;
+const MAX_CARD_CACHE_SIZE: usize = 200;
 const MAX_FULL_CACHE_SIZE: usize = 48;
 const MAX_UPLOADS_PER_FRAME: usize = 8;
 const WORKER_COUNT: usize = 3;
 const MAX_QUEUE_LEN: usize = 256;
+const MAX_REMOTE_ART_BYTES: u64 = 10 * 1024 * 1024;
+const ARTIST_PROFILE_MISS_TTL_SECS: u64 = 86_400;
+pub const ARTIST_PROFILE_KEY_PREFIX: &str = "artist_profile:";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArtistAvatarState {
+    Ready,
+    Loading,
+    Missing,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ThumbTier {
+    /// Fast compact thumbnails for Songs table rows, Up Next queue, and sidebar items.
+    Row,
+    /// High-clarity thumbnails for Album & Home grid cards (384x384 CatmullRom, JPEG 92).
+    Card,
+}
+
+impl ThumbTier {
+    pub const fn max_dim(self) -> u32 {
+        match self {
+            ThumbTier::Row => THUMB_MAX_DIM,
+            ThumbTier::Card => CARD_THUMB_MAX_DIM,
+        }
+    }
+
+    pub const fn jpeg_quality(self) -> u8 {
+        match self {
+            ThumbTier::Row => 86,
+            ThumbTier::Card => 92,
+        }
+    }
+
+    const fn filter(self) -> image::imageops::FilterType {
+        match self {
+            ThumbTier::Row => image::imageops::FilterType::Triangle,
+            ThumbTier::Card => image::imageops::FilterType::CatmullRom,
+        }
+    }
+
+    const fn cache_subdir(self) -> &'static str {
+        match self {
+            ThumbTier::Row => "thumbs",
+            ThumbTier::Card => "thumbs_card",
+        }
+    }
+
+    const fn as_art_size(self) -> ArtSize {
+        match self {
+            ThumbTier::Row => ArtSize::Thumb,
+            ThumbTier::Card => ArtSize::Card,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ArtSize {
     Thumb,
+    Card,
     Full,
+    ArtistProfile,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -31,11 +90,13 @@ struct ArtKey {
 struct ArtRequest {
     key: ArtKey,
     fingerprint: u64,
+    generation: u64,
 }
 
 struct ArtResult {
     key: ArtKey,
     fingerprint: u64,
+    generation: u64,
     image: Option<ColorImage>,
 }
 
@@ -146,6 +207,11 @@ impl LifoArtQueue {
         Some(req)
     }
 
+    fn remove_path(&mut self, path: &str) {
+        self.items.retain(|r| r.key.path != path);
+        self.queued.retain(|k| k.path != path);
+    }
+
     fn clear(&mut self) {
         self.items.clear();
         self.queued.clear();
@@ -165,12 +231,20 @@ pub fn stream_art_cache_dir() -> PathBuf {
     dir
 }
 
-fn resize_for_display(dyn_img: image::DynamicImage, max_dim: u32) -> image::DynamicImage {
+fn resize_for_display_with(
+    dyn_img: image::DynamicImage,
+    max_dim: u32,
+    filter: image::imageops::FilterType,
+) -> image::DynamicImage {
     if dyn_img.width() > max_dim || dyn_img.height() > max_dim {
-        dyn_img.resize(max_dim, max_dim, image::imageops::FilterType::Triangle)
+        dyn_img.resize(max_dim, max_dim, filter)
     } else {
         dyn_img
     }
+}
+
+fn resize_for_display(dyn_img: image::DynamicImage, max_dim: u32) -> image::DynamicImage {
+    resize_for_display_with(dyn_img, max_dim, image::imageops::FilterType::Triangle)
 }
 
 /// Decode raw image bytes (PNG, JPEG, WebP) and fast-resize to fit within `max_dim`.
@@ -188,7 +262,8 @@ pub fn decode_image_bytes(bytes: &[u8]) -> Option<ColorImage> {
 }
 
 fn is_remote_or_stream_key(key_path: &str) -> bool {
-    key_path.starts_with("stream:")
+    key_path.starts_with(ARTIST_PROFILE_KEY_PREFIX)
+        || key_path.starts_with("stream:")
         || key_path.starts_with("spotify:")
         || key_path.starts_with("http://")
         || key_path.starts_with("https://")
@@ -224,7 +299,12 @@ fn normalize_key_for_hash(key_path: &str) -> String {
     norm
 }
 
-pub fn thumb_cache_path(cache_dir: &Path, key_path: &str, fingerprint: u64) -> PathBuf {
+pub fn thumb_tier_cache_path(
+    cache_dir: &Path,
+    key_path: &str,
+    fingerprint: u64,
+    tier: ThumbTier,
+) -> PathBuf {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
 
@@ -233,11 +313,55 @@ pub fn thumb_cache_path(cache_dir: &Path, key_path: &str, fingerprint: u64) -> P
     fingerprint.hash(&mut hasher);
     let hash = hasher.finish();
     cache_dir
-        .join("thumbs")
+        .join(tier.cache_subdir())
         .join(format!("{:016x}_{}.jpg", hash, fingerprint))
 }
 
-fn write_thumb_cache(thumb_path: &Path, resized: &image::DynamicImage) {
+pub fn thumb_cache_path(cache_dir: &Path, key_path: &str, fingerprint: u64) -> PathBuf {
+    thumb_tier_cache_path(cache_dir, key_path, fingerprint, ThumbTier::Row)
+}
+
+pub fn artist_profile_key(artist_name: &str) -> String {
+    let norm = crate::library::art_fetcher::normalize_artist_profile_key(artist_name);
+    format!("{ARTIST_PROFILE_KEY_PREFIX}{norm}")
+}
+
+fn artist_profile_hash(artist_name: &str) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    let norm = crate::library::art_fetcher::normalize_artist_profile_key(artist_name);
+    let mut hasher = DefaultHasher::new();
+    norm.hash(&mut hasher);
+    hasher.finish()
+}
+
+pub fn artist_profile_cache_path(cache_dir: &Path, artist_name: &str) -> PathBuf {
+    cache_dir
+        .join("artist_profiles")
+        .join(format!("{:016x}.jpg", artist_profile_hash(artist_name)))
+}
+
+pub fn artist_profile_miss_path(cache_dir: &Path, artist_name: &str) -> PathBuf {
+    cache_dir
+        .join("artist_profiles")
+        .join(format!("{:016x}.miss", artist_profile_hash(artist_name)))
+}
+
+fn is_fresh_miss_marker(miss_path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(miss_path) else {
+        return false;
+    };
+    let Ok(modified) = meta.modified() else {
+        return false;
+    };
+    match modified.elapsed() {
+        Ok(age) => age.as_secs() < ARTIST_PROFILE_MISS_TTL_SECS,
+        Err(_) => true,
+    }
+}
+
+fn write_thumb_cache(thumb_path: &Path, resized: &image::DynamicImage, quality: u8) {
     if let Some(parent) = thumb_path.parent() {
         if std::fs::create_dir_all(parent).is_err() {
             return;
@@ -245,7 +369,7 @@ fn write_thumb_cache(thumb_path: &Path, resized: &image::DynamicImage) {
     }
     let rgb = resized.to_rgb8();
     let mut buf = Vec::new();
-    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 86);
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, quality);
     if encoder
         .encode(
             rgb.as_raw(),
@@ -296,14 +420,14 @@ fn resolve_raw_art_bytes(
             return std::fs::read(path).ok();
         }
         match size {
-            ArtSize::Thumb => extract_artwork_from_file(path).or_else(|| {
+            ArtSize::Thumb | ArtSize::Card => extract_artwork_from_file(path).or_else(|| {
                 if allow_legacy_raw_cache {
                     load_cached_album_art(path)
                 } else {
                     None
                 }
             }),
-            ArtSize::Full => {
+            ArtSize::Full | ArtSize::ArtistProfile => {
                 if allow_legacy_raw_cache {
                     get_or_extract_cover_art(path)
                 } else {
@@ -314,31 +438,101 @@ fn resolve_raw_art_bytes(
     }
 }
 
-fn decode_art_request(
+fn decode_tiered_thumb(
     req: &ArtRequest,
     cache_dir: &Path,
     allow_legacy_raw_cache: bool,
+    tier: ThumbTier,
 ) -> Option<ColorImage> {
     let track_path = &req.key.path;
-    match req.key.size {
-        ArtSize::Thumb => {
-            let thumb_path = thumb_cache_path(cache_dir, track_path, req.fingerprint);
-            if thumb_path.is_file() {
-                if let Ok(bytes) = std::fs::read(&thumb_path) {
-                    if let Some(img) = decode_image_bytes_resized(&bytes, THUMB_MAX_DIM) {
-                        return Some(img);
-                    }
-                }
-                let _ = std::fs::remove_file(&thumb_path);
+    let thumb_path = thumb_tier_cache_path(cache_dir, track_path, req.fingerprint, tier);
+    if thumb_path.is_file() {
+        if let Ok(bytes) = std::fs::read(&thumb_path) {
+            if let Some(img) = decode_image_bytes_resized(&bytes, tier.max_dim()) {
+                return Some(img);
             }
-            let raw = resolve_raw_art_bytes(track_path, ArtSize::Thumb, allow_legacy_raw_cache)?;
+        }
+        let _ = std::fs::remove_file(&thumb_path);
+    }
+    let raw = resolve_raw_art_bytes(track_path, tier.as_art_size(), allow_legacy_raw_cache)?;
+    let dyn_img = image::load_from_memory(&raw).ok()?;
+    let resized = resize_for_display_with(dyn_img, tier.max_dim(), tier.filter());
+    write_thumb_cache(&thumb_path, &resized, tier.jpeg_quality());
+    let rgba = resized.to_rgba8();
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    Some(ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
+}
+
+fn decode_artist_profile(
+    req: &ArtRequest,
+    cache_dir: &Path,
+    allow_online_artist_fetch: bool,
+) -> Option<ColorImage> {
+    let artist_name = req
+        .key
+        .path
+        .strip_prefix(ARTIST_PROFILE_KEY_PREFIX)
+        .unwrap_or(&req.key.path)
+        .trim();
+    if artist_name.is_empty() || artist_name.eq_ignore_ascii_case("unknown artist") {
+        return None;
+    }
+
+    let profile_path = artist_profile_cache_path(cache_dir, artist_name);
+    if profile_path.is_file() {
+        if let Ok(bytes) = std::fs::read(&profile_path) {
+            if let Some(img) = decode_image_bytes_resized(&bytes, ThumbTier::Card.max_dim()) {
+                return Some(img);
+            }
+        }
+        let _ = std::fs::remove_file(&profile_path);
+    }
+
+    let miss_path = artist_profile_miss_path(cache_dir, artist_name);
+    if is_fresh_miss_marker(&miss_path) {
+        return None;
+    }
+
+    if !allow_online_artist_fetch {
+        return None;
+    }
+
+    match crate::library::art_fetcher::fetch_artist_profile_photo(artist_name) {
+        crate::library::art_fetcher::ArtistPhotoLookup::Found(raw) => {
             let dyn_img = image::load_from_memory(&raw).ok()?;
-            let resized = resize_for_display(dyn_img, THUMB_MAX_DIM);
-            write_thumb_cache(&thumb_path, &resized);
+            let resized = resize_for_display_with(
+                dyn_img,
+                ThumbTier::Card.max_dim(),
+                ThumbTier::Card.filter(),
+            );
+            write_thumb_cache(&profile_path, &resized, ThumbTier::Card.jpeg_quality());
+            let _ = std::fs::remove_file(&miss_path);
             let rgba = resized.to_rgba8();
             let size = [rgba.width() as usize, rgba.height() as usize];
             Some(ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
         }
+        crate::library::art_fetcher::ArtistPhotoLookup::NotFound => {
+            if let Some(parent) = miss_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(&miss_path, b"miss");
+            None
+        }
+        crate::library::art_fetcher::ArtistPhotoLookup::TransientError => None,
+    }
+}
+
+fn decode_art_request(
+    req: &ArtRequest,
+    cache_dir: &Path,
+    allow_legacy_raw_cache: bool,
+    allow_online_artist_fetch: bool,
+) -> Option<ColorImage> {
+    let track_path = &req.key.path;
+    match req.key.size {
+        ArtSize::Thumb => decode_tiered_thumb(req, cache_dir, allow_legacy_raw_cache, ThumbTier::Row),
+        ArtSize::Card => decode_tiered_thumb(req, cache_dir, allow_legacy_raw_cache, ThumbTier::Card),
+        ArtSize::ArtistProfile => decode_artist_profile(req, cache_dir, allow_online_artist_fetch),
         ArtSize::Full => {
             let raw = resolve_raw_art_bytes(track_path, ArtSize::Full, allow_legacy_raw_cache)?;
             decode_image_bytes_resized(&raw, FULL_MAX_DIM)
@@ -424,7 +618,11 @@ pub fn resolve_spotify_artwork(path: &str) -> Option<Vec<u8>> {
         .ok()?;
 
     let mut bytes = Vec::new();
-    img_resp.into_reader().read_to_end(&mut bytes).ok()?;
+    img_resp
+        .into_reader()
+        .take(MAX_REMOTE_ART_BYTES)
+        .read_to_end(&mut bytes)
+        .ok()?;
 
     if !bytes.is_empty() {
         let _ = std::fs::write(&cache_file, &bytes);
@@ -432,6 +630,42 @@ pub fn resolve_spotify_artwork(path: &str) -> Option<Vec<u8>> {
     } else {
         None
     }
+}
+
+/// Non-blocking disk-cache lookup for stream/remote artwork (never performs HTTP on the UI thread).
+pub fn read_cached_remote_artwork(key: &str) -> Option<Vec<u8>> {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    let cache_dir = stream_art_cache_dir();
+    let cache_file = if key.starts_with("stream:spotify:") || key.starts_with("spotify:") {
+        let id = key
+            .strip_prefix("stream:spotify:")
+            .or_else(|| key.strip_prefix("spotify:"))
+            .unwrap_or(key);
+        let safe_id: String = id
+            .chars()
+            .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
+            .collect();
+        if safe_id.is_empty() {
+            return None;
+        }
+        cache_dir.join(format!("spotify_{safe_id}.img"))
+    } else if key.starts_with("http://") || key.starts_with("https://") {
+        let mut hasher = DefaultHasher::new();
+        key.hash(&mut hasher);
+        cache_dir.join(format!("remote_{:016x}.img", hasher.finish()))
+    } else {
+        return None;
+    };
+
+    if cache_file.is_file() {
+        let bytes = std::fs::read(&cache_file).ok()?;
+        if !bytes.is_empty() {
+            return Some(bytes);
+        }
+    }
+    None
 }
 
 /// Resolves remote HTTP/HTTPS artwork with disk caching in eclipse_art_cache.
@@ -459,7 +693,10 @@ pub fn resolve_remote_url_artwork(url: &str) -> Option<Vec<u8>> {
         .ok()?;
 
     let mut bytes = Vec::new();
-    resp.into_reader().read_to_end(&mut bytes).ok()?;
+    resp.into_reader()
+        .take(MAX_REMOTE_ART_BYTES)
+        .read_to_end(&mut bytes)
+        .ok()?;
 
     if !bytes.is_empty() {
         let _ = std::fs::write(&cache_file, &bytes);
@@ -471,9 +708,14 @@ pub fn resolve_remote_url_artwork(url: &str) -> Option<Vec<u8>> {
 
 pub struct AlbumArtManager {
     thumb_cache: LruTextureCache,
+    card_cache: LruTextureCache,
+    artist_profile_cache: LruTextureCache,
     full_cache: LruTextureCache,
     in_flight: HashSet<ArtKey>,
     missing: HashMap<ArtKey, u64>,
+    path_generations: HashMap<String, u64>,
+    clear_generation: u64,
+    repaint_ctx_registered: bool,
     cache_dir: PathBuf,
     allow_legacy_raw_cache: bool,
     worker_state: Arc<(Mutex<WorkerShared>, Condvar)>,
@@ -505,14 +747,18 @@ impl Drop for AlbumArtManager {
 
 impl AlbumArtManager {
     pub fn new() -> Self {
-        Self::spawn_with_cache(crate::library::scanner::art_cache_dir(), true)
+        Self::spawn_with_cache(crate::library::scanner::art_cache_dir(), true, true)
     }
 
     pub fn with_cache_dir(cache_dir: PathBuf) -> Self {
-        Self::spawn_with_cache(cache_dir, false)
+        Self::spawn_with_cache(cache_dir, false, false)
     }
 
-    fn spawn_with_cache(cache_dir: PathBuf, allow_legacy_raw_cache: bool) -> Self {
+    fn spawn_with_cache(
+        cache_dir: PathBuf,
+        allow_legacy_raw_cache: bool,
+        allow_online_artist_fetch: bool,
+    ) -> Self {
         let (res_tx, res_rx) = channel::<ArtResult>();
         let worker_state = Arc::new((
             Mutex::new(WorkerShared {
@@ -551,10 +797,16 @@ impl AlbumArtManager {
                             }
                         };
 
-                        let image = decode_art_request(&req, &dir, allow_legacy_raw_cache);
+                        let image = decode_art_request(
+                            &req,
+                            &dir,
+                            allow_legacy_raw_cache,
+                            allow_online_artist_fetch,
+                        );
                         let _ = tx.send(ArtResult {
                             key: req.key,
                             fingerprint: req.fingerprint,
+                            generation: req.generation,
                             image,
                         });
                         if let Ok(guard) = lock.lock() {
@@ -571,9 +823,14 @@ impl AlbumArtManager {
 
         Self {
             thumb_cache: LruTextureCache::new(MAX_THUMB_CACHE_SIZE),
+            card_cache: LruTextureCache::new(MAX_CARD_CACHE_SIZE),
+            artist_profile_cache: LruTextureCache::new(MAX_CARD_CACHE_SIZE),
             full_cache: LruTextureCache::new(MAX_FULL_CACHE_SIZE),
             in_flight: HashSet::new(),
             missing: HashMap::new(),
+            path_generations: HashMap::new(),
+            clear_generation: 0,
+            repaint_ctx_registered: false,
             cache_dir,
             allow_legacy_raw_cache,
             worker_state,
@@ -584,12 +841,11 @@ impl AlbumArtManager {
 
     /// Process completed decodings from background workers in bounded GPU-upload batches.
     pub fn update(&mut self, ctx: &Context) {
-        {
+        if !self.repaint_ctx_registered {
             let (lock, _) = &*self.worker_state;
             if let Ok(mut shared) = lock.lock() {
-                if shared.repaint_ctx.is_none() {
-                    shared.repaint_ctx = Some(ctx.clone());
-                }
+                shared.repaint_ctx = Some(ctx.clone());
+                self.repaint_ctx_registered = true;
             }
         }
 
@@ -603,17 +859,27 @@ impl AlbumArtManager {
             let Ok(res) = self.res_rx.try_recv() else {
                 break;
             };
+            let expected_gen = self.current_generation(&res.key.path);
+            if res.generation != expected_gen {
+                continue;
+            }
             self.in_flight.remove(&res.key);
             if let Some(color_image) = res.image {
                 self.missing.remove(&res.key);
                 let prefix = match res.key.size {
                     ArtSize::Thumb => "thumb",
+                    ArtSize::Card => "card_thumb",
+                    ArtSize::ArtistProfile => "artist_profile",
                     ArtSize::Full => "cover",
                 };
                 let name = format!("{}_{}", prefix, res.key.path);
                 let texture = ctx.load_texture(name, color_image, TextureOptions::LINEAR);
                 match res.key.size {
                     ArtSize::Thumb => self.thumb_cache.insert(res.key.path, texture),
+                    ArtSize::Card => self.card_cache.insert(res.key.path, texture),
+                    ArtSize::ArtistProfile => {
+                        self.artist_profile_cache.insert(res.key.path, texture)
+                    }
                     ArtSize::Full => self.full_cache.insert(res.key.path, texture),
                 }
                 uploaded += 1;
@@ -626,6 +892,13 @@ impl AlbumArtManager {
         if need_repaint {
             ctx.request_repaint();
         }
+    }
+
+    fn current_generation(&self, track_path: &str) -> u64 {
+        self.path_generations
+            .get(track_path)
+            .copied()
+            .unwrap_or(self.clear_generation)
     }
 
     fn current_fingerprint(track_path: &str) -> u64 {
@@ -641,13 +914,11 @@ impl AlbumArtManager {
             path: track_path.to_string(),
             size,
         };
-        let fingerprint = Self::current_fingerprint(track_path);
-        if let Some(&prev_fp) = self.missing.get(&key) {
-            if prev_fp == fingerprint {
-                return;
-            }
-            self.missing.remove(&key);
+        // Short-circuit before calling fs::metadata to avoid per-frame disk stat storms on missing art.
+        if self.missing.contains_key(&key) {
+            return;
         }
+        let generation = self.current_generation(track_path);
 
         let (lock, cv) = &*self.worker_state;
         let mut wake = false;
@@ -658,8 +929,13 @@ impl AlbumArtManager {
             if self.in_flight.contains(&key) {
                 shared.queue.bump_if_queued(&key);
             } else {
+                let fingerprint = Self::current_fingerprint(track_path);
                 self.in_flight.insert(key.clone());
-                if let Some(evicted) = shared.queue.push(ArtRequest { key, fingerprint }) {
+                if let Some(evicted) = shared.queue.push(ArtRequest {
+                    key,
+                    fingerprint,
+                    generation,
+                }) {
                     self.in_flight.remove(&evicted);
                 }
                 wake = true;
@@ -680,11 +956,15 @@ impl AlbumArtManager {
 
         let hit = match size {
             ArtSize::Thumb => self.thumb_cache.contains_key(track_path),
+            ArtSize::Card => self.card_cache.contains_key(track_path),
+            ArtSize::ArtistProfile => self.artist_profile_cache.contains_key(track_path),
             ArtSize::Full => self.full_cache.contains_key(track_path),
         };
         if hit {
             return match size {
                 ArtSize::Thumb => self.thumb_cache.get_and_touch(track_path),
+                ArtSize::Card => self.card_cache.get_and_touch(track_path),
+                ArtSize::ArtistProfile => self.artist_profile_cache.get_and_touch(track_path),
                 ArtSize::Full => self.full_cache.get_and_touch(track_path),
             };
         }
@@ -698,28 +978,94 @@ impl AlbumArtManager {
         self.get_or_load_sized(ctx, track_path, ArtSize::Full)
     }
 
-    /// Retrieve or request a fast 128px thumbnail texture for lists, grids, and track rows.
+    /// Retrieve or request a tiered thumbnail texture (`Row` = 128px, `Card` = 384px CatmullRom).
+    pub fn get_or_load_thumb_tier(
+        &mut self,
+        ctx: &Context,
+        track_path: &str,
+        tier: ThumbTier,
+    ) -> Option<&TextureHandle> {
+        self.get_or_load_sized(ctx, track_path, tier.as_art_size())
+    }
+
+    /// Retrieve or request a fast 128px thumbnail texture for lists, queues, and track rows.
     pub fn get_or_load_thumb(
         &mut self,
         ctx: &Context,
         track_path: &str,
     ) -> Option<&TextureHandle> {
-        self.get_or_load_sized(ctx, track_path, ArtSize::Thumb)
+        self.get_or_load_thumb_tier(ctx, track_path, ThumbTier::Row)
+    }
+
+    /// Prefetch a tiered thumbnail in the background without touching LRU order if already loaded.
+    pub fn prefetch_thumb_tier(&mut self, ctx: &Context, track_path: &str, tier: ThumbTier) {
+        let already_loaded = match tier {
+            ThumbTier::Row => self.thumb_cache.contains_key(track_path),
+            ThumbTier::Card => self.card_cache.contains_key(track_path),
+        };
+        if already_loaded {
+            return;
+        }
+        self.queue_request(ctx, track_path, tier.as_art_size());
     }
 
     /// Prefetch a 128px thumbnail in the background without touching LRU order if already loaded.
     pub fn prefetch_thumb(&mut self, ctx: &Context, track_path: &str) {
-        if self.thumb_cache.contains_key(track_path) {
-            return;
-        }
-        self.queue_request(ctx, track_path, ArtSize::Thumb);
+        self.prefetch_thumb_tier(ctx, track_path, ThumbTier::Row);
     }
 
     /// Check if texture is already loaded in memory.
     pub fn get(&self, track_path: &str) -> Option<&TextureHandle> {
         self.full_cache
             .get(track_path)
+            .or_else(|| self.card_cache.get(track_path))
+            .or_else(|| self.artist_profile_cache.get(track_path))
             .or_else(|| self.thumb_cache.get(track_path))
+    }
+
+    /// Retrieve or request a verified artist profile portrait (never falls back to album/track cover art).
+    pub fn get_or_load_artist_profile(
+        &mut self,
+        ctx: &Context,
+        artist_name: &str,
+    ) -> Option<&TextureHandle> {
+        let key = artist_profile_key(artist_name);
+        if key == ARTIST_PROFILE_KEY_PREFIX
+            || key == format!("{ARTIST_PROFILE_KEY_PREFIX}unknown artist")
+        {
+            return None;
+        }
+        self.get_or_load_sized(ctx, &key, ArtSize::ArtistProfile)
+    }
+
+    /// Prefetch a verified artist profile portrait in the background.
+    pub fn prefetch_artist_profile(&mut self, ctx: &Context, artist_name: &str) {
+        let key = artist_profile_key(artist_name);
+        if key == ARTIST_PROFILE_KEY_PREFIX
+            || key == format!("{ARTIST_PROFILE_KEY_PREFIX}unknown artist")
+        {
+            return;
+        }
+        if self.artist_profile_cache.contains_key(&key) {
+            return;
+        }
+        self.queue_request(ctx, &key, ArtSize::ArtistProfile);
+    }
+
+    pub fn artist_avatar_state(&self, artist_name: &str) -> ArtistAvatarState {
+        let key = artist_profile_key(artist_name);
+        if self.artist_profile_cache.contains_key(&key) {
+            return ArtistAvatarState::Ready;
+        }
+        let art_key = ArtKey {
+            path: key,
+            size: ArtSize::ArtistProfile,
+        };
+        if self.missing.contains_key(&art_key) {
+            ArtistAvatarState::Missing
+        } else {
+            ArtistAvatarState::Loading
+        }
     }
 
     /// Clear cached missing markers so a manual library rescan can discover newly added art.
@@ -729,10 +1075,20 @@ impl AlbumArtManager {
 
     /// Invalidate in-memory textures and on-disk artwork caches for a single modified track/image path.
     pub fn invalidate_path(&mut self, track_path: &str) {
+        let next_gen = self.current_generation(track_path).wrapping_add(1);
+        self.path_generations
+            .insert(track_path.to_string(), next_gen);
         self.thumb_cache.remove(track_path);
+        self.card_cache.remove(track_path);
+        self.artist_profile_cache.remove(track_path);
         self.full_cache.remove(track_path);
 
-        for size in [ArtSize::Thumb, ArtSize::Full] {
+        for size in [
+            ArtSize::Thumb,
+            ArtSize::Card,
+            ArtSize::Full,
+            ArtSize::ArtistProfile,
+        ] {
             let key = ArtKey {
                 path: track_path.to_string(),
                 size,
@@ -741,13 +1097,19 @@ impl AlbumArtManager {
             self.missing.remove(&key);
         }
 
-        let thumbs_dir = self.cache_dir.join("thumbs");
-        if thumbs_dir.is_dir() {
-            let fp = Self::current_fingerprint(track_path);
-            let fp_thumb = thumb_cache_path(&self.cache_dir, track_path, fp);
-            let _ = std::fs::remove_file(fp_thumb);
-            let zero_fp = thumb_cache_path(&self.cache_dir, track_path, 0);
-            let _ = std::fs::remove_file(zero_fp);
+        let (lock, _) = &*self.worker_state;
+        if let Ok(mut shared) = lock.lock() {
+            shared.queue.remove_path(track_path);
+        }
+
+        let fp = Self::current_fingerprint(track_path);
+        for tier in [ThumbTier::Row, ThumbTier::Card] {
+            if self.cache_dir.join(tier.cache_subdir()).is_dir() {
+                let fp_thumb = thumb_tier_cache_path(&self.cache_dir, track_path, fp, tier);
+                let _ = std::fs::remove_file(fp_thumb);
+                let zero_fp = thumb_tier_cache_path(&self.cache_dir, track_path, 0, tier);
+                let _ = std::fs::remove_file(zero_fp);
+            }
         }
 
         if self.allow_legacy_raw_cache && !is_remote_or_stream_key(track_path) {
@@ -758,7 +1120,11 @@ impl AlbumArtManager {
 
     /// Clear all cached textures, pending markers, and queued background work.
     pub fn clear(&mut self) {
+        self.clear_generation = self.clear_generation.wrapping_add(1);
+        self.path_generations.clear();
         self.thumb_cache.clear();
+        self.card_cache.clear();
+        self.artist_profile_cache.clear();
         self.full_cache.clear();
         self.in_flight.clear();
         self.missing.clear();
@@ -920,6 +1286,7 @@ mod tests {
                 size: ArtSize::Thumb,
             },
             fingerprint: i as u64,
+            generation: 0,
         };
 
         // Push stale 0..4, then newer 10..12 (exceeds cap 6 -> drops 0)
@@ -992,5 +1359,122 @@ mod tests {
         let result = resolve_spotify_artwork(&format!("stream:spotify:{test_id}"));
         assert_eq!(result, Some(b"test_image_bytes".to_vec()));
         let _ = std::fs::remove_file(&cache_file);
+    }
+
+    #[test]
+    fn test_card_thumb_tier_caches_384_distinct_from_row() {
+        let cache_dir = tempfile::TempDir::new().expect("cache dir");
+        let music_dir = tempfile::TempDir::new().expect("music dir");
+        let track_path = music_dir.path().join("album_track.flac");
+        let cover_path = music_dir.path().join("cover.jpg");
+        std::fs::write(&track_path, b"audio-hi-res-art").unwrap();
+        std::fs::write(&cover_path, make_solid_png(120, 80, 240, 640)).unwrap();
+
+        let track_str = track_path.to_string_lossy().to_string();
+        let fp = file_fingerprint(&track_path);
+        let row_path = thumb_tier_cache_path(cache_dir.path(), &track_str, fp, ThumbTier::Row);
+        let card_path = thumb_tier_cache_path(cache_dir.path(), &track_str, fp, ThumbTier::Card);
+        assert_ne!(row_path, card_path);
+
+        let ctx = egui::Context::default();
+        let mut mgr = AlbumArtManager::with_cache_dir(cache_dir.path().to_path_buf());
+        let start = Instant::now();
+        let mut row_ready = false;
+        let mut card_ready = false;
+        while start.elapsed() < Duration::from_secs(4) && !(row_ready && card_ready) {
+            row_ready |= mgr
+                .get_or_load_thumb_tier(&ctx, &track_str, ThumbTier::Row)
+                .is_some();
+            card_ready |= mgr
+                .get_or_load_thumb_tier(&ctx, &track_str, ThumbTier::Card)
+                .is_some();
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        assert!(row_ready, "row thumb should load");
+        assert!(card_ready, "card thumb should load");
+        let row_tex = mgr.thumb_cache.get(&track_str).expect("row texture cached");
+        let card_tex = mgr.card_cache.get(&track_str).expect("card texture cached");
+        assert_eq!(row_tex.size(), [128, 128]);
+        assert_eq!(card_tex.size(), [384, 384]);
+        assert!(row_path.is_file());
+        assert!(card_path.is_file());
+
+        // Invalidate deletes both row and card cached thumbnails cleanly
+        mgr.invalidate_path(&track_str);
+        assert!(!row_path.is_file());
+        assert!(!card_path.is_file());
+    }
+
+    #[test]
+    fn test_invalidate_path_purges_queue_and_bumps_generation() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let mut mgr = AlbumArtManager::with_cache_dir(dir.path().to_path_buf());
+        let path = "C:/music/edited_track.flac";
+        let g0 = mgr.current_generation(path);
+
+        {
+            let (lock, _) = &*mgr.worker_state;
+            let mut shared = lock.lock().unwrap();
+            shared.queue.push(ArtRequest {
+                key: ArtKey {
+                    path: path.to_string(),
+                    size: ArtSize::Thumb,
+                },
+                fingerprint: 1,
+                generation: g0,
+            });
+            assert_eq!(shared.queue.items.len(), 1);
+        }
+
+        mgr.invalidate_path(path);
+        assert!(mgr.current_generation(path) > g0);
+        {
+            let (lock, _) = &*mgr.worker_state;
+            let shared = lock.lock().unwrap();
+            assert!(shared.queue.items.is_empty());
+        }
+    }
+
+    #[test]
+    fn test_artist_profile_cache_hit_and_negative_miss_marker() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let cached_path = artist_profile_cache_path(dir.path(), "Yorushika");
+        std::fs::create_dir_all(cached_path.parent().unwrap()).unwrap();
+        std::fs::write(&cached_path, make_solid_png(180, 120, 250, 200)).unwrap();
+
+        let miss_path = artist_profile_miss_path(dir.path(), "UnknownIndieArtist");
+        std::fs::write(&miss_path, b"miss").unwrap();
+        assert!(is_fresh_miss_marker(&miss_path));
+
+        let ctx = egui::Context::default();
+        let mut mgr = AlbumArtManager::with_cache_dir(dir.path().to_path_buf());
+
+        // Cached artist profile photo loads asynchronously from artist_profiles cache
+        let start = Instant::now();
+        let mut ready = false;
+        while start.elapsed() < Duration::from_secs(3) {
+            if mgr.get_or_load_artist_profile(&ctx, "  yorushika ").is_some() {
+                ready = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(ready, "cached artist profile must load via case-insensitive key");
+        assert_eq!(mgr.artist_avatar_state("Yorushika"), ArtistAvatarState::Ready);
+
+        // Artist with negative cache marker (or offline miss) settles cleanly to Missing
+        assert!(mgr.get_or_load_artist_profile(&ctx, "UnknownIndieArtist").is_none());
+        let wait_miss = Instant::now();
+        while wait_miss.elapsed() < Duration::from_secs(3)
+            && mgr.artist_avatar_state("UnknownIndieArtist") != ArtistAvatarState::Missing
+        {
+            mgr.update(&ctx);
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            mgr.artist_avatar_state("UnknownIndieArtist"),
+            ArtistAvatarState::Missing
+        );
     }
 }

@@ -7,9 +7,10 @@
 //! - Interactive scrubbable seek rail with smooth dragging
 //! - Zero panics, 100% vector icons, zero Unicode emojis.
 
-use crate::audio::PlayerController;
-use crate::config::RepeatMode;
-use crate::library::model::format_time_secs;
+use crate::audio::dsp::{SPEED_MAX, SPEED_MIN, SPEED_STEP};
+use crate::audio::{AbLoopState, PlayerController};
+use crate::config::{list_output_devices, AudioDeviceInfo, RepeatMode};
+use crate::library::model::{format_time_secs, format_timecode_ms};
 use crate::streams::controller::StreamController;
 use crate::ui::art::AlbumArtManager;
 use crate::ui::bento_theme::{quality_badge_pill, BentoPalette};
@@ -19,7 +20,7 @@ use crate::ui::theme::{contrast_text_for, Theme};
 use egui::{pos2, vec2, Color32, FontId, Layout, Rect, RichText, Rounding, Stroke, Ui};
 use std::time::Duration;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum BentoPlayerDockAction {
     #[default]
     None,
@@ -28,6 +29,8 @@ pub enum BentoPlayerDockAction {
     JumpToLyrics,
     OpenPopoutPip,
     OpenFullscreen,
+    SelectOutputDevice(Option<String>),
+    ToggleExclusiveMode(bool),
 }
 
 /// Renders the fixed-height Bento player dock at the bottom of the Eclipse viewport.
@@ -65,18 +68,18 @@ pub fn render_bento_player_dock(
         // - If total_w < 960.0: compact volume slider (~44px) + all utility icons (or hide just the slider track below 820.0px, keeping the mute/volume icon + all utility icons 100% visible).
         let (right_w, slider_w) = if palette.supports_cli_mode {
             if total_w >= 960.0 {
-                (290.0_f32, Some(80.0_f32))
+                (372.0_f32, Some(80.0_f32))
             } else if total_w >= 820.0 {
-                (252.0_f32, Some(44.0_f32))
+                (334.0_f32, Some(44.0_f32))
             } else {
-                (168.0_f32, None)
+                (246.0_f32, None)
             }
         } else if total_w >= 960.0 {
-            (252.0_f32, Some(80.0_f32))
+            (334.0_f32, Some(80.0_f32))
         } else if total_w >= 820.0 {
-            (216.0_f32, Some(44.0_f32))
+            (296.0_f32, Some(44.0_f32))
         } else {
-            (168.0_f32, None)
+            (246.0_f32, None)
         };
 
         // Left zone (left_w): clamp strictly to (total_w * 0.27).clamp(170.0, 290.0)
@@ -431,7 +434,7 @@ fn render_zone2_transport(
         contrast_text_for(palette.play_btn_bg)
     } else {
         ui.painter().circle_filled(play_rect.center(), 16.0, palette.play_btn_bg);
-        palette.play_btn_fg
+        contrast_text_for(palette.play_btn_bg)
     };
 
     let play_icon = if is_playing { Icon::Pause } else { Icon::Play };
@@ -625,6 +628,49 @@ fn render_dock_seekbar(
     // Background track rail
     ui.painter().rect_filled(bar_rect, rounding, palette.bg_card);
 
+    // Subtle shaded regions + ticks for non-destructive Intro/Outro Trim
+    if dur > 0.0 && !player.playback_source.is_stream() {
+        if let Some(track) = player.current_track() {
+            let dur_ms = dur * 1000.0;
+            let shade = Color32::from_rgba_unmultiplied(
+                palette.text_muted.r(),
+                palette.text_muted.g(),
+                palette.text_muted.b(),
+                52,
+            );
+            let tick_col = Color32::from_rgba_unmultiplied(
+                palette.text_secondary.r(),
+                palette.text_secondary.g(),
+                palette.text_secondary.b(),
+                185,
+            );
+            if let Some(start_ms) = track.trim_start_ms.filter(|&s| s > 0) {
+                let ratio = (start_ms as f64 / dur_ms).clamp(0.0, 1.0) as f32;
+                let end_x = bar_rect.min.x + bar_rect.width() * ratio;
+                if end_x > bar_rect.min.x {
+                    let intro_rect = Rect::from_min_max(bar_rect.min, pos2(end_x, bar_rect.max.y));
+                    ui.painter().rect_filled(intro_rect, Rounding::ZERO, shade);
+                    ui.painter().line_segment(
+                        [pos2(end_x, bar_rect.min.y - 2.0), pos2(end_x, bar_rect.max.y + 2.0)],
+                        Stroke::new(1.5_f32, tick_col),
+                    );
+                }
+            }
+            if let Some(end_ms) = track.trim_end_ms.filter(|&e| (e as f64) < dur_ms) {
+                let ratio = (end_ms as f64 / dur_ms).clamp(0.0, 1.0) as f32;
+                let start_x = bar_rect.min.x + bar_rect.width() * ratio;
+                if start_x < bar_rect.max.x {
+                    let outro_rect = Rect::from_min_max(pos2(start_x, bar_rect.min.y), bar_rect.max);
+                    ui.painter().rect_filled(outro_rect, Rounding::ZERO, shade);
+                    ui.painter().line_segment(
+                        [pos2(start_x, bar_rect.min.y - 2.0), pos2(start_x, bar_rect.max.y + 2.0)],
+                        Stroke::new(1.5_f32, tick_col),
+                    );
+                }
+            }
+        }
+    }
+
     // Buffer / hover preview fill: palette.accent_soft
     if is_hovered || is_dragged {
         if let Some(pointer) = resp.interact_pointer_pos() {
@@ -642,6 +688,46 @@ fn render_dock_seekbar(
     if fill_w > 0.0 {
         let fill_rect = Rect::from_min_size(bar_rect.min, vec2(fill_w, bar_h));
         ui.painter().rect_filled(fill_rect, rounding, palette.accent);
+    }
+
+    // Ephemeral A-B Section Loop bracket and end ticks
+    if dur > 0.0 && !player.playback_source.is_stream() {
+        let dur_ms = dur * 1000.0;
+        let tick_stroke = Stroke::new(1.8_f32, palette.accent);
+        match player.ab_loop {
+            AbLoopState::Off => {}
+            AbLoopState::PointA(a_ms) => {
+                let ax = bar_rect.min.x + bar_rect.width() * (a_ms as f64 / dur_ms).clamp(0.0, 1.0) as f32;
+                ui.painter().line_segment(
+                    [pos2(ax, bar_rect.min.y - 4.0), pos2(ax, bar_rect.max.y + 4.0)],
+                    tick_stroke,
+                );
+                ui.painter().text(
+                    pos2(ax, bar_rect.min.y - 6.0),
+                    egui::Align2::CENTER_BOTTOM,
+                    "A",
+                    FontId::monospace(8.5_f32),
+                    palette.accent,
+                );
+            }
+            AbLoopState::Active { a_ms, b_ms } => {
+                let ax = bar_rect.min.x + bar_rect.width() * (a_ms as f64 / dur_ms).clamp(0.0, 1.0) as f32;
+                let bx = bar_rect.min.x + bar_rect.width() * (b_ms as f64 / dur_ms).clamp(0.0, 1.0) as f32;
+                let span_rect = Rect::from_min_max(
+                    pos2(ax, bar_rect.min.y - 1.5),
+                    pos2(bx.max(ax + 2.0), bar_rect.max.y + 1.5),
+                );
+                ui.painter().rect_filled(span_rect, Rounding::same(2.0_f32), palette.accent_soft);
+                ui.painter().line_segment(
+                    [pos2(ax, bar_rect.min.y - 4.0), pos2(ax, bar_rect.max.y + 4.0)],
+                    tick_stroke,
+                );
+                ui.painter().line_segment(
+                    [pos2(bx, bar_rect.min.y - 4.0), pos2(bx, bar_rect.max.y + 4.0)],
+                    tick_stroke,
+                );
+            }
+        }
     }
 
     // Scrubber knob on hover/drag
@@ -812,6 +898,658 @@ fn render_zone3_controls(
     if mute_resp.clicked() {
         player.engine.toggle_mute();
     }
+
+    // 7. Output Device & WASAPI Exclusive Popover Button
+    render_output_device_button_and_popover(ui, player, palette, bar_fg, bar_sec, action);
+
+    // 8. Speed & A-B Section Loop Popover Pill
+    render_speed_and_loop_button_and_popover(ui, player, palette, bar_fg, bar_sec);
+}
+
+#[derive(Clone, Default)]
+struct SpeedLoopPopoverState {
+    open: bool,
+    opened_pass: u64,
+    loop_error: Option<String>,
+}
+
+fn render_speed_and_loop_button_and_popover(
+    ui: &mut Ui,
+    player: &mut PlayerController,
+    palette: &BentoPalette,
+    bar_fg: Color32,
+    bar_sec: Color32,
+) {
+    let pop_id = egui::Id::new("eclipse_speed_loop_popover_state");
+    let mut state = ui
+        .ctx()
+        .data(|d| d.get_temp::<SpeedLoopPopoverState>(pop_id).unwrap_or_default());
+
+    let speed = player.engine.speed();
+    let is_modified = (speed - 1.0).abs() > 0.01 || player.ab_loop != AbLoopState::Off;
+    let label_str = if (speed - speed.round()).abs() < 0.01 {
+        format!("{:.1}x", speed)
+    } else {
+        format!("{:.2}x", speed)
+    };
+
+    let (btn_rect, btn_resp) = ui.allocate_exact_size(vec2(38.0, 24.0), egui::Sense::click());
+    let hovered = btn_resp.hovered();
+    if hovered || state.open {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    let bg = if is_modified {
+        palette.accent_soft
+    } else if state.open || hovered {
+        palette.bg_card_hover
+    } else {
+        palette.bg_card
+    };
+    let fg = if is_modified {
+        palette.accent
+    } else if state.open || hovered {
+        bar_fg
+    } else {
+        bar_sec
+    };
+    let rounding = Rounding::same(if palette.card_rounding == 0.0 { 2.0 } else { 5.0 });
+    ui.painter().rect_filled(btn_rect, rounding, bg);
+    if is_modified {
+        ui.painter()
+            .rect_stroke(btn_rect, rounding, Stroke::new(1.0_f32, palette.accent));
+    }
+    ui.painter().text(
+        btn_rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label_str,
+        FontId::monospace(10.5_f32),
+        fg,
+    );
+
+    if btn_resp
+        .on_hover_text("Playback Speed, Pitch Lock & A-B Loop")
+        .clicked()
+    {
+        state.open = !state.open;
+        state.opened_pass = ui.ctx().cumulative_pass_nr();
+        state.loop_error = None;
+        ui.ctx().data_mut(|d| d.insert_temp(pop_id, state.clone()));
+    }
+
+    if !state.open {
+        return;
+    }
+
+    let pop_w = 278.0_f32;
+    let screen = ui.ctx().screen_rect();
+    let pop_x =
+        (btn_rect.center().x - pop_w * 0.5).clamp(screen.min.x + 8.0, screen.max.x - pop_w - 8.0);
+    let anchor_bottom = (btn_rect.min.y - 10.0).max(screen.min.y + 80.0);
+    let mut close_now = ui.input(|i| i.key_pressed(egui::Key::Escape));
+
+    let area_resp = egui::Area::new(egui::Id::new("eclipse_speed_loop_popover"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(pos2(pop_x, anchor_bottom))
+        .pivot(egui::Align2::LEFT_BOTTOM)
+        .show(ui.ctx(), |ui| {
+            let pop_rounding = Rounding::same(if palette.card_rounding == 0.0 { 4.0 } else { 8.0 });
+            let pop_bg = if palette.supports_cli_mode {
+                Color32::from_rgba_unmultiplied(17, 17, 20, 245)
+            } else {
+                Color32::from_rgba_unmultiplied(
+                    palette.bg_sidebar.r(),
+                    palette.bg_sidebar.g(),
+                    palette.bg_sidebar.b(),
+                    248,
+                )
+            };
+            let border = Color32::from_rgba_unmultiplied(
+                palette.text_muted.r(),
+                palette.text_muted.g(),
+                palette.text_muted.b(),
+                72,
+            );
+
+            ui.set_min_width(pop_w);
+            ui.set_max_width(pop_w);
+            egui::Frame::none()
+                .fill(pop_bg)
+                .stroke(Stroke::new(1.0_f32, border))
+                .rounding(pop_rounding)
+                .inner_margin(egui::Margin::same(12.0))
+                .show(ui, |ui| {
+                    ui.set_width(pop_w - 24.0);
+
+                    // Header row + speed readout + Reset
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Speed & Pitch")
+                                .size(12.5_f32)
+                                .strong()
+                                .color(palette.text_primary),
+                        );
+                        ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                            let reset_btn = egui::Button::new(
+                                RichText::new("Reset")
+                                    .size(10.5_f32)
+                                    .color(palette.text_secondary),
+                            )
+                            .fill(palette.bg_card_hover)
+                            .stroke(Stroke::NONE)
+                            .rounding(Rounding::same(4.0_f32));
+                            if ui.add(reset_btn).clicked() {
+                                player.engine.set_speed(1.0);
+                            }
+                            ui.label(
+                                RichText::new(format!("{:.2}x", player.engine.speed()))
+                                    .monospace()
+                                    .size(12.0_f32)
+                                    .color(palette.accent),
+                            );
+                        });
+                    });
+
+                    ui.add_space(6.0);
+
+                    // Slider 0.50x .. 2.00x
+                    let mut cur_speed = player.engine.speed();
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().slider_width = ui.available_width();
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut cur_speed, SPEED_MIN..=SPEED_MAX)
+                                    .step_by(f64::from(SPEED_STEP))
+                                    .show_value(false),
+                            )
+                            .changed()
+                        {
+                            player.engine.set_speed(cur_speed);
+                        }
+                    });
+
+                    ui.add_space(6.0);
+
+                    // Preset pills
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
+                        for (preset, label) in [
+                            (0.75_f32, "0.75x"),
+                            (1.00_f32, "1.0x"),
+                            (1.25_f32, "1.25x"),
+                            (1.50_f32, "1.5x"),
+                        ] {
+                            let active = (player.engine.speed() - preset).abs() < 0.02;
+                            let p_bg = if active { palette.accent } else { palette.bg_card };
+                            let p_fg = if active {
+                                contrast_text_for(p_bg)
+                            } else {
+                                palette.text_secondary
+                            };
+                            let btn = egui::Button::new(
+                                RichText::new(label).monospace().size(11.0_f32).color(p_fg),
+                            )
+                            .fill(p_bg)
+                            .stroke(Stroke::NONE)
+                            .rounding(Rounding::same(4.0_f32));
+                            if ui.add_sized([58.0, 22.0], btn).clicked() {
+                                player.engine.set_speed(preset);
+                            }
+                        }
+                    });
+
+                    ui.add_space(8.0);
+
+                    // Pitch lock switch
+                    let mut lock = player.engine.pitch_lock();
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Pitch Lock (Time-Stretch)")
+                                .size(11.5_f32)
+                                .color(palette.text_primary),
+                        );
+                        ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                            if render_compact_switch(ui, &mut lock, palette) {
+                                player.engine.set_pitch_lock(lock);
+                            }
+                        });
+                    });
+
+                    ui.add_space(8.0);
+                    let div_r = ui
+                        .allocate_exact_size(vec2(ui.available_width(), 1.0), egui::Sense::hover())
+                        .0;
+                    ui.painter().rect_filled(div_r, Rounding::ZERO, border);
+                    ui.add_space(8.0);
+
+                    // A-B Section Loop
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("A-B Section Loop")
+                                .size(12.0_f32)
+                                .strong()
+                                .color(palette.text_primary),
+                        );
+                        ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                            let status_txt = match player.ab_loop {
+                                AbLoopState::Off => "Off".to_string(),
+                                AbLoopState::PointA(a) => format!("A {}", format_timecode_ms(a)),
+                                AbLoopState::Active { a_ms, b_ms } => format!(
+                                    "{} - {}",
+                                    format_timecode_ms(a_ms),
+                                    format_timecode_ms(b_ms)
+                                ),
+                            };
+                            ui.label(
+                                RichText::new(status_txt)
+                                    .monospace()
+                                    .size(10.5_f32)
+                                    .color(if player.ab_loop == AbLoopState::Off {
+                                        palette.text_muted
+                                    } else {
+                                        palette.accent
+                                    }),
+                            );
+                        });
+                    });
+
+                    ui.add_space(6.0);
+                    let pos_ms = player.engine.position().as_millis() as u64;
+                    let can_loop = player.current_track().is_some() && !player.playback_source.is_stream();
+                    ui.add_enabled_ui(can_loop, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
+                            let btn_a = egui::Button::new(
+                                RichText::new("Set A")
+                                    .size(11.0_f32)
+                                    .color(palette.text_primary),
+                            )
+                            .fill(palette.bg_card_hover)
+                            .stroke(Stroke::NONE)
+                            .rounding(Rounding::same(4.0_f32));
+                            if ui.add_sized([80.0, 24.0], btn_a).clicked() {
+                                player.ab_loop.set_a(pos_ms);
+                                state.loop_error = None;
+                            }
+
+                            let btn_b = egui::Button::new(
+                                RichText::new("Set B")
+                                    .size(11.0_f32)
+                                    .color(palette.text_primary),
+                            )
+                            .fill(palette.bg_card_hover)
+                            .stroke(Stroke::NONE)
+                            .rounding(Rounding::same(4.0_f32));
+                            if ui.add_sized([80.0, 24.0], btn_b).clicked() {
+                                match player.ab_loop.set_b(pos_ms) {
+                                    Ok(_) => state.loop_error = None,
+                                    Err(err) => state.loop_error = Some(err.to_string()),
+                                }
+                            }
+
+                            let btn_clr = egui::Button::new(
+                                RichText::new("Clear")
+                                    .size(11.0_f32)
+                                    .color(palette.text_secondary),
+                            )
+                            .fill(palette.bg_card)
+                            .stroke(Stroke::NONE)
+                            .rounding(Rounding::same(4.0_f32));
+                            if ui.add_sized([78.0, 24.0], btn_clr).clicked() {
+                                player.ab_loop.clear();
+                                state.loop_error = None;
+                            }
+                        });
+                    });
+
+                    if let Some(ref err) = state.loop_error {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(err)
+                                .size(10.5_f32)
+                                .color(Color32::from_rgb(240, 110, 118)),
+                        );
+                    }
+                });
+        });
+
+    let pop_rect = area_resp.response.rect;
+    let same_pass = ui.ctx().cumulative_pass_nr() == state.opened_pass;
+    if !same_pass {
+        let clicked_outside = ui.input(|i| {
+            i.pointer.primary_clicked()
+                && i.pointer
+                    .interact_pos()
+                    .map(|p| !pop_rect.contains(p) && !btn_rect.contains(p))
+                    .unwrap_or(false)
+        });
+        if clicked_outside {
+            close_now = true;
+        }
+    }
+
+    if close_now {
+        state.open = false;
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(pop_id, state));
+}
+
+#[derive(Clone, Copy, Default)]
+struct OutputPopoverState {
+    open: bool,
+    opened_pass: u64,
+}
+
+fn render_output_device_button_and_popover(
+    ui: &mut Ui,
+    player: &PlayerController,
+    palette: &BentoPalette,
+    bar_fg: Color32,
+    bar_sec: Color32,
+    action: &mut BentoPlayerDockAction,
+) {
+    let pop_id = egui::Id::new("eclipse_output_device_popover_state");
+    let cache_id = egui::Id::new("eclipse_cached_output_devices");
+    let mut state = ui
+        .ctx()
+        .data(|d| d.get_temp::<OutputPopoverState>(pop_id).unwrap_or_default());
+
+    let (btn_rect, btn_resp) = ui.allocate_exact_size(vec2(28.0, 28.0), egui::Sense::click());
+    let hovered = btn_resp.hovered();
+    if hovered || state.open {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        let bg = if state.open {
+            palette.accent_soft
+        } else {
+            palette.bg_card_hover
+        };
+        ui.painter().rect_filled(btn_rect, Rounding::same(6.0), bg);
+    }
+
+    let status = player.engine.output_status();
+    let icon_color = if status.exclusive_active {
+        palette.accent
+    } else if state.open || hovered {
+        bar_fg
+    } else {
+        bar_sec
+    };
+    paint_icon(
+        ui.painter(),
+        Icon::Headphones,
+        Rect::from_center_size(btn_rect.center(), vec2(15.0, 15.0)),
+        icon_color,
+    );
+
+    let tip = format!("Audio Output ({})", status.status_pill_label());
+    let btn_resp = btn_resp.on_hover_text(tip);
+    if btn_resp.clicked() {
+        state.open = !state.open;
+        state.opened_pass = ui.ctx().cumulative_pass_nr();
+        if state.open {
+            let fresh = list_output_devices();
+            ui.ctx().data_mut(|d| d.insert_temp(cache_id, fresh));
+        }
+        ui.ctx().data_mut(|d| d.insert_temp(pop_id, state));
+    }
+
+    if !state.open {
+        return;
+    }
+
+    let devices = ui.ctx().data_mut(|d| {
+        d.get_temp_mut_or_insert_with(cache_id, list_output_devices)
+            .clone()
+    });
+
+    let pop_w = 276.0_f32;
+    let screen = ui.ctx().screen_rect();
+    let pop_x = (btn_rect.center().x - pop_w * 0.5).clamp(screen.min.x + 8.0, screen.max.x - pop_w - 8.0);
+    let anchor_bottom = (btn_rect.min.y - 10.0).max(screen.min.y + 80.0);
+
+    let mut close_now = ui.input(|i| i.key_pressed(egui::Key::Escape));
+    let mut refresh_now = false;
+
+    let area_resp = egui::Area::new(egui::Id::new("eclipse_output_device_popover"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(pos2(pop_x, anchor_bottom))
+        .pivot(egui::Align2::LEFT_BOTTOM)
+        .show(ui.ctx(), |ui| {
+            // Re-anchor flush above the player dock using bottom-aligned frame height
+            let rounding = Rounding::same(if palette.card_rounding == 0.0 { 4.0 } else { 8.0 });
+            let bg = if palette.supports_cli_mode {
+                Color32::from_rgba_unmultiplied(17, 17, 20, 245)
+            } else {
+                Color32::from_rgba_unmultiplied(
+                    palette.bg_sidebar.r(),
+                    palette.bg_sidebar.g(),
+                    palette.bg_sidebar.b(),
+                    248,
+                )
+            };
+            let border = Color32::from_rgba_unmultiplied(
+                palette.text_muted.r(),
+                palette.text_muted.g(),
+                palette.text_muted.b(),
+                72,
+            );
+
+            ui.set_min_width(pop_w);
+            ui.set_max_width(pop_w);
+            egui::Frame::none()
+                .fill(bg)
+                .stroke(Stroke::new(1.0_f32, border))
+                .rounding(rounding)
+                .inner_margin(egui::Margin::same(12.0))
+                .show(ui, |ui| {
+                    ui.set_width(pop_w - 24.0);
+
+                    // Header row: Output + Refresh icon
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Output Device")
+                                .size(12.5)
+                                .strong()
+                                .color(palette.text_primary),
+                        );
+                        ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                            let (rf_rect, rf_resp) =
+                                ui.allocate_exact_size(vec2(22.0, 22.0), egui::Sense::click());
+                            if rf_resp.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                ui.painter().rect_filled(rf_rect, Rounding::same(4.0), palette.bg_card_hover);
+                            }
+                            paint_icon(
+                                ui.painter(),
+                                Icon::Refresh,
+                                Rect::from_center_size(rf_rect.center(), vec2(12.0, 12.0)),
+                                if rf_resp.hovered() { palette.text_primary } else { palette.text_muted },
+                            );
+                            if rf_resp.on_hover_text("Refresh output devices").clicked() {
+                                refresh_now = true;
+                            }
+                        });
+                    });
+
+                    ui.add_space(6.0);
+
+                    // Device radio list
+                    let active_dev = player.engine.output_device_name();
+                    let is_default_selected = active_dev.eq_ignore_ascii_case("System default") || active_dev.trim().is_empty();
+
+                    egui::ScrollArea::vertical()
+                        .max_height(150.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing = vec2(0.0, 3.0);
+                            if render_device_radio_row(ui, "System Default", None, is_default_selected, palette) {
+                                *action = BentoPlayerDockAction::SelectOutputDevice(None);
+                            }
+                            for AudioDeviceInfo { name, is_default } in &devices {
+                                let selected = !is_default_selected && active_dev == name.as_str();
+                                let subtitle = if *is_default { Some("Default") } else { None };
+                                if render_device_radio_row(ui, name, subtitle, selected, palette) {
+                                    *action = BentoPlayerDockAction::SelectOutputDevice(Some(name.clone()));
+                                }
+                            }
+                        });
+
+                    ui.add_space(8.0);
+                    let div_r = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), egui::Sense::hover()).0;
+                    ui.painter().rect_filled(div_r, Rounding::ZERO, border);
+                    ui.add_space(8.0);
+
+                    // WASAPI Exclusive toggle
+                    let mut excl = player.engine.exclusive_mode();
+                    ui.horizontal(|ui| {
+                        let label_text = if cfg!(target_os = "windows") {
+                            "WASAPI Exclusive (Bit-Perfect)"
+                        } else {
+                            "Exclusive Mode (Windows)"
+                        };
+                        ui.label(RichText::new(label_text).size(11.5).color(palette.text_primary));
+                        ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.add_enabled_ui(cfg!(target_os = "windows"), |ui| {
+                                if render_compact_switch(ui, &mut excl, palette) {
+                                    *action = BentoPlayerDockAction::ToggleExclusiveMode(excl);
+                                }
+                            });
+                        });
+                    });
+
+                    ui.add_space(8.0);
+
+                    // Live output status pill
+                    let pill_bg = if status.exclusive_active {
+                        palette.accent
+                    } else {
+                        palette.bg_card
+                    };
+                    let pill_fg = if status.exclusive_active {
+                        contrast_text_for(pill_bg)
+                    } else {
+                        palette.text_secondary
+                    };
+                    egui::Frame::none()
+                        .fill(pill_bg)
+                        .rounding(Rounding::same(4.0))
+                        .inner_margin(egui::Margin::symmetric(8.0, 4.0))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(status.status_pill_label())
+                                    .size(10.5)
+                                    .strong()
+                                    .color(pill_fg),
+                            );
+                        });
+                });
+        });
+
+    if refresh_now {
+        let fresh = list_output_devices();
+        ui.ctx().data_mut(|d| d.insert_temp(cache_id, fresh));
+    }
+
+    let pop_rect = area_resp.response.rect;
+    let same_pass = ui.ctx().cumulative_pass_nr() == state.opened_pass;
+    if !same_pass {
+        let clicked_outside = ui.input(|i| {
+            i.pointer.primary_clicked()
+                && i.pointer
+                    .interact_pos()
+                    .map(|p| !pop_rect.contains(p) && !btn_rect.contains(p))
+                    .unwrap_or(false)
+        });
+        if clicked_outside {
+            close_now = true;
+        }
+    }
+
+    if close_now {
+        state.open = false;
+        ui.ctx().data_mut(|d| d.insert_temp(pop_id, state));
+    }
+}
+
+fn render_device_radio_row(
+    ui: &mut Ui,
+    name: &str,
+    badge: Option<&str>,
+    selected: bool,
+    palette: &BentoPalette,
+) -> bool {
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 26.0), egui::Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let fill = if selected {
+        Color32::from_rgba_unmultiplied(
+            palette.accent.r(),
+            palette.accent.g(),
+            palette.accent.b(),
+            28,
+        )
+    } else if resp.hovered() {
+        palette.bg_card_hover
+    } else {
+        Color32::TRANSPARENT
+    };
+    if fill != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, Rounding::same(5.0), fill);
+    }
+
+    let radio_center = pos2(rect.min.x + 12.0, rect.center().y);
+    ui.painter().circle_stroke(
+        radio_center,
+        5.5,
+        Stroke::new(1.3_f32, if selected { palette.accent } else { palette.text_muted }),
+    );
+    if selected {
+        ui.painter().circle_filled(radio_center, 3.0, palette.accent);
+    }
+
+    let badge_w = if badge.is_some() { 48.0 } else { 0.0 };
+    let text_max_w = (rect.width() - 30.0 - badge_w).max(40.0);
+    let text_col = if selected { palette.text_primary } else { palette.text_secondary };
+    let shown = truncate_string(ui, name, FontId::proportional(11.5), text_col, text_max_w);
+    ui.painter().text(
+        pos2(rect.min.x + 24.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        shown,
+        FontId::proportional(11.5),
+        text_col,
+    );
+
+    if let Some(tag) = badge {
+        ui.painter().text(
+            pos2(rect.max.x - 8.0, rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            tag,
+            FontId::proportional(10.0),
+            palette.text_muted,
+        );
+    }
+
+    resp.clicked()
+}
+
+fn render_compact_switch(ui: &mut Ui, value: &mut bool, palette: &BentoPalette) -> bool {
+    let desired = vec2(32.0, 18.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let clicked = resp.clicked();
+    if clicked {
+        *value = !*value;
+    }
+    let track_bg = if *value { palette.accent } else { palette.bg_card_hover };
+    ui.painter().rect_filled(rect, Rounding::same(9.0), track_bg);
+    let knob_x = if *value { rect.max.x - 9.0 } else { rect.min.x + 9.0 };
+    ui.painter()
+        .circle_filled(pos2(knob_x, rect.center().y), 6.5, contrast_text_for(track_bg));
+    clicked
 }
 
 /// Clean slim volume slider with hover/drag scrub and scroll wheel adjustment.
@@ -1054,33 +1792,33 @@ mod tests {
         // 1. Wide viewport (>= 960.0): full slider (~80px)
         let total_w_wide = 1200.0_f32;
         let (right_w_wide, slider_w_wide) = if total_w_wide >= 960.0 {
-            (252.0_f32, Some(80.0_f32))
+            (334.0_f32, Some(80.0_f32))
         } else if total_w_wide >= 820.0 {
-            (216.0_f32, Some(44.0_f32))
+            (296.0_f32, Some(44.0_f32))
         } else {
-            (168.0_f32, None)
+            (246.0_f32, None)
         };
         let left_w_wide = (total_w_wide * 0.27).clamp(170.0, 290.0);
         let center_w_wide = (total_w_wide - left_w_wide - right_w_wide - 24.0).max(200.0);
 
-        assert_eq!(right_w_wide, 252.0);
+        assert_eq!(right_w_wide, 334.0);
         assert_eq!(slider_w_wide, Some(80.0));
         assert_eq!(left_w_wide, 290.0);
-        assert_eq!(center_w_wide, 1200.0 - 290.0 - 252.0 - 24.0);
+        assert_eq!(center_w_wide, 1200.0 - 290.0 - 334.0 - 24.0);
 
         // 2. Compact viewport (820.0 <= total_w < 960.0): compact slider (~44px)
         let total_w_compact = 880.0_f32;
         let (right_w_compact, slider_w_compact) = if total_w_compact >= 960.0 {
-            (252.0_f32, Some(80.0_f32))
+            (334.0_f32, Some(80.0_f32))
         } else if total_w_compact >= 820.0 {
-            (216.0_f32, Some(44.0_f32))
+            (296.0_f32, Some(44.0_f32))
         } else {
-            (168.0_f32, None)
+            (246.0_f32, None)
         };
         let left_w_compact = (total_w_compact * 0.27).clamp(170.0, 290.0);
         let center_w_compact = (total_w_compact - left_w_compact - right_w_compact - 24.0).max(200.0);
 
-        assert_eq!(right_w_compact, 216.0);
+        assert_eq!(right_w_compact, 296.0);
         assert_eq!(slider_w_compact, Some(44.0));
         assert!((left_w_compact - 880.0 * 0.27).abs() < 1e-4);
         assert!(center_w_compact >= 200.0);
@@ -1088,16 +1826,16 @@ mod tests {
         // 3. Narrow viewport (< 820.0): slider track hidden (None), all utility icons + mute visible
         let total_w_narrow = 760.0_f32;
         let (right_w_narrow, slider_w_narrow) = if total_w_narrow >= 960.0 {
-            (252.0_f32, Some(80.0_f32))
+            (334.0_f32, Some(80.0_f32))
         } else if total_w_narrow >= 820.0 {
-            (216.0_f32, Some(44.0_f32))
+            (296.0_f32, Some(44.0_f32))
         } else {
-            (168.0_f32, None)
+            (246.0_f32, None)
         };
         let left_w_narrow = (total_w_narrow * 0.27).clamp(170.0, 290.0);
         let center_w_narrow = (total_w_narrow - left_w_narrow - right_w_narrow - 24.0).max(200.0);
 
-        assert_eq!(right_w_narrow, 168.0);
+        assert_eq!(right_w_narrow, 246.0);
         assert_eq!(slider_w_narrow, None);
         assert!((left_w_narrow - 760.0 * 0.27).abs() < 1e-4);
         assert!(center_w_narrow >= 200.0);

@@ -276,11 +276,21 @@ fn render_imported_header(
                             .as_deref()
                             .unwrap_or("Spotify Import")
                             .to_uppercase();
-                        ui.label(
-                            RichText::new(sub_text)
-                                .size(10.5)
-                                .color(theme.text_muted)
-                                .strong(),
+                        let sub_w = (ui.available_width() - 124.0).max(80.0);
+                        ui.allocate_ui_with_layout(
+                            vec2(sub_w, 22.0),
+                            Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&sub_text)
+                                            .size(10.5)
+                                            .color(theme.text_muted)
+                                            .strong(),
+                                    )
+                                    .truncate(),
+                                );
+                            },
                         );
 
                         ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
@@ -338,9 +348,9 @@ fn render_imported_header(
 
             ui.separator();
 
-            // Row 2: Action buttons
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing = vec2(10.0, 0.0);
+            // Row 2: Action buttons (wrap gracefully on narrow viewports so Format pill stays reachable)
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(10.0, 6.0);
 
                 if white_pill_button(ui, "Play", Some(Icon::Play)).clicked() && !import.tracks.is_empty() {
                     let tracks: Vec<Track> = import.tracks.iter().map(|st| st.to_track()).collect();
@@ -1278,11 +1288,32 @@ pub fn render_youtube_view(
                                     render_icon(row_ui, Icon::YouTube, 16.0, Color32::from_rgb(255, 60, 60));
                                     row_ui.add_space(8.0);
 
-                                    row_ui.vertical(|ui| {
-                                        ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
-                                        ui.label(RichText::new(track.display_title()).size(13.0).color(theme.text_primary).strong());
-                                        ui.label(RichText::new(track.display_artist()).size(11.0).color(theme.text_muted));
-                                    });
+                                    let text_w = (row_ui.available_width() - 136.0).max(80.0);
+                                    row_ui.allocate_ui_with_layout(
+                                        vec2(text_w, 34.0),
+                                        Layout::top_down(egui::Align::Min),
+                                        |ui| {
+                                            ui.set_clip_rect(ui.max_rect());
+                                            ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(track.display_title())
+                                                        .size(13.0)
+                                                        .color(theme.text_primary)
+                                                        .strong(),
+                                                )
+                                                .truncate(),
+                                            );
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(track.display_artist())
+                                                        .size(11.0)
+                                                        .color(theme.text_muted),
+                                                )
+                                                .truncate(),
+                                            );
+                                        },
+                                    );
 
                                     row_ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
                                         ui.add_space(8.0);

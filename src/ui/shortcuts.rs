@@ -28,6 +28,22 @@ pub fn handle_shortcuts(
         return ShortcutOutcome::default();
     }
 
+    let has_key_press = ctx.input(|i| {
+        i.events.iter().any(|ev| {
+            matches!(
+                ev,
+                Event::Key {
+                    pressed: true,
+                    repeat: false,
+                    ..
+                }
+            )
+        })
+    });
+    if !has_key_press {
+        return ShortcutOutcome::default();
+    }
+
     let wants_text = ctx.wants_keyboard_input();
 
     // Collect active bindings sorted by modifier specificity descending (Ctrl+Right before Right)

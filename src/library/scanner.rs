@@ -347,6 +347,8 @@ pub fn inspect_audio_file(path: &Path) -> Option<Track> {
         has_art,
         folder,
         added_at: 0.0,
+        trim_start_ms: None,
+        trim_end_ms: None,
     })
 }
 

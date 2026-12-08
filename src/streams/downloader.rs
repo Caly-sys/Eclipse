@@ -227,8 +227,7 @@ pub fn scrape_youtube_search(
     let mut search_pos = 0;
     while let Some(idx) = html[search_pos..].find("/watch?v=") {
         let start = search_pos + idx + 9;
-        if start + 11 <= html.len() {
-            let potential_id = &html[start..start + 11];
+        if let Some(potential_id) = html.get(start..start + 11) {
             if potential_id
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
@@ -369,6 +368,18 @@ pub fn tag_audio_file_with_genre(
     Ok(())
 }
 
+fn clean_album_tag_for_download(raw_album: &str) -> &str {
+    let trimmed = raw_album.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("YouTube Music")
+        || trimmed.eq_ignore_ascii_case("Unknown Album")
+    {
+        ""
+    } else {
+        trimmed
+    }
+}
+
 /// Tag a downloaded audio file from a StreamTrack and optional cover art bytes using lofty.
 /// If cover art is not provided or empty, falls back to fetching missing cover art online.
 /// Resolves missing genre online via genre_fetcher before persisting tags.
@@ -377,6 +388,7 @@ pub fn tag_downloaded_file(
     track: &StreamTrack,
     cover_art: Option<&[u8]>,
 ) -> Result<(), String> {
+    let clean_album = clean_album_tag_for_download(&track.album);
     let fallback_art;
     let art_bytes = match cover_art {
         Some(bytes) if !bytes.is_empty() => Some(bytes),
@@ -384,7 +396,7 @@ pub fn tag_downloaded_file(
             fallback_art = crate::library::art_fetcher::fetch_missing_cover_art(
                 &track.artist,
                 &track.title,
-                &track.album,
+                clean_album,
             );
             fallback_art.as_deref()
         }
@@ -396,7 +408,7 @@ pub fn tag_downloaded_file(
         path,
         &track.title,
         &track.artist,
-        &track.album,
+        clean_album,
         art_bytes,
         genre.as_deref(),
     )
@@ -810,8 +822,8 @@ pub fn index_downloaded_track_with_genre_opt(
             "Unknown Title".to_string()
         },
         artist: track.artist.clone(),
-        album_artist: track.artist.clone(),
-        album: track.album.clone(),
+        album_artist: String::new(),
+        album: clean_album_tag_for_download(&track.album).to_string(),
         duration_secs: track.duration_secs,
         format: format.label().to_string(),
         folder: path
