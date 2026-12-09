@@ -1,6 +1,6 @@
 # Eclipse
 
-**Music, in the dark.** A local-first music player for Windows, written in Rust, with a dark purple interface built on [egui](https://github.com/emilk/egui).
+Music, in the dark. Eclipse is a local-first music player for Windows, written in Rust, with a dark purple interface built on [egui](https://github.com/emilk/egui). Point it at your music folder and it stays out of the way.
 
 [![Release](https://img.shields.io/badge/release-v1.3.1-7c3aed?style=flat-square)](https://github.com/Caly-sys/Eclipse/releases/tag/v1.3.1)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-3b82f6?style=flat-square)](https://github.com/Caly-sys/Eclipse/releases)
@@ -9,41 +9,45 @@
 
 ![Eclipse home screen](IMG/Eclipse.png)
 
-## Features
+## What it does
 
 ### Playback
-- Plays FLAC, MP3, WAV, Ogg Vorbis, AAC and ALAC (M4A), and AIFF
-- Windows **WASAPI Exclusive** bit-perfect output mode and live output device switching without pausing playback
-- True gapless deck-spliced playback, pause/resume fades, and equal-power crossfade on track transitions
-- Variable playback speed (`0.5x`–`2.0x`) with WSOLA pitch lock, A-B loop points, and non-destructive per-track intro/outro trim
-- ReplayGain from file tags (track or album)
-- Shuffle that spreads out tracks by the same artist, repeat modes, "Play next" and "Add to queue", with session state restored on launch
+
+Eclipse plays FLAC, MP3, WAV, Ogg Vorbis, AAC and ALAC (M4A), and AIFF.
+
+For audio nerds: there is a WASAPI Exclusive mode for bit-perfect output, and you can switch output devices mid-song without a pause. Gapless playback splices decks properly, and track changes can use pause/resume fades or an equal-power crossfade.
+
+Speed runs from `0.5x` to `2.0x` with WSOLA pitch lock, so a slowed track keeps its key. You can set A-B loop points and trim a track's intro or outro without touching the file. ReplayGain is read from file tags (track or album).
+
+Shuffle spreads out tracks by the same artist. Repeat modes, "Play next" and "Add to queue" work as you'd expect, and your session is restored when you relaunch.
 
 ### Library
-- Browse by songs, albums, artists, genres or folders
-- Clean album grouping isolated from playlist folders, multi-artist collaboration parsing & deduplication, strict verified artist profile portraits, and crisp two-tier (`128x128` row / `384x384` card) artwork caching
-- Live folder watching and incremental startup scans for new, modified, or moved tracks
-- Playlists, favorites and smart lists: Recently Played, Most Played, Recently Added, Never Played and Random Discovery
-- Edit local track tags & embedded cover art directly (`Edit tags...`), and customize playlist names & cover images
-- Search with `Ctrl + K`
-- Missing genres can be looked up online after a scan (stored in SQLite by default; optional tag writing in Settings)
+
+Browse by songs, albums, artists, genres or folders. Albums are grouped cleanly and kept separate from playlist folders. Collaborations with several artists are parsed and deduplicated, and artist cards only show a verified artist photo, never a random album cover. Artwork is cached at two sizes (`128x128` for rows, `384x384` for cards) so scrolling stays smooth.
+
+Eclipse watches your folders, so new, edited or moved tracks show up after an incremental scan at startup. You also get playlists, favorites, and smart lists: Recently Played, Most Played, Recently Added, Never Played and Random Discovery.
+
+You can edit local tags and embedded cover art (`Edit tags...`) and give playlists their own names and cover images. `Ctrl + K` opens search. Missing genres are looked up online after a scan and stored in SQLite, with optional tag writing in Settings.
 
 ### Lyrics, visuals and CLI Mode
-- Word-by-word synced lyrics from `.lrc` / Enhanced LRC files, embedded tags, or [LRCLIB](https://lrclib.net) shared across **Now Playing**, **Fullscreen (`F11`)**, and **CLI Mode**, with smooth 60 FPS word timing sweep, global + per-track sync offset controls, and customizable lyric colors; click a line to jump to it
-- Offline Hepburn Romaji lines under Japanese lyrics (`lindera` IPADIC)
-- Spectrum analyzer, scope and stereo meters for local files
-- Fullscreen view (`F11`), floating mini-player, system tray, and embedded **About > Changelog** viewer
-- Token-driven theme engine with 6 built-in presets (**Eclipse Dark**, **Crimson Terminal**, **Slate Blue Terminal**, **Obsidian Mono**, **Gruvbox Warm**, **Nord Frost**) and custom `.toml` themes in `%APPDATA%\Eclipse\themes\`
-- Fullscreen **CLI Mode** (terminal themes & `Ctrl + Shift + T`): real-time `Tab` autocomplete with CJK/space auto-quoting, draft-preserving `Up`/`Down` history, stateful numbered list targeting (`pick <N>`, `play <N>`, `q next <N>`), expanded library/device/seek/DSP/lyrics commands, customizable wallpaper & freely draggable/resizable PNG overlay
 
-### Online
-- Import a public Spotify track, album or playlist link, with no Spotify account
-- Match imported tracks against your local files, or save them as a playlist
-- Stream unmatched tracks via local audio cache, or download them as M4A or MP3
-- Search YouTube Music with your own API key
+Lyrics come from `.lrc` or Enhanced LRC files, embedded tags, or [LRCLIB](https://lrclib.net), and sync word by word with a smooth 60 FPS sweep. They appear in **Now Playing**, **Fullscreen** (`F11`) and **CLI Mode**. Click a line to jump to it, nudge the sync with a global or per-track offset, and recolor the lyrics. Japanese lyrics can show offline Hepburn Romaji underneath (`lindera` IPADIC).
+
+Local files get a spectrum analyzer, a scope and stereo meters. There is also a floating mini-player, a system tray icon and a changelog viewer under **About > Changelog**.
+
+Themes are token-driven. Six come built in (Eclipse Dark, Crimson Terminal, Slate Blue Terminal, Obsidian Mono, Gruvbox Warm and Nord Frost), and you can add your own `.toml` themes in `%APPDATA%\Eclipse\themes\`.
+
+CLI Mode is a fullscreen terminal view, available on the terminal themes and via `Ctrl + Shift + T`. It has `Tab` autocomplete that handles CJK and quotes names with spaces for you, and `Up`/`Down` history that keeps your half-typed draft. Lists are numbered, so you can follow up with `pick <N>`, `play <N>` or `q next <N>`. Commands cover your library, output devices, seeking, DSP and lyrics. You can set a wallpaper and drag or resize a PNG overlay anywhere on screen.
+
+### Explore and streaming
+
+The **Explore** page browses Deezer charts, genres, new releases and curated playlists, and searches tracks, albums and artists. No account or login is needed. Eclipse only finds the audio on YouTube when you press play, then pre-matches the next track so the transition is quick.
+
+You can also import a public Spotify track, album or playlist link from the **Import URL** tab. Match the tracks against your local files, save them as a playlist, stream them, or download them as M4A or MP3. Searching YouTube Music works with your own API key.
 
 ### Updates
-- Built-in dual-mode auto-updater: Velopack delta updates when installed, or SHA-256-verified self-updates when run standalone
+
+Installed copies update through Velopack delta updates. Standalone copies update themselves and verify the download against a SHA-256 checksum first.
 
 ## Screenshots
 
@@ -61,18 +65,16 @@
 
 ## Install
 
-Choose either distribution from [Releases](https://github.com/Caly-sys/Eclipse/releases):
+Grab one of these from [Releases](https://github.com/Caly-sys/Eclipse/releases):
 
-- **Installer (recommended):** Download and run `Eclipse-win-Setup.exe` for desktop/Start Menu integration and automatic delta updates via Velopack.
-- **Standalone (portable):** Download `Eclipse-windows-x86_64-standalone.exe`, place it in any writable folder, and run it. Built-in self-updates verify the download against `SHA256SUMS.txt` before swapping the executable.
+- **Installer (recommended):** run `Eclipse-win-Setup.exe`. It adds a Start Menu entry and keeps itself updated through Velopack.
+- **Standalone (portable):** download `Eclipse-windows-x86_64-standalone.exe`, drop it in any writable folder and run it. Self-updates are checked against `SHA256SUMS.txt` before the executable is swapped.
 
-The binary isn't code-signed, so Windows SmartScreen may warn you on first launch. Choose **More info**, then **Run anyway**.
-
-Verify standalone downloads against the `SHA256SUMS.txt` checksum manifest attached to each GitHub Release.
+The binary isn't code-signed, so Windows SmartScreen may warn you on first launch. Choose **More info**, then **Run anyway**. You can also check a standalone download yourself against the `SHA256SUMS.txt` attached to each release.
 
 ### Optional: streaming and downloads
 
-Both need [yt-dlp](https://github.com/yt-dlp/yt-dlp) and [FFmpeg](https://ffmpeg.org) on your `PATH`. Local playback works without them.
+Streaming and downloads need [yt-dlp](https://github.com/yt-dlp/yt-dlp) and [FFmpeg](https://ffmpeg.org) on your `PATH`. Local playback works without them.
 
 ```powershell
 winget install yt-dlp Gyan.FFmpeg
@@ -81,12 +83,12 @@ winget install yt-dlp Gyan.FFmpeg
 ## Getting started
 
 1. Add your music folder in **Settings > Library**.
-2. Click **Scan** in the top bar. Scan again after adding new files.
+2. Click **Scan** in the top bar. Scan again whenever you add new files.
 3. Double-click a track to play it.
 
 ### Keyboard shortcuts
 
-All global shortcuts can be rebound, unbound, or reset to defaults in **Settings > Shortcuts**.
+Every global shortcut can be rebound, unbound or reset in **Settings > Shortcuts**.
 
 | Key | Action |
 |---|---|
@@ -104,27 +106,27 @@ All global shortcuts can be rebound, unbound, or reset to defaults in **Settings
 
 ## Streaming and downloads
 
-Paste a public Spotify link into the **Spotify** page and press **Import**. From there you can:
+Open **Explore** and pick a chart, a genre or a search result, or open the **Import URL** tab and paste a public Spotify link, then press **Import**. From an imported list you can:
 
-- **Play** or **Shuffle** the tracks
-- **Find in my library** to use your local copies
-- **Save as Playlist**
-- **Download All** in your chosen format
+- Play or shuffle the tracks
+- Use **Find in my library** to swap in your local copies
+- Save the list as a playlist
+- Download everything in your chosen format
 
-Eclipse reads only track details from Spotify. Audio comes from YouTube: it is fetched with yt-dlp, cached (up to 500 MB) and played by Eclipse. Matches are automatic, so check that you got the version you expected.
+Eclipse reads only track details from Spotify and Deezer. The audio comes from YouTube: yt-dlp fetches it, Eclipse caches it (up to 500 MB) and plays it. Matches are automatic, so check that you got the version you expected.
 
-> **About quality:** YouTube audio sources are lossy, so Eclipse downloads as M4A or MP3 without upscaling.
+YouTube audio is lossy, so downloads are M4A or MP3 and Eclipse doesn't upscale them.
 
-Downloads are saved to the `Downloads` subfolder of your first configured music folder in **Settings > Library** (falling back to your Windows `Music\Downloads` folder).
+Downloads go to the `Downloads` subfolder of the first music folder in **Settings > Library**. If none is set, they fall back to your Windows `Music\Downloads` folder.
 
 ### YouTube API key (optional)
 
-Imported Spotify tracks can be played and downloaded without a key. Searching YouTube Music and choosing alternative matches require a [YouTube Data API v3 key](https://developers.google.com/youtube/v3/getting-started). Add it in **Settings > Streaming** and click **Save**. It is stored in Windows Credential Manager. Google applies a daily quota to API use.
+You can play and download imported tracks without a key. Searching YouTube Music and picking alternative matches does need a [YouTube Data API v3 key](https://developers.google.com/youtube/v3/getting-started). Add it in **Settings > Streaming** and click **Save**. It is stored in Windows Credential Manager, and Google applies a daily quota to API use.
 
 ## Known issues
 
-- Equalizer DSP, buffer size, and Smart LUFS measurement are hidden from Settings until their audio-thread hooks are implemented.
-- Spotify playlist imports are limited to the first 100 tracks returned by public embed metadata.
+- Equalizer DSP, buffer size and Smart LUFS measurement are hidden from Settings until their audio-thread hooks are implemented.
+- Spotify playlist imports stop at the first 100 tracks that the public embed metadata returns.
 
 ## Your data
 
@@ -139,13 +141,13 @@ Imported Spotify tracks can be played and downloaded without a key. Searching Yo
 | `%APPDATA%\Eclipse\stream_cache\` | Streamed audio |
 | `%TEMP%\eclipse_art_cache\` | Temporary cover art |
 
-To reset the app, close it and delete `%APPDATA%\Eclipse`. This removes your playlists and history. Your YouTube API key is stored separately; use **Clear** in **Settings > Streaming** to remove it.
+To reset the app, close it and delete `%APPDATA%\Eclipse`. That removes your playlists and history. Your YouTube API key lives elsewhere, so use **Clear** in **Settings > Streaming** to remove it.
 
-> **Note:** When a track has no genre, Eclipse stores the fetched genre in SQLite by default; writing genre tags back into audio files on disk is opt-in under **Settings > Library**.
+When a track has no genre, Eclipse stores the fetched genre in SQLite. Writing genre tags back into your audio files is opt-in under **Settings > Library**.
 
 ### Network use
 
-Eclipse has no telemetry. It connects to these services for the features shown:
+Eclipse has no telemetry. It connects to these services, and only for the features listed:
 
 | Service | Used for |
 |---|---|
@@ -175,14 +177,14 @@ src/
 ├── audio/       Playback engine, queue, decoder, visualizer
 ├── library/     SQLite database, scanner, folder watcher, metadata lookup
 ├── lyrics/      LRC parser and LRCLIB client
-├── streams/     Spotify import, YouTube matching, downloads
+├── streams/     Deezer catalog, Spotify import, YouTube matching, downloads
 ├── updater.rs   Dual-mode auto-updater (Velopack + standalone)
 └── ui/          egui views, CLI Mode, changelog, themes, mini-player, tray
 ```
 
 ## Contributing
 
-Bug reports and pull requests are welcome. Before opening a pull request, please run:
+Bug reports and pull requests are welcome. Before you open a pull request, please run:
 
 ```powershell
 cargo fmt --check
@@ -192,7 +194,7 @@ cargo test
 
 ## Acknowledgements
 
-Eclipse is an independent Rust reimplementation inspired by [Umbra](https://github.com/sadult/umbra), originally created by **Mersad Shahidi (@Bitologist)**. The original project inspired the interface design, music-player concept and overall aesthetic. The Rust implementation is developed independently and is not officially affiliated with the original author. Umbra is released under the MIT License.
+Eclipse is an independent Rust reimplementation inspired by [Umbra](https://github.com/sadult/umbra), created by Mersad Shahidi (@Bitologist). Umbra gave Eclipse its interface design, its music-player concept and its overall look. The Rust code is developed independently and is not officially affiliated with the original author. Umbra is released under the MIT License.
 
 ## Disclaimer
 
