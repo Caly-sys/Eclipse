@@ -1,15 +1,13 @@
 ﻿use crate::config::{AppConfig, KeyBinding, ShortcutAction};
-use crate::streams::credentials::CredentialStore;
-use crate::ui::components::{dark_pill_button, pill_badge, white_pill_button};
+use crate::ui::components::{dark_pill_button, pill_badge};
 use crate::ui::icons::{icon_button, paint_icon, render_icon, Icon};
 use crate::ui::theme::{contrast_text_for, readable_accent_fg, Theme};
 use egui::{
-    vec2, Color32, Frame, Layout, Margin, Rect, RichText, Rounding, ScrollArea, Stroke, TextEdit, Ui,
+    vec2, Color32, Frame, Layout, Margin, Rect, RichText, Rounding, ScrollArea, Stroke, Ui,
 };
 
 #[derive(Clone, Debug)]
 struct StreamingTabCache {
-    has_youtube: bool,
     stream_tracks_count: usize,
     cache_size_bytes: u64,
     needs_refresh: bool,
@@ -18,7 +16,6 @@ struct StreamingTabCache {
 impl Default for StreamingTabCache {
     fn default() -> Self {
         Self {
-            has_youtube: false,
             stream_tracks_count: 0,
             cache_size_bytes: 0,
             needs_refresh: true,
@@ -1658,11 +1655,7 @@ fn render_streaming_tab(
     db: Option<&crate::library::db::Database>,
     mut on_refresh_library: Option<&mut bool>,
 ) {
-    let youtube_input_id = egui::Id::new("settings_streaming_youtube_api_key");
     let cache_state_id = egui::Id::new("settings_streaming_tab_cache");
-
-    let youtube_msg_id = egui::Id::new("settings_streaming_youtube_status_msg");
-    let mut youtube_msg: Option<String> = ui.data(|d| d.get_temp(youtube_msg_id));
 
     let cache_msg_id = egui::Id::new("settings_streaming_cache_status_msg");
     let mut cache_msg: Option<String> = ui.data(|d| d.get_temp(cache_msg_id));
@@ -1674,13 +1667,7 @@ fn render_streaming_tab(
         .data(|d| d.get_temp(cache_state_id))
         .unwrap_or_default();
 
-    let mut youtube_input_opt: Option<String> = ui.data(|d| d.get_temp(youtube_input_id));
-    if youtube_input_opt.is_none() || tab_cache.needs_refresh {
-        let key_opt = CredentialStore::get_youtube_api_key().ok().flatten();
-        tab_cache.has_youtube = key_opt.as_ref().is_some_and(|s| !s.trim().is_empty());
-        if youtube_input_opt.is_none() {
-            youtube_input_opt = Some(key_opt.unwrap_or_default());
-        }
+    if tab_cache.needs_refresh {
         tab_cache.stream_tracks_count = db
             .and_then(|d| d.get_stream_tracks_count().ok())
             .unwrap_or(0);
@@ -1688,9 +1675,7 @@ fn render_streaming_tab(
         tab_cache.needs_refresh = false;
     }
 
-    let mut youtube_input = youtube_input_opt.unwrap_or_default();
     let stream_tracks_count = tab_cache.stream_tracks_count;
-    let has_youtube = tab_cache.has_youtube;
 
     section_header(ui, "STREAMING ACCESS", theme);
 
@@ -1699,7 +1684,7 @@ fn render_streaming_tab(
         ui,
         theme,
         "Experimental streaming",
-        "Enable Spotify & YouTube Music views in the sidebar and stream playback.",
+        "Enable Explore view in the sidebar and stream playback.",
         |ui| {
             pill_toggle_switch(ui, &mut cfg.streaming.enable_streaming, theme);
         },
@@ -1707,98 +1692,16 @@ fn render_streaming_tab(
 
     section_header(ui, "SIDEBAR INTEGRATIONS", theme);
 
-    // 1. Show Spotify in sidebar
+    // 1. Show Explore in sidebar
     setting_row_card(
         ui,
         theme,
-        "Spotify in sidebar",
-        "Display Spotify integration shortcut in the left navigation sidebar.",
+        "Explore in sidebar",
+        "Display Explore & Spotify integration shortcut in the left navigation sidebar.",
         |ui| {
             pill_toggle_switch(ui, &mut cfg.streaming.show_spotify, theme);
         },
     );
-
-    // 2. Show YouTube Music in sidebar
-    setting_row_card(
-        ui,
-        theme,
-        "YouTube Music in sidebar",
-        "Display YouTube Music integration shortcut in the left navigation sidebar.",
-        |ui| {
-            pill_toggle_switch(ui, &mut cfg.streaming.show_youtube_music, theme);
-        },
-    );
-
-    section_header(ui, "YOUTUBE DATA API CONFIGURATION", theme);
-
-    // 3. YouTube API Key
-    setting_row_card(
-        ui,
-        theme,
-        "YouTube API Key",
-        "Google Cloud YouTube Data API v3 Key for music and playlist queries.",
-        |ui| {
-            ui.horizontal_wrapped(|ui| {
-                if has_youtube {
-                    pill_badge(
-                        ui,
-                        "CONFIGURED",
-                        Color32::from_rgba_unmultiplied(30, 215, 96, 35),
-                        Color32::from_rgb(30, 215, 96),
-                    );
-                } else {
-                    pill_badge(
-                        ui,
-                        "NOT CONFIGURED",
-                        Color32::from_rgba_unmultiplied(239, 68, 68, 35),
-                        Color32::from_rgb(239, 68, 68),
-                    );
-                }
-
-                ui.add_space(6.0);
-                ui.add(
-                    TextEdit::singleline(&mut youtube_input)
-                        .password(true)
-                        .hint_text("Enter API Key...")
-                        .desired_width(150.0),
-                );
-
-                if white_pill_button(ui, "Save", None).clicked() {
-                    let trimmed = youtube_input.trim();
-                    if !trimmed.is_empty() {
-                        match CredentialStore::save_youtube_api_key(trimmed) {
-                            Ok(()) => {
-                                tab_cache.has_youtube = true;
-                                youtube_msg =
-                                    Some("YouTube API key saved to Windows vault.".to_string());
-                            }
-                            Err(err) => {
-                                youtube_msg = Some(format!("Failed to save API key: {err}"));
-                            }
-                        }
-                    }
-                }
-
-                if dark_pill_button(ui, "Clear", None).clicked() {
-                    match CredentialStore::clear_youtube_credentials() {
-                        Ok(()) => {
-                            youtube_input.clear();
-                            tab_cache.has_youtube = false;
-                            youtube_msg = Some("YouTube API key cleared.".to_string());
-                        }
-                        Err(err) => {
-                            youtube_msg = Some(format!("Failed to clear API key: {err}"));
-                        }
-                    }
-                }
-            });
-        },
-    );
-
-    if let Some(ref msg) = youtube_msg {
-        ui.add_space(2.0);
-        ui.label(RichText::new(msg).size(11.0).color(theme.accent));
-    }
 
     section_header(ui, "STORAGE & STREAM CACHE", theme);
 
@@ -1891,8 +1794,6 @@ fn render_streaming_tab(
 
     ui.data_mut(|d| {
         d.insert_temp(cache_state_id, tab_cache);
-        d.insert_temp(youtube_input_id, youtube_input);
-        d.insert_temp(youtube_msg_id, youtube_msg);
         d.insert_temp(cache_msg_id, cache_msg);
         d.insert_temp(delete_msg_id, delete_msg);
     });

@@ -3,7 +3,7 @@ use crate::library::Database;
 use crate::streams::controller::StreamEvent;
 use crate::streams::credentials::CredentialStore;
 use crate::streams::playback::{
-    build_match_query, resolve_youtube_match, YouTubeAlternativeMatch,
+    build_match_query, resolve_youtube_match_for_track, YouTubeAlternativeMatch,
 };
 pub use crate::streams::provider::{DownloadFormat, DownloadJob, DownloadStatus, StreamTrack};
 use lofty::config::WriteOptions;
@@ -148,56 +148,116 @@ pub fn find_yt_dlp() -> Option<PathBuf> {
     None
 }
 
-/// Key-less YouTube video search fallback using yt-dlp or direct web scraping.
-pub fn resolve_youtube_match_keyless(
-    artist: &str,
-    title: &str,
-) -> Result<YouTubeAlternativeMatch, String> {
-    let query = build_match_query(artist, title);
+fn json_value_to_youtube_match(
+    val: &serde_json::Value,
+    fallback_artist: &str,
+    fallback_title: &str,
+) -> Option<YouTubeAlternativeMatch> {
+    let video_id = val.get("id").and_then(|v| v.as_str())?.trim();
+    if video_id.is_empty() {
+        return None;
+    }
+    let matched_title = val
+        .get("title")
+        .and_then(|v| v.as_str())
+        .unwrap_or(fallback_title)
+        .to_string();
+    let channel = val
+        .get("uploader")
+        .or_else(|| val.get("channel"))
+        .and_then(|v| v.as_str())
+        .unwrap_or(fallback_artist)
+        .to_string();
+    let duration = val
+        .get("duration")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let thumbnail_url = val
+        .get("thumbnail")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
 
-    // 1. Try yt-dlp JSON search if installed
+    Some(YouTubeAlternativeMatch {
+        video_id: video_id.to_string(),
+        title: matched_title,
+        channel_title: channel,
+        duration_secs: duration,
+        thumbnail_url,
+    })
+}
+
+/// Parse multi-line JSON objects emitted by `yt-dlp --flat-playlist --dump-json`.
+fn parse_yt_dlp_search_json(
+    stdout: &str,
+    fallback_artist: &str,
+    fallback_title: &str,
+) -> Vec<YouTubeAlternativeMatch> {
+    let mut matches = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            if let Some(m) = json_value_to_youtube_match(&val, fallback_artist, fallback_title) {
+                matches.push(m);
+            }
+        }
+    }
+    if matches.is_empty() {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(stdout.trim()) {
+            if let Some(m) = json_value_to_youtube_match(&val, fallback_artist, fallback_title) {
+                matches.push(m);
+            }
+        }
+    }
+    matches
+}
+
+/// Key-less YouTube video search fallback for a `StreamTrack` using `yt-dlp` (`ytsearch5:{query}`)
+/// ranked with `select_best_youtube_candidate`, falling back to direct web scraping.
+pub fn resolve_youtube_match_keyless_for_track(
+    track: &StreamTrack,
+) -> Result<YouTubeAlternativeMatch, String> {
+    let query = build_match_query(&track.artist, &track.title);
+
+    // 1. Try yt-dlp multi-candidate JSON search if installed
     if let Some(yt_dlp) = find_yt_dlp() {
-        let search_arg = format!("ytsearch1:{query}");
+        let search_arg = format!("ytsearch5:{query}");
         let output = silent_command(yt_dlp)
-            .args(["--dump-json", "--no-warnings", "--no-playlist", &search_arg])
+            .args([
+                "--flat-playlist",
+                "--dump-json",
+                "--no-warnings",
+                "--no-playlist",
+                &search_arg,
+            ])
             .output();
 
         if let Ok(out) = output {
             if out.status.success() {
                 let stdout = String::from_utf8_lossy(&out.stdout);
-                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&stdout) {
-                    if let Some(video_id) = val.get("id").and_then(|v| v.as_str()) {
-                        let matched_title = val
-                            .get("title")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or(title)
-                            .to_string();
-                        let channel = val
-                            .get("uploader")
-                            .or_else(|| val.get("channel"))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or(artist)
-                            .to_string();
-                        let duration = val
-                            .get("duration")
-                            .and_then(|v| v.as_f64())
-                            .unwrap_or(0.0);
-
-                        return Ok(YouTubeAlternativeMatch {
-                            video_id: video_id.to_string(),
-                            title: matched_title,
-                            channel_title: channel,
-                            duration_secs: duration,
-                            thumbnail_url: None,
-                        });
-                    }
+                let candidates = parse_yt_dlp_search_json(&stdout, &track.artist, &track.title);
+                if let Some(best) =
+                    crate::streams::matcher::select_best_youtube_candidate(track, &candidates)
+                {
+                    return Ok(best.clone());
                 }
             }
         }
     }
 
     // 2. Fall back to scraping YouTube search results via HTTP
-    scrape_youtube_search(&query, artist, title)
+    scrape_youtube_search(&query, &track.artist, &track.title)
+}
+
+/// Key-less YouTube video search fallback using yt-dlp or direct web scraping.
+pub fn resolve_youtube_match_keyless(
+    artist: &str,
+    title: &str,
+) -> Result<YouTubeAlternativeMatch, String> {
+    let track = StreamTrack::new("", title, artist, "", 0.0, None, "", "");
+    resolve_youtube_match_keyless_for_track(&track)
 }
 
 /// Fallback YouTube HTML scraper to resolve video ID without any API keys or CLI dependencies.
@@ -247,24 +307,23 @@ pub fn scrape_youtube_search(
     Err(format!("No YouTube video match found for query: '{query}'"))
 }
 
-/// Resolve a track pairing: first check SQLite cache, then YouTube Data API if key exists, then key-less fallback.
+/// Resolve a track pairing: first check SQLite cache (with TTL), then YouTube Data API if key exists, then key-less fallback.
 pub fn resolve_track_for_download(
     db: &Database,
     track: &StreamTrack,
 ) -> Result<YouTubeAlternativeMatch, String> {
-    let cache_key = if !track.id.is_empty() {
-        &track.id
-    } else {
-        &track.uri
-    };
+    let cache_key = track.provider_cache_key();
 
     // 1. Check SQLite cache
-    if let Ok(Some(cached)) = db.get_stream_match(cache_key) {
+    if let Ok(Some(cached)) = db.get_cached_stream_match(
+        &cache_key,
+        Some(crate::library::db::DEFAULT_STREAM_MATCH_TTL_SECS),
+    ) {
         return Ok(YouTubeAlternativeMatch {
-            video_id: cached.youtube_video_id,
-            title: cached.title,
+            video_id: cached.youtube_id,
+            title: cached.matched_title,
             channel_title: cached.channel,
-            duration_secs: cached.duration_secs,
+            duration_secs: cached.duration_secs as f64,
             thumbnail_url: track.art_url.clone(),
         });
     }
@@ -273,9 +332,9 @@ pub fn resolve_track_for_download(
     if let Ok(Some(api_key)) = CredentialStore::get_youtube_api_key() {
         let trimmed = api_key.trim();
         if !trimmed.is_empty() {
-            if let Ok(matched) = resolve_youtube_match(trimmed, &track.artist, &track.title) {
-                let _ = db.set_stream_match(
-                    cache_key,
+            if let Ok(matched) = resolve_youtube_match_for_track(trimmed, track) {
+                let _ = db.upsert_stream_match(
+                    &cache_key,
                     &matched.video_id,
                     &matched.title,
                     &matched.channel_title,
@@ -287,9 +346,9 @@ pub fn resolve_track_for_download(
     }
 
     // 3. Fall back to key-less search/scrape
-    let matched = resolve_youtube_match_keyless(&track.artist, &track.title)?;
-    let _ = db.set_stream_match(
-        cache_key,
+    let matched = resolve_youtube_match_keyless_for_track(track)?;
+    let _ = db.upsert_stream_match(
+        &cache_key,
         &matched.video_id,
         &matched.title,
         &matched.channel_title,
@@ -417,24 +476,23 @@ pub fn tag_downloaded_file(
 /// Maximum allowed size for streaming cache in bytes (500 MB).
 pub const MAX_STREAM_CACHE_BYTES: u64 = 500 * 1024 * 1024;
 
+fn strip_stream_id_prefix<'a>(raw: &'a str, provider: &str) -> &'a str {
+    let dynamic_prefix = format!("stream:{provider}:");
+    raw.strip_prefix("spotify:track:")
+        .or_else(|| raw.strip_prefix("stream:spotify:"))
+        .or_else(|| raw.strip_prefix("stream:deezer:"))
+        .or_else(|| raw.strip_prefix("deezer:track:"))
+        .or_else(|| raw.strip_prefix("deezer:"))
+        .or_else(|| raw.strip_prefix(&dynamic_prefix))
+        .unwrap_or(raw)
+}
+
 /// Helper to extract clean track ID for caching and lookup.
 pub fn extract_stream_track_id(track: &StreamTrack) -> String {
     if !track.id.is_empty() {
-        track
-            .id
-            .strip_prefix("spotify:track:")
-            .or_else(|| track.id.strip_prefix("stream:spotify:"))
-            .or_else(|| track.id.strip_prefix(&format!("stream:{}:", track.provider)))
-            .unwrap_or(&track.id)
-            .to_string()
+        strip_stream_id_prefix(&track.id, &track.provider).to_string()
     } else if !track.uri.is_empty() {
-        track
-            .uri
-            .strip_prefix("spotify:track:")
-            .or_else(|| track.uri.strip_prefix("stream:spotify:"))
-            .or_else(|| track.uri.strip_prefix(&format!("stream:{}:", track.provider)))
-            .unwrap_or(&track.uri)
-            .to_string()
+        strip_stream_id_prefix(&track.uri, &track.provider).to_string()
     } else {
         sanitize_filename(&format!("{}_{}", track.artist, track.title))
     }
@@ -603,25 +661,69 @@ pub fn cache_stream_track_in_dir(
 
     let safe_id = sanitize_filename(&spotify_id);
     let cache_path = cache_dir.join(format!("eclipse_stream_{safe_id}.mp3"));
+    let cancel_flag = AtomicBool::new(false);
 
-    // 2. Resolve audio stream match (video_id)
-    let video_id = if track.provider.eq_ignore_ascii_case("youtube") && !track.id.is_empty() && track.id.len() == 11 {
-        track.id.clone()
+    // 2. Resolve audio stream match (video_id) and download via yt-dlp.
+    // If a cached match fails to download, invalidate it and re-resolve + retry once.
+    let saved_path = if track.provider.eq_ignore_ascii_case("youtube")
+        && !track.id.is_empty()
+        && track.id.len() == 11
+    {
+        download_audio_with_ytdlp(&track.id, &cache_path, DownloadFormat::Mp3, &cancel_flag)?
     } else {
         let db = match db_path {
             Some(p) => Database::open_at(p),
             None => Database::open(),
         }
         .map_err(|e| format!("Failed to open library database: {e}"))?;
-        let api_key = CredentialStore::get_youtube_api_key().ok().flatten();
-        let matched = crate::streams::playback::resolve_or_cached_match(&db, api_key.as_deref(), track)
-            .map_err(|e| format!("Failed to match stream track: {e}"))?;
-        matched.video_id
-    };
 
-    // 3. Download audio stream using yt-dlp to cache_path
-    let cancel_flag = AtomicBool::new(false);
-    let saved_path = download_audio_with_ytdlp(&video_id, &cache_path, DownloadFormat::Mp3, &cancel_flag)?;
+        let cache_key = track.provider_cache_key();
+        let cached_match = db
+            .get_cached_stream_match(
+                &cache_key,
+                Some(crate::library::db::DEFAULT_STREAM_MATCH_TTL_SECS),
+            )
+            .ok()
+            .flatten();
+
+        let (video_id, from_cache) = if let Some(cached) = cached_match {
+            (cached.youtube_id, true)
+        } else {
+            let api_key = CredentialStore::get_youtube_api_key().ok().flatten();
+            let matched = crate::streams::playback::resolve_or_cached_match(
+                &db,
+                api_key.as_deref(),
+                track,
+            )
+            .map_err(|e| format!("Failed to match stream track: {e}"))?;
+            (matched.video_id, false)
+        };
+
+        match download_audio_with_ytdlp(&video_id, &cache_path, DownloadFormat::Mp3, &cancel_flag) {
+            Ok(p) => p,
+            Err(first_err) if from_cache => {
+                let _ = db.invalidate_stream_match(&cache_key);
+                let api_key = CredentialStore::get_youtube_api_key().ok().flatten();
+                let re_matched = crate::streams::playback::resolve_or_cached_match(
+                    &db,
+                    api_key.as_deref(),
+                    track,
+                )
+                .map_err(|e| {
+                    format!(
+                        "Failed to re-resolve stream track after cache invalidation ({first_err}): {e}"
+                    )
+                })?;
+                download_audio_with_ytdlp(
+                    &re_matched.video_id,
+                    &cache_path,
+                    DownloadFormat::Mp3,
+                    &cancel_flag,
+                )?
+            }
+            Err(e) => return Err(e),
+        }
+    };
 
     // 4. Prune cache to maintain size limit (MAX_STREAM_CACHE_BYTES)
     let _ = prune_stream_cache_dir(cache_dir, MAX_STREAM_CACHE_BYTES);
@@ -1264,7 +1366,7 @@ fn spawn_download_worker(
             let db_opt = open_db().ok();
             let matched = match &db_opt {
                 Some(db) => resolve_track_for_download(db, &track),
-                None => resolve_youtube_match_keyless(&track.artist, &track.title),
+                None => resolve_youtube_match_keyless_for_track(&track),
             };
 
             let matched_video = match matched {
@@ -1788,9 +1890,9 @@ mod tests {
             "spotify",
         );
 
-        // Pre-populate match cache
-        db.set_stream_match(
-            &track.id,
+        // Pre-populate match cache using provider_cache_key
+        db.upsert_stream_match(
+            &track.provider_cache_key(),
             "a5uQMwRMHcs",
             "Daft Punk - Instant Crush ft. Julian Casablancas",
             "Daft Punk",
@@ -2266,5 +2368,41 @@ mod tests {
         assert!(recent[0].added_at >= now - 5.0);
         assert_eq!(recent[0].relative_added_str(), "today");
         assert_eq!(recent[1].relative_added_str(), "5 d");
+    }
+
+    #[test]
+    fn test_extract_stream_track_id_strips_deezer_and_spotify_prefixes() {
+        let dz_direct = StreamTrack::new("deezer:987654", "Title", "Artist", "Album", 200.0, None, "deezer:987654", "deezer");
+        assert_eq!(extract_stream_track_id(&dz_direct), "987654");
+
+        let dz_stream = StreamTrack::new("stream:deezer:555111", "Title", "Artist", "Album", 200.0, None, "stream:deezer:555111", "deezer");
+        assert_eq!(extract_stream_track_id(&dz_stream), "555111");
+
+        let sp_track = StreamTrack::new("spotify:track:abcXYZ", "Title", "Artist", "Album", 200.0, None, "spotify:track:abcXYZ", "spotify");
+        assert_eq!(extract_stream_track_id(&sp_track), "abcXYZ");
+    }
+
+    #[test]
+    fn test_parse_yt_dlp_search_json_multi_line_and_select_best() {
+        let ndjson = r#"{"id":"mv_vid","title":"M83 - Midnight City (Official Video)","uploader":"M83VEVO","duration":285.0}
+{"id":"topic_vid","title":"Midnight City","channel":"M83 - Topic","duration":243.0}
+{"id":"live_vid","title":"Midnight City (Live)","uploader":"Random Live","duration":250.0}"#;
+
+        let track = StreamTrack::new(
+            "deezer:101",
+            "Midnight City",
+            "M83",
+            "Hurry Up, We're Dreaming",
+            243.0,
+            None,
+            "deezer:101",
+            "deezer",
+        );
+
+        let candidates = parse_yt_dlp_search_json(ndjson, &track.artist, &track.title);
+        assert_eq!(candidates.len(), 3);
+        let best = crate::streams::matcher::select_best_youtube_candidate(&track, &candidates)
+            .expect("select best candidate");
+        assert_eq!(best.video_id, "topic_vid");
     }
 }

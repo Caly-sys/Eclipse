@@ -168,6 +168,7 @@ impl Track {
         self.format.eq_ignore_ascii_case("STREAM")
             || self.path.starts_with("stream:")
             || self.path.starts_with("spotify:")
+            || self.path.starts_with("deezer:")
             || self.path.starts_with("youtube:")
             || self.path.starts_with("http://")
             || self.path.starts_with("https://")
@@ -185,6 +186,8 @@ impl Track {
             let prov = parts.get(1).copied().unwrap_or("spotify");
             let track_id = parts.get(2).copied().unwrap_or(&self.path);
             (prov.to_string(), track_id.to_string())
+        } else if self.path.starts_with("deezer:") {
+            ("deezer".to_string(), self.path.clone())
         } else if self.path.starts_with("spotify:") {
             let parts: Vec<&str> = self.path.split(':').collect();
             let track_id = parts.last().copied().unwrap_or(&self.path);
@@ -563,6 +566,15 @@ mod tests {
         let yt_st = yt_track.to_stream_track().expect("yt stream track");
         assert_eq!(yt_st.provider, "youtube");
         assert_eq!(yt_st.id, "dQw4w9WgXcQ");
+
+        let mut dz_track = sample_track();
+        dz_track.path = "deezer:3135553".to_string();
+        dz_track.format = "STREAM".to_string();
+        assert!(dz_track.is_stream());
+        let dz_st = dz_track.to_stream_track().expect("deezer stream track");
+        assert_eq!(dz_st.provider, "deezer");
+        assert_eq!(dz_st.id, "deezer:3135553");
+        assert_eq!(dz_st.uri, "deezer:3135553");
     }
 
     #[test]

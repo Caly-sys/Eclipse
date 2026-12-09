@@ -265,6 +265,7 @@ fn is_remote_or_stream_key(key_path: &str) -> bool {
     key_path.starts_with(ARTIST_PROFILE_KEY_PREFIX)
         || key_path.starts_with("stream:")
         || key_path.starts_with("spotify:")
+        || key_path.starts_with("deezer:")
         || key_path.starts_with("http://")
         || key_path.starts_with("https://")
 }

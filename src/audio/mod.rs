@@ -458,6 +458,36 @@ impl PlayerController {
         }
     }
 
+    /// Play a stream track queue cleanly while preserving `StreamTrack.art_url` and provider metadata.
+    pub fn play_stream_track_queue(
+        &mut self,
+        playlist_context: Option<String>,
+        stream_tracks: &[StreamTrack],
+        start_index: usize,
+    ) {
+        if stream_tracks.is_empty() {
+            return;
+        }
+        let idx = start_index.min(stream_tracks.len() - 1);
+        let selected = stream_tracks[idx].clone();
+        let track_list: Vec<Track> = stream_tracks.iter().map(|st| st.to_track()).collect();
+        self.play_track_in_playlist(playlist_context, track_list, idx);
+
+        if selected.is_available_locally() {
+            return;
+        }
+        if let Some((_, ref mut pending)) = self.pending_stream_play {
+            if pending.id == selected.id || pending.uri == selected.uri {
+                pending.art_url = selected.art_url.clone();
+            }
+        }
+        if let Some(ref mut active) = self.active_stream_track {
+            if active.id == selected.id || active.uri == selected.uri {
+                active.art_url = selected.art_url;
+            }
+        }
+    }
+
     pub fn set_queue_paused_with_context(
         &mut self,
         playlist_id: Option<String>,
@@ -553,8 +583,20 @@ impl PlayerController {
 
         if track.is_stream() {
             self.engine.stop();
-            if let Some(stream_track) = track.to_stream_track() {
-                let req_id = self.switch_to_stream("spotify", Some(stream_track.clone()));
+            if let Some(mut stream_track) = track.to_stream_track() {
+                if let Some(ref existing) = self.active_stream_track {
+                    if (existing.id == stream_track.id || existing.uri == stream_track.uri)
+                        && stream_track.art_url.is_none()
+                    {
+                        stream_track.art_url = existing.art_url.clone();
+                    }
+                }
+                let prov = if stream_track.provider.trim().is_empty() {
+                    "spotify".to_string()
+                } else {
+                    stream_track.provider.clone()
+                };
+                let req_id = self.switch_to_stream(&prov, Some(stream_track.clone()));
                 self.pending_stream_play = Some((req_id, stream_track));
                 self.is_buffering_stream = true;
             }
@@ -1354,7 +1396,13 @@ impl PlayerController {
     /// Enqueue a track into the user queue (Tier 1). If the track is not already in the
     /// playback queue, it is appended to `self.queue` first.
     pub fn enqueue_track(&mut self, track: Track, play_next: bool) {
-        let idx = if let Some(pos) = self.queue.iter().position(|t| t.id == track.id) {
+        let idx = if let Some(pos) = self.queue.iter().position(|t| {
+            if track.id != 0 {
+                t.id == track.id
+            } else {
+                !track.path.is_empty() && t.path == track.path
+            }
+        }) {
             pos
         } else {
             let new_pos = self.queue.len();

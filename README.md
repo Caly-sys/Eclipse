@@ -2,7 +2,7 @@
 
 Music, in the dark. Eclipse is a local-first music player for Windows, written in Rust, with a dark purple interface built on [egui](https://github.com/emilk/egui). Point it at your music folder and it stays out of the way.
 
-[![Release](https://img.shields.io/badge/release-v1.3.1-7c3aed?style=flat-square)](https://github.com/Caly-sys/Eclipse/releases/tag/v1.3.1)
+[![Release](https://img.shields.io/badge/release-v1.4.0-7c3aed?style=flat-square)](https://github.com/Caly-sys/Eclipse/releases/tag/v1.4.0)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-3b82f6?style=flat-square)](https://github.com/Caly-sys/Eclipse/releases)
 [![Rust](https://img.shields.io/badge/rust-1.88%2B-ea580c?style=flat-square)](https://www.rust-lang.org)
 [![License](https://img.shields.io/badge/license-MIT-10b981?style=flat-square)](LICENSE)
@@ -43,7 +43,7 @@ CLI Mode is a fullscreen terminal view, available on the terminal themes and via
 
 The **Explore** page browses Deezer charts, genres, new releases and curated playlists, and searches tracks, albums and artists. No account or login is needed. Eclipse only finds the audio on YouTube when you press play, then pre-matches the next track so the transition is quick.
 
-You can also import a public Spotify track, album or playlist link from the **Import URL** tab. Match the tracks against your local files, save them as a playlist, stream them, or download them as M4A or MP3. Searching YouTube Music works with your own API key.
+You can also import a public Spotify track, album or playlist link from the **Import URL** tab. Match the tracks against your local files, save them as a playlist, stream them, or download them as M4A or MP3.
 
 ### Updates
 
@@ -119,10 +119,6 @@ YouTube audio is lossy, so downloads are M4A or MP3 and Eclipse doesn't upscale 
 
 Downloads go to the `Downloads` subfolder of the first music folder in **Settings > Library**. If none is set, they fall back to your Windows `Music\Downloads` folder.
 
-### YouTube API key (optional)
-
-You can play and download imported tracks without a key. Searching YouTube Music and picking alternative matches does need a [YouTube Data API v3 key](https://developers.google.com/youtube/v3/getting-started). Add it in **Settings > Streaming** and click **Save**. It is stored in Windows Credential Manager, and Google applies a daily quota to API use.
-
 ## Known issues
 
 - Equalizer DSP, buffer size and Smart LUFS measurement are hidden from Settings until their audio-thread hooks are implemented.
@@ -141,7 +137,7 @@ You can play and download imported tracks without a key. Searching YouTube Music
 | `%APPDATA%\Eclipse\stream_cache\` | Streamed audio |
 | `%TEMP%\eclipse_art_cache\` | Temporary cover art |
 
-To reset the app, close it and delete `%APPDATA%\Eclipse`. That removes your playlists and history. Your YouTube API key lives elsewhere, so use **Clear** in **Settings > Streaming** to remove it.
+To reset the app, close it and delete `%APPDATA%\Eclipse`. That removes your playlists and history.
 
 When a track has no genre, Eclipse stores the fetched genre in SQLite. Writing genre tags back into your audio files is opt-in under **Settings > Library**.
 
@@ -154,7 +150,7 @@ Eclipse has no telemetry. It connects to these services, and only for the featur
 | LRCLIB | Lyrics, when none are found locally |
 | iTunes Search and Deezer | Missing genres and cover art |
 | Spotify | Imported link details and cover art |
-| YouTube and Google APIs | Search, matching, streaming and downloads |
+| YouTube | Finding and streaming audio for tracks you play or download |
 | GitHub Releases | Update checks and downloads |
 
 ## Build from source
@@ -177,7 +173,7 @@ src/
 ├── audio/       Playback engine, queue, decoder, visualizer
 ├── library/     SQLite database, scanner, folder watcher, metadata lookup
 ├── lyrics/      LRC parser and LRCLIB client
-├── streams/     Deezer catalog, Spotify import, YouTube matching, downloads
+├── streams/     Deezer catalog, Spotify import, track matching, downloads
 ├── updater.rs   Dual-mode auto-updater (Velopack + standalone)
 └── ui/          egui views, CLI Mode, changelog, themes, mini-player, tray
 ```

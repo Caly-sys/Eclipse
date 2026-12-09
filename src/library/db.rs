@@ -26,6 +26,7 @@ const TRACK_SELECT_COLS_T: &str = "t.id, t.path, COALESCE(t.title,''), COALESCE(
     t.trim_start_ms, t.trim_end_ms";
 
 pub const MIN_TRIM_SPAN_MS: u64 = 1_000;
+pub const DEFAULT_STREAM_MATCH_TTL_SECS: i64 = 30 * 24 * 60 * 60;
 
 /// Normalizes and validates non-destructive intro/outro trim bounds against track duration.
 pub fn validate_trim_bounds(
@@ -193,14 +194,13 @@ impl Database {
             CREATE INDEX IF NOT EXISTS ix_stream_cache_key ON stream_cache(key);
 
             CREATE TABLE IF NOT EXISTS stream_match_cache (
-                spotify_id TEXT PRIMARY KEY,
+                provider_key TEXT PRIMARY KEY,
                 youtube_video_id TEXT NOT NULL,
                 title TEXT NOT NULL,
                 channel TEXT NOT NULL,
                 duration_secs REAL NOT NULL,
                 updated_at REAL NOT NULL
             );
-            CREATE INDEX IF NOT EXISTS ix_stream_match_cache_spotify ON stream_match_cache(spotify_id);
 
             CREATE TABLE IF NOT EXISTS lyrics_cache (
                 track_key TEXT PRIMARY KEY,
@@ -250,6 +250,23 @@ impl Database {
                 conn.execute_batch("ALTER TABLE tracks ADD COLUMN trim_end_ms INTEGER DEFAULT NULL;")?;
             }
         }
+
+        // Migrate legacy `stream_match_cache(spotify_id, ...)` to `provider_key` before indexing.
+        let mut sm_stmt = conn.prepare("PRAGMA table_info(stream_match_cache)")?;
+        let sm_cols: Vec<String> = sm_stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .filter_map(|r| r.ok())
+            .collect();
+        if sm_cols.iter().any(|c| c == "spotify_id") && !sm_cols.iter().any(|c| c == "provider_key")
+        {
+            conn.execute_batch(
+                "ALTER TABLE stream_match_cache RENAME COLUMN spotify_id TO provider_key;",
+            )?;
+        }
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS ix_stream_match_cache_provider ON stream_match_cache(provider_key);",
+        )?;
+
         Ok(())
     }
 
@@ -951,12 +968,82 @@ impl Database {
         Ok(())
     }
 
-    /// Retrieve a cached stream match pairing (e.g. spotify_id -> youtube_video_id).
+    /// Retrieve a cached stream match pairing with optional TTL staleness check (in seconds).
+    pub fn get_cached_stream_match(
+        &self,
+        provider_key: &str,
+        max_age_secs: Option<i64>,
+    ) -> Result<Option<StreamMatchCacheEntry>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT provider_key, youtube_video_id, title, channel, duration_secs, updated_at
+             FROM stream_match_cache WHERE provider_key = ?1",
+        )?;
+        let mut rows = stmt.query(params![provider_key])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+
+        let duration_f: f64 = row.get(4)?;
+        let updated_f: f64 = row.get(5)?;
+        if let Some(max_age) = max_age_secs {
+            let now_secs = now_unix_secs();
+            if max_age <= 0 || (now_secs - updated_f) > max_age as f64 {
+                return Ok(None);
+            }
+        }
+
+        Ok(Some(StreamMatchCacheEntry {
+            provider_key: row.get(0)?,
+            youtube_id: row.get(1)?,
+            matched_title: row.get(2)?,
+            channel: row.get(3)?,
+            duration_secs: duration_f.round() as i64,
+            updated_at: updated_f as i64,
+        }))
+    }
+
+    /// Cache or update a stream match pairing keyed by provider key.
+    pub fn upsert_stream_match(
+        &self,
+        provider_key: &str,
+        youtube_id: &str,
+        matched_title: &str,
+        channel: &str,
+        duration_secs: f64,
+    ) -> Result<()> {
+        let conn = self.lock_conn();
+        let now = now_unix_secs();
+        conn.execute(
+            "INSERT INTO stream_match_cache (provider_key, youtube_video_id, title, channel, duration_secs, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(provider_key) DO UPDATE SET
+                 youtube_video_id = excluded.youtube_video_id,
+                 title = excluded.title,
+                 channel = excluded.channel,
+                 duration_secs = excluded.duration_secs,
+                 updated_at = excluded.updated_at;",
+            params![provider_key, youtube_id, matched_title, channel, duration_secs, now],
+        )?;
+        Ok(())
+    }
+
+    /// Invalidate (delete) a cached stream match pairing by provider key.
+    pub fn invalidate_stream_match(&self, provider_key: &str) -> Result<()> {
+        let conn = self.lock_conn();
+        conn.execute(
+            "DELETE FROM stream_match_cache WHERE provider_key = ?1",
+            params![provider_key],
+        )?;
+        Ok(())
+    }
+
+    /// Retrieve a cached stream match pairing (e.g. provider_key -> youtube_video_id).
     pub fn get_stream_match(&self, spotify_id: &str) -> Result<Option<StreamMatchRecord>> {
         let conn = self.lock_conn();
         let mut stmt = conn.prepare(
-            "SELECT spotify_id, youtube_video_id, title, channel, duration_secs, updated_at
-             FROM stream_match_cache WHERE spotify_id = ?1",
+            "SELECT provider_key, youtube_video_id, title, channel, duration_secs, updated_at
+             FROM stream_match_cache WHERE provider_key = ?1",
         )?;
         let mut rows = stmt.query(params![spotify_id])?;
         if let Some(row) = rows.next()? {
@@ -982,33 +1069,12 @@ impl Database {
         channel: &str,
         duration_secs: f64,
     ) -> Result<()> {
-        let conn = self.lock_conn();
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs_f64();
-        conn.execute(
-            "INSERT INTO stream_match_cache (spotify_id, youtube_video_id, title, channel, duration_secs, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(spotify_id) DO UPDATE SET
-                 youtube_video_id = excluded.youtube_video_id,
-                 title = excluded.title,
-                 channel = excluded.channel,
-                 duration_secs = excluded.duration_secs,
-                 updated_at = excluded.updated_at;",
-            params![spotify_id, youtube_video_id, title, channel, duration_secs, now],
-        )?;
-        Ok(())
+        self.upsert_stream_match(spotify_id, youtube_video_id, title, channel, duration_secs)
     }
 
     /// Delete a cached stream match pairing.
     pub fn delete_stream_match(&self, spotify_id: &str) -> Result<()> {
-        let conn = self.lock_conn();
-        conn.execute(
-            "DELETE FROM stream_match_cache WHERE spotify_id = ?1",
-            params![spotify_id],
-        )?;
-        Ok(())
+        self.invalidate_stream_match(spotify_id)
     }
 
     /// Clear all cached stream match pairings.
@@ -1675,6 +1741,17 @@ fn is_path_under_root(track_path: &std::path::Path, root: &std::path::Path) -> b
     false
 }
 
+/// Cached stream match entry returned by TTL-aware provider-key lookups.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamMatchCacheEntry {
+    pub provider_key: String,
+    pub youtube_id: String,
+    pub matched_title: String,
+    pub channel: String,
+    pub duration_secs: i64,
+    pub updated_at: i64,
+}
+
 /// Cached stream match pairing record stored in SQLite.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct StreamMatchRecord {
@@ -1986,6 +2063,102 @@ mod tests {
         db.clear_stream_match_cache()?;
         assert_eq!(db.get_stream_match("s1")?, None);
         assert_eq!(db.get_stream_match("s2")?, None);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_legacy_stream_match_cache_migration_preserves_rows() -> Result<()> {
+        let temp = tempfile::TempDir::new().expect("create temp dir");
+        let db_path = temp.path().join("legacy_library.db");
+
+        {
+            let conn = Connection::open(&db_path)?;
+            conn.execute_batch(
+                "CREATE TABLE stream_match_cache (
+                    spotify_id TEXT PRIMARY KEY,
+                    youtube_video_id TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    channel TEXT NOT NULL,
+                    duration_secs REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+                CREATE INDEX ix_stream_match_cache_spotify ON stream_match_cache(spotify_id);
+                INSERT INTO stream_match_cache (spotify_id, youtube_video_id, title, channel, duration_secs, updated_at)
+                VALUES ('legacy_sp_1', 'yt_legacy_1', 'Legacy Song', 'Artist - Topic', 205.0, 1700000000.0);",
+            )?;
+        }
+
+        // First open migrates spotify_id -> provider_key without failing on legacy index
+        let db = Database::open_at(&db_path)?;
+        let entry = db
+            .get_cached_stream_match("legacy_sp_1", None)?
+            .expect("legacy row preserved after migration");
+        assert_eq!(entry.provider_key, "legacy_sp_1");
+        assert_eq!(entry.youtube_id, "yt_legacy_1");
+        assert_eq!(entry.matched_title, "Legacy Song");
+        assert_eq!(entry.channel, "Artist - Topic");
+        assert_eq!(entry.duration_secs, 205);
+
+        let legacy_compat = db
+            .get_stream_match("legacy_sp_1")?
+            .expect("legacy getter works post-migration");
+        assert_eq!(legacy_compat.spotify_id, "legacy_sp_1");
+
+        // Verify column rename and idempotent second open
+        {
+            let conn = db.lock_conn();
+            let mut stmt = conn.prepare("PRAGMA table_info(stream_match_cache)")?;
+            let cols: Vec<String> = stmt
+                .query_map([], |row| row.get::<_, String>(1))?
+                .filter_map(|r| r.ok())
+                .collect();
+            assert!(cols.iter().any(|c| c == "provider_key"));
+            assert!(!cols.iter().any(|c| c == "spotify_id"));
+        }
+        drop(db);
+
+        let db_reopened = Database::open_at(&db_path)?;
+        assert!(db_reopened.get_cached_stream_match("legacy_sp_1", None)?.is_some());
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_stream_match_cache_ttl_and_invalidate_round_trip() -> Result<()> {
+        let temp = tempfile::TempDir::new().expect("create temp dir");
+        let db_path = temp.path().join("ttl_library.db");
+        let db = Database::open_at(&db_path)?;
+
+        let key = "deezer:123456";
+        db.upsert_stream_match(key, "yt_123", "Sample Title", "Sample - Topic", 198.4)?;
+
+        let fresh = db
+            .get_cached_stream_match(key, Some(DEFAULT_STREAM_MATCH_TTL_SECS))?
+            .expect("fresh entry must be returned");
+        assert_eq!(fresh.provider_key, key);
+        assert_eq!(fresh.youtube_id, "yt_123");
+        assert_eq!(fresh.matched_title, "Sample Title");
+        assert_eq!(fresh.channel, "Sample - Topic");
+        assert_eq!(fresh.duration_secs, 198);
+        assert!(fresh.updated_at > 0);
+
+        // Backdate updated_at by 120 seconds to verify TTL expiry
+        {
+            let conn = db.lock_conn();
+            let expired_ts = now_unix_secs() - 120.0;
+            conn.execute(
+                "UPDATE stream_match_cache SET updated_at = ?1 WHERE provider_key = ?2",
+                params![expired_ts, key],
+            )?;
+        }
+
+        assert_eq!(db.get_cached_stream_match(key, Some(60))?, None);
+        assert_eq!(db.get_cached_stream_match(key, Some(0))?, None);
+        assert!(db.get_cached_stream_match(key, None)?.is_some());
+
+        db.invalidate_stream_match(key)?;
+        assert_eq!(db.get_cached_stream_match(key, None)?, None);
 
         Ok(())
     }

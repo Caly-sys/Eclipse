@@ -572,7 +572,6 @@ impl Default for LyricsSettings {
 #[serde(default)]
 pub struct StreamingSettings {
     pub show_spotify: bool,
-    pub show_youtube_music: bool,
     pub enable_streaming: bool,
     pub preferred_download_format: String,
 }
@@ -581,7 +580,6 @@ impl Default for StreamingSettings {
     fn default() -> Self {
         Self {
             show_spotify: true,
-            show_youtube_music: true,
             enable_streaming: false,
             preferred_download_format: "M4A".to_string(),
         }
@@ -1541,7 +1539,6 @@ mod tests {
         assert!((cfg.lyrics.lyrics_font_size - 18.0).abs() < 1e-6);
 
         assert!(cfg.streaming.show_spotify);
-        assert!(cfg.streaming.show_youtube_music);
         assert!(!cfg.streaming.enable_streaming);
 
         assert_eq!(cfg.shortcuts.play_pause, "Space");
@@ -1783,6 +1780,7 @@ mod tests {
 
         let json = r#"{"show_spotify":true,"show_youtube_music":true,"enable_streaming":false}"#;
         let streaming: StreamingSettings = serde_json::from_str(json).expect("deserialize legacy streaming settings");
+        assert!(streaming.show_spotify);
         assert_eq!(streaming.preferred_download_format, "M4A");
     }
 

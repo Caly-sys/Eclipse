@@ -1,4 +1,8 @@
 use crate::streams::credentials::CredentialStore;
+use crate::streams::deezer::{
+    ChartBundle, DeezerAlbumDetail, DeezerArtistDetail, DeezerClient, DeezerPlaylist,
+    DeezerPlaylistDetail, DeezerSearchBundle, GenreItem,
+};
 use crate::streams::playback::{
     prefetch_next_track_match, search_youtube_alternatives, select_alternative_match,
     YouTubeAlternativeMatch, YouTubeWebviewPlayer,
@@ -68,6 +72,17 @@ pub enum StreamCommand {
     ClearCompletedDownloads,
     SetMusicFolders(Vec<String>),
     SetWriteGenreTags(bool),
+    LoadDeezerGenres,
+    LoadDeezerCharts { req_id: u64, genre_id: u64 },
+    SearchDeezer { req_id: u64, query: String },
+    LoadDeezerAlbum { req_id: u64, album_id: u64 },
+    LoadDeezerArtist { req_id: u64, artist_id: u64 },
+    LoadDeezerPlaylist {
+        req_id: u64,
+        playlist_id: u64,
+        summary_hint: Option<DeezerPlaylist>,
+    },
+    AddStreamTrackToPlaylist { playlist_id: i64, track: StreamTrack },
     Shutdown,
 }
 
@@ -144,11 +159,62 @@ pub enum StreamEvent {
         spotify_id: String,
         matched: YouTubeAlternativeMatch,
     },
+    DeezerGenresLoaded(Result<Vec<GenreItem>, String>),
+    DeezerChartsLoaded {
+        req_id: u64,
+        genre_id: u64,
+        result: Result<ChartBundle, String>,
+    },
+    DeezerSearchLoaded {
+        req_id: u64,
+        query: String,
+        result: Result<DeezerSearchBundle, String>,
+    },
+    DeezerAlbumLoaded {
+        req_id: u64,
+        album_id: u64,
+        result: Result<DeezerAlbumDetail, String>,
+    },
+    DeezerArtistLoaded {
+        req_id: u64,
+        artist_id: u64,
+        result: Result<DeezerArtistDetail, String>,
+    },
+    DeezerPlaylistLoaded {
+        req_id: u64,
+        playlist_id: u64,
+        result: Result<DeezerPlaylistDetail, String>,
+    },
+    StreamTrackAddedToPlaylist {
+        playlist_id: i64,
+        track_title: String,
+    },
     Error {
         provider_id: String,
         action: String,
         message: String,
     },
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DeezerHubState {
+    pub genres: Vec<GenreItem>,
+    pub genres_loading: bool,
+    pub charts: Option<ChartBundle>,
+    pub charts_genre_id: u64,
+    pub charts_loading: bool,
+    pub charts_error: Option<String>,
+    pub charts_req_id: u64,
+    pub search: Option<DeezerSearchBundle>,
+    pub search_loading: bool,
+    pub search_error: Option<String>,
+    pub search_req_id: u64,
+    pub album_detail: Option<DeezerAlbumDetail>,
+    pub artist_detail: Option<DeezerArtistDetail>,
+    pub playlist_detail: Option<DeezerPlaylistDetail>,
+    pub drilldown_loading: bool,
+    pub drilldown_error: Option<String>,
+    pub drilldown_req_id: u64,
 }
 
 pub type StreamAction = StreamCommand;
@@ -178,6 +244,8 @@ pub struct StreamController {
     pub shutdown_flag: Arc<AtomicBool>,
     latest_stream_req_id: u64,
     data_dir: Option<std::path::PathBuf>,
+    repaint_ctx: Arc<Mutex<Option<egui::Context>>>,
+    pub deezer: DeezerHubState,
 }
 
 impl StreamController {
@@ -231,6 +299,8 @@ impl StreamController {
         let worker_prefetch_running = prefetch_running.clone();
         let worker_shutdown_flag = shutdown_flag.clone();
         let worker_data_dir = data_dir.clone();
+        let repaint_ctx = Arc::new(Mutex::new(None));
+        let worker_repaint_ctx = repaint_ctx.clone();
 
         let worker_handle = thread::Builder::new()
             .name("eclipse-stream-worker".to_string())
@@ -246,6 +316,7 @@ impl StreamController {
                     worker_prefetch_running,
                     worker_shutdown_flag,
                     worker_data_dir,
+                    worker_repaint_ctx,
                 );
             })
             .ok();
@@ -274,6 +345,19 @@ impl StreamController {
             shutdown_flag,
             latest_stream_req_id: 0,
             data_dir,
+            repaint_ctx,
+            deezer: DeezerHubState::default(),
+        }
+    }
+
+    /// Store the egui context so background workers can wake the UI immediately on completion.
+    pub fn set_repaint_ctx(&self, ctx: egui::Context) {
+        let mut guard = match self.repaint_ctx.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if guard.is_none() {
+            *guard = Some(ctx);
         }
     }
 
@@ -361,7 +445,9 @@ impl StreamController {
     }
 
     pub fn next(&mut self, provider_id: &str) {
-        if (provider_id.eq_ignore_ascii_case("youtube") || provider_id.eq_ignore_ascii_case("spotify"))
+        if (provider_id.eq_ignore_ascii_case("youtube")
+            || provider_id.eq_ignore_ascii_case("spotify")
+            || provider_id.eq_ignore_ascii_case("deezer"))
             && self.has_next_in_queue()
         {
             self.play_next_in_queue();
@@ -373,7 +459,9 @@ impl StreamController {
     }
 
     pub fn prev(&mut self, provider_id: &str) {
-        if (provider_id.eq_ignore_ascii_case("youtube") || provider_id.eq_ignore_ascii_case("spotify"))
+        if (provider_id.eq_ignore_ascii_case("youtube")
+            || provider_id.eq_ignore_ascii_case("spotify")
+            || provider_id.eq_ignore_ascii_case("deezer"))
             && self.stream_queue_index.map(|i| i > 0).unwrap_or(false)
         {
             self.play_prev_in_queue();
@@ -560,6 +648,87 @@ impl StreamController {
         self.is_busy = true;
         self.last_error = None;
         let _ = self.send(StreamCommand::SaveImportedPlaylist { name, tracks });
+    }
+
+    /// Fetch Deezer public music genres in the background.
+    pub fn load_deezer_genres(&mut self) {
+        self.deezer.genres_loading = true;
+        let _ = self.send(StreamCommand::LoadDeezerGenres);
+    }
+
+    /// Fetch Deezer public Top Charts (genre_id = 0) or Genre Charts off the UI thread.
+    pub fn load_deezer_charts(&mut self, genre_id: u64) {
+        self.deezer.charts_req_id = self.deezer.charts_req_id.wrapping_add(1).max(1);
+        let req_id = self.deezer.charts_req_id;
+        self.deezer.charts_genre_id = genre_id;
+        self.deezer.charts_loading = true;
+        self.deezer.charts_error = None;
+        let _ = self.send(StreamCommand::LoadDeezerCharts { req_id, genre_id });
+    }
+
+    /// Search Deezer tracks, albums, and artists off the UI thread.
+    pub fn search_deezer(&mut self, query: &str) {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.deezer.search_req_id = self.deezer.search_req_id.wrapping_add(1).max(1);
+        let req_id = self.deezer.search_req_id;
+        self.deezer.search_loading = true;
+        self.deezer.search_error = None;
+        let _ = self.send(StreamCommand::SearchDeezer {
+            req_id,
+            query: trimmed.to_string(),
+        });
+    }
+
+    /// Fetch a full Deezer album tracklist off the UI thread.
+    pub fn load_deezer_album(&mut self, album_id: u64) {
+        self.deezer.drilldown_req_id = self.deezer.drilldown_req_id.wrapping_add(1).max(1);
+        let req_id = self.deezer.drilldown_req_id;
+        self.deezer.album_detail = None;
+        self.deezer.artist_detail = None;
+        self.deezer.playlist_detail = None;
+        self.deezer.drilldown_loading = true;
+        self.deezer.drilldown_error = None;
+        let _ = self.send(StreamCommand::LoadDeezerAlbum { req_id, album_id });
+    }
+
+    /// Fetch a Deezer artist profile and top tracks off the UI thread.
+    pub fn load_deezer_artist(&mut self, artist_id: u64) {
+        self.deezer.drilldown_req_id = self.deezer.drilldown_req_id.wrapping_add(1).max(1);
+        let req_id = self.deezer.drilldown_req_id;
+        self.deezer.album_detail = None;
+        self.deezer.artist_detail = None;
+        self.deezer.playlist_detail = None;
+        self.deezer.drilldown_loading = true;
+        self.deezer.drilldown_error = None;
+        let _ = self.send(StreamCommand::LoadDeezerArtist { req_id, artist_id });
+    }
+
+    /// Fetch a curated Deezer playlist tracklist off the UI thread.
+    pub fn load_deezer_playlist(
+        &mut self,
+        playlist_id: u64,
+        summary_hint: Option<DeezerPlaylist>,
+    ) {
+        self.deezer.drilldown_req_id = self.deezer.drilldown_req_id.wrapping_add(1).max(1);
+        let req_id = self.deezer.drilldown_req_id;
+        self.deezer.album_detail = None;
+        self.deezer.artist_detail = None;
+        self.deezer.playlist_detail = None;
+        self.deezer.drilldown_loading = true;
+        self.deezer.drilldown_error = None;
+        let _ = self.send(StreamCommand::LoadDeezerPlaylist {
+            req_id,
+            playlist_id,
+            summary_hint,
+        });
+    }
+
+    /// Add a streaming track cleanly into an existing local playlist on the background worker.
+    pub fn add_stream_track_to_playlist(&self, playlist_id: i64, track: StreamTrack) {
+        let _ = self.send(StreamCommand::AddStreamTrackToPlaylist { playlist_id, track });
     }
 
     /// Set the default audio format for future downloads.
@@ -891,7 +1060,150 @@ impl StreamController {
                             }
                         }
                     }
+                    let mark_local = |list: &mut Vec<StreamTrack>| {
+                        for t in list.iter_mut() {
+                            if t.id == *job_id || t.uri == *job_id {
+                                t.set_local_match(*local_track_id, &path_str);
+                            }
+                        }
+                    };
+                    if let Some(ref mut charts) = self.deezer.charts {
+                        mark_local(&mut charts.tracks);
+                    }
+                    if let Some(ref mut search) = self.deezer.search {
+                        mark_local(&mut search.tracks);
+                    }
+                    if let Some(ref mut album) = self.deezer.album_detail {
+                        mark_local(&mut album.tracks);
+                    }
+                    if let Some(ref mut artist) = self.deezer.artist_detail {
+                        mark_local(&mut artist.top_tracks);
+                    }
                 }
+                StreamEvent::DeezerGenresLoaded(ref res) => {
+                    self.deezer.genres_loading = false;
+                    if let Ok(genres) = res {
+                        self.deezer.genres = genres.clone();
+                    }
+                }
+                StreamEvent::DeezerChartsLoaded {
+                    req_id,
+                    genre_id,
+                    ref result,
+                } => {
+                    if *req_id != 0
+                        && self.deezer.charts_req_id != 0
+                        && *req_id != self.deezer.charts_req_id
+                    {
+                        continue;
+                    }
+                    self.deezer.charts_loading = false;
+                    self.deezer.charts_genre_id = *genre_id;
+                    match result {
+                        Ok(bundle) => {
+                            self.deezer.charts = Some(bundle.clone());
+                            self.deezer.charts_error = None;
+                        }
+                        Err(e) => {
+                            self.deezer.charts_error = Some(e.clone());
+                        }
+                    }
+                }
+                StreamEvent::DeezerSearchLoaded {
+                    req_id,
+                    query: _,
+                    ref result,
+                } => {
+                    if *req_id != 0
+                        && self.deezer.search_req_id != 0
+                        && *req_id != self.deezer.search_req_id
+                    {
+                        continue;
+                    }
+                    self.deezer.search_loading = false;
+                    match result {
+                        Ok(bundle) => {
+                            self.deezer.search = Some(bundle.clone());
+                            self.deezer.search_error = None;
+                        }
+                        Err(e) => {
+                            self.deezer.search_error = Some(e.clone());
+                        }
+                    }
+                }
+                StreamEvent::DeezerAlbumLoaded {
+                    req_id,
+                    album_id: _,
+                    ref result,
+                } => {
+                    if *req_id != 0
+                        && self.deezer.drilldown_req_id != 0
+                        && *req_id != self.deezer.drilldown_req_id
+                    {
+                        continue;
+                    }
+                    self.deezer.drilldown_loading = false;
+                    match result {
+                        Ok(detail) => {
+                            self.deezer.album_detail = Some(detail.clone());
+                            self.deezer.artist_detail = None;
+                            self.deezer.playlist_detail = None;
+                            self.deezer.drilldown_error = None;
+                        }
+                        Err(e) => {
+                            self.deezer.drilldown_error = Some(e.clone());
+                        }
+                    }
+                }
+                StreamEvent::DeezerArtistLoaded {
+                    req_id,
+                    artist_id: _,
+                    ref result,
+                } => {
+                    if *req_id != 0
+                        && self.deezer.drilldown_req_id != 0
+                        && *req_id != self.deezer.drilldown_req_id
+                    {
+                        continue;
+                    }
+                    self.deezer.drilldown_loading = false;
+                    match result {
+                        Ok(detail) => {
+                            self.deezer.artist_detail = Some(detail.clone());
+                            self.deezer.album_detail = None;
+                            self.deezer.playlist_detail = None;
+                            self.deezer.drilldown_error = None;
+                        }
+                        Err(e) => {
+                            self.deezer.drilldown_error = Some(e.clone());
+                        }
+                    }
+                }
+                StreamEvent::DeezerPlaylistLoaded {
+                    req_id,
+                    playlist_id: _,
+                    ref result,
+                } => {
+                    if *req_id != 0
+                        && self.deezer.drilldown_req_id != 0
+                        && *req_id != self.deezer.drilldown_req_id
+                    {
+                        continue;
+                    }
+                    self.deezer.drilldown_loading = false;
+                    match result {
+                        Ok(detail) => {
+                            self.deezer.playlist_detail = Some(detail.clone());
+                            self.deezer.album_detail = None;
+                            self.deezer.artist_detail = None;
+                            self.deezer.drilldown_error = None;
+                        }
+                        Err(e) => {
+                            self.deezer.drilldown_error = Some(e.clone());
+                        }
+                    }
+                }
+                StreamEvent::StreamTrackAddedToPlaylist { .. } => {}
                 StreamEvent::DownloadFailed { job_id, error } => {
                     if let Some(job) = self.download_jobs.iter_mut().find(|j| j.id == *job_id || j.track.id == *job_id) {
                         job.status = DownloadStatus::Failed(error.clone());
@@ -1204,6 +1516,25 @@ fn run_prefetch_loop(
     }
 }
 
+fn wake_ui(repaint_ctx: &Arc<Mutex<Option<egui::Context>>>) {
+    let guard = match repaint_ctx.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    if let Some(ref ctx) = *guard {
+        ctx.request_repaint();
+    }
+}
+
+fn emit_event(
+    tx: &Sender<StreamEvent>,
+    repaint_ctx: &Arc<Mutex<Option<egui::Context>>>,
+    event: StreamEvent,
+) {
+    let _ = tx.send(event);
+    wake_ui(repaint_ctx);
+}
+
 /// Worker thread loop: executes network I/O and provider requests off the UI thread.
 #[allow(clippy::too_many_arguments)]
 fn run_stream_worker(
@@ -1217,7 +1548,9 @@ fn run_stream_worker(
     prefetch_running: Arc<AtomicBool>,
     shutdown_flag: Arc<AtomicBool>,
     data_dir: Option<std::path::PathBuf>,
+    repaint_ctx: Arc<Mutex<Option<egui::Context>>>,
 ) {
+    let deezer_client = Arc::new(DeezerClient::new());
     let mut provider_map: HashMap<String, usize> = HashMap::new();
     for (idx, p) in providers.iter().enumerate() {
         provider_map.insert(p.id().to_lowercase(), idx);
@@ -1888,6 +2221,172 @@ fn run_stream_worker(
                 StreamCommand::SetWriteGenreTags(enabled) => {
                     download_manager.set_write_genre_tags(enabled);
                 }
+                StreamCommand::LoadDeezerGenres => {
+                    let client = deezer_client.clone();
+                    let tx = event_tx.clone();
+                    let rc = repaint_ctx.clone();
+                    thread::spawn(move || {
+                        let res = client.fetch_genres().map_err(|e| e.to_string());
+                        emit_event(&tx, &rc, StreamEvent::DeezerGenresLoaded(res));
+                    });
+                }
+                StreamCommand::LoadDeezerCharts { req_id, genre_id } => {
+                    let client = deezer_client.clone();
+                    let tx = event_tx.clone();
+                    let rc = repaint_ctx.clone();
+                    thread::spawn(move || {
+                        let res = if genre_id == 0 {
+                            client.fetch_top_chart()
+                        } else {
+                            client.fetch_genre_chart(genre_id)
+                        }
+                        .map_err(|e| e.to_string());
+                        emit_event(
+                            &tx,
+                            &rc,
+                            StreamEvent::DeezerChartsLoaded {
+                                req_id,
+                                genre_id,
+                                result: res,
+                            },
+                        );
+                    });
+                }
+                StreamCommand::SearchDeezer { req_id, query } => {
+                    let client = deezer_client.clone();
+                    let tx = event_tx.clone();
+                    let rc = repaint_ctx.clone();
+                    thread::spawn(move || {
+                        let res = client.search(&query).map_err(|e| e.to_string());
+                        emit_event(
+                            &tx,
+                            &rc,
+                            StreamEvent::DeezerSearchLoaded {
+                                req_id,
+                                query,
+                                result: res,
+                            },
+                        );
+                    });
+                }
+                StreamCommand::LoadDeezerAlbum { req_id, album_id } => {
+                    let client = deezer_client.clone();
+                    let tx = event_tx.clone();
+                    let rc = repaint_ctx.clone();
+                    thread::spawn(move || {
+                        let res = client.fetch_album(album_id).map_err(|e| e.to_string());
+                        emit_event(
+                            &tx,
+                            &rc,
+                            StreamEvent::DeezerAlbumLoaded {
+                                req_id,
+                                album_id,
+                                result: res,
+                            },
+                        );
+                    });
+                }
+                StreamCommand::LoadDeezerArtist { req_id, artist_id } => {
+                    let client = deezer_client.clone();
+                    let tx = event_tx.clone();
+                    let rc = repaint_ctx.clone();
+                    thread::spawn(move || {
+                        let res = client.fetch_artist_top(artist_id).map_err(|e| e.to_string());
+                        emit_event(
+                            &tx,
+                            &rc,
+                            StreamEvent::DeezerArtistLoaded {
+                                req_id,
+                                artist_id,
+                                result: res,
+                            },
+                        );
+                    });
+                }
+                StreamCommand::LoadDeezerPlaylist {
+                    req_id,
+                    playlist_id,
+                    summary_hint,
+                } => {
+                    let client = deezer_client.clone();
+                    let tx = event_tx.clone();
+                    let rc = repaint_ctx.clone();
+                    thread::spawn(move || {
+                        let res = client
+                            .fetch_playlist(playlist_id, summary_hint)
+                            .map_err(|e| e.to_string());
+                        emit_event(
+                            &tx,
+                            &rc,
+                            StreamEvent::DeezerPlaylistLoaded {
+                                req_id,
+                                playlist_id,
+                                result: res,
+                            },
+                        );
+                    });
+                }
+                StreamCommand::AddStreamTrackToPlaylist { playlist_id, track } => {
+                    let tx = event_tx.clone();
+                    let rc = repaint_ctx.clone();
+                    let worker_data_dir = data_dir.clone();
+                    thread::spawn(move || {
+                        let track_title = track.display_title().to_string();
+                        match open_db_in_data_dir(worker_data_dir.as_deref()) {
+                            Ok(db) => {
+                                let tid_res = if let Some(local_id) = track.local_track_id {
+                                    match db.get_track_by_id(local_id) {
+                                        Ok(Some(_)) => Ok(local_id),
+                                        _ => crate::streams::matcher::insert_or_get_stream_track(
+                                            &db, &track,
+                                        ),
+                                    }
+                                } else {
+                                    crate::streams::matcher::insert_or_get_stream_track(&db, &track)
+                                };
+                                match tid_res {
+                                    Ok(tid) => match db.add_track_to_playlist(playlist_id, tid) {
+                                        Ok(()) => emit_event(
+                                            &tx,
+                                            &rc,
+                                            StreamEvent::StreamTrackAddedToPlaylist {
+                                                playlist_id,
+                                                track_title,
+                                            },
+                                        ),
+                                        Err(e) => emit_event(
+                                            &tx,
+                                            &rc,
+                                            StreamEvent::Error {
+                                                provider_id: "library".to_string(),
+                                                action: "add_to_playlist".to_string(),
+                                                message: format!("Failed to add track to playlist: {e}"),
+                                            },
+                                        ),
+                                    },
+                                    Err(e) => emit_event(
+                                        &tx,
+                                        &rc,
+                                        StreamEvent::Error {
+                                            provider_id: "library".to_string(),
+                                            action: "add_to_playlist".to_string(),
+                                            message: e,
+                                        },
+                                    ),
+                                }
+                            }
+                            Err(e) => emit_event(
+                                &tx,
+                                &rc,
+                                StreamEvent::Error {
+                                    provider_id: "library".to_string(),
+                                    action: "add_to_playlist".to_string(),
+                                    message: format!("Failed to open database: {e}"),
+                                },
+                            ),
+                        }
+                    });
+                }
             }
         }
 
@@ -2556,6 +3055,8 @@ mod tests {
             shutdown_flag: Arc::new(AtomicBool::new(false)),
             latest_stream_req_id: 0,
             data_dir: None,
+            repaint_ctx: Arc::new(Mutex::new(None)),
+            deezer: DeezerHubState::default(),
         };
 
         let track = StreamTrack::new(
@@ -3146,5 +3647,50 @@ mod tests {
         }
 
         assert_eq!(got_req_id, Some(42));
+    }
+
+    #[test]
+    fn test_deezer_hub_stale_req_id_discarded_and_add_to_playlist_isolated() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let db = crate::library::Database::open_at(&dir.path().join("library.db")).expect("db");
+        let pl_id = db.create_playlist("Deezer Picks").expect("create playlist");
+
+        let (provider, _) = TestProvider::new();
+        let mut controller = StreamController::new_with_data_dir(
+            vec![Box::new(provider)],
+            dir.path().to_path_buf(),
+        );
+
+        let track = StreamTrack::new(
+            "deezer:3135556",
+            "One More Time",
+            "Daft Punk",
+            "Discovery",
+            320.0,
+            Some("https://example.invalid/cover.jpg".to_string()),
+            "deezer:3135556",
+            "deezer",
+        );
+
+        controller.add_stream_track_to_playlist(pl_id, track);
+
+        let mut added = false;
+        let start = std::time::Instant::now();
+        while start.elapsed() < Duration::from_secs(2) {
+            for ev in controller.update() {
+                if let StreamEvent::StreamTrackAddedToPlaylist { playlist_id, .. } = ev {
+                    assert_eq!(playlist_id, pl_id);
+                    added = true;
+                }
+            }
+            if added {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(added, "StreamTrackAddedToPlaylist event should arrive");
+        let tracks = db.get_playlist_tracks(pl_id).expect("playlist tracks");
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].path, "deezer:3135556");
     }
 }

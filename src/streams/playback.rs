@@ -245,6 +245,19 @@ pub fn search_youtube_alternatives(
     Ok(results)
 }
 
+/// Resolve a track via YouTube Data API v3 (`search` for `{artist} - {title}`),
+/// fetching up to 8 candidates and ranking them against the source `StreamTrack`.
+pub fn resolve_youtube_match_for_track(
+    api_key: &str,
+    track: &StreamTrack,
+) -> Result<YouTubeAlternativeMatch, String> {
+    let query = build_match_query(&track.artist, &track.title);
+    let alternatives = search_youtube_alternatives(api_key, &query, 8)?;
+    crate::streams::matcher::select_best_youtube_candidate(track, &alternatives)
+        .cloned()
+        .ok_or_else(|| format!("No YouTube match found for query: '{query}'"))
+}
+
 /// Resolve a track via YouTube Data API v3 (`search` for `{artist} - {title}`).
 pub fn resolve_youtube_match(
     api_key: &str,
@@ -259,42 +272,41 @@ pub fn resolve_youtube_match(
         .ok_or_else(|| format!("No YouTube match found for query: '{query}'"))
 }
 
-/// Retrieve a cached pairing from SQLite or resolve it on-demand via YouTube Data API.
+/// Retrieve a cached pairing from SQLite (respecting TTL) or resolve it on-demand.
 pub fn resolve_or_cached_match(
     db: &Database,
     api_key: Option<&str>,
     track: &StreamTrack,
 ) -> Result<YouTubeAlternativeMatch, String> {
-    // 1. Check SQLite match cache
-    let cache_key = if !track.id.is_empty() {
-        &track.id
-    } else {
-        &track.uri
-    };
+    // 1. Check SQLite match cache with TTL
+    let cache_key = track.provider_cache_key();
 
-    if let Ok(Some(cached)) = db.get_stream_match(cache_key) {
+    if let Ok(Some(cached)) = db.get_cached_stream_match(
+        &cache_key,
+        Some(crate::library::db::DEFAULT_STREAM_MATCH_TTL_SECS),
+    ) {
         return Ok(YouTubeAlternativeMatch {
-            video_id: cached.youtube_video_id,
-            title: cached.title,
+            video_id: cached.youtube_id,
+            title: cached.matched_title,
             channel_title: cached.channel,
-            duration_secs: cached.duration_secs,
+            duration_secs: cached.duration_secs as f64,
             thumbnail_url: track.art_url.clone(),
         });
     }
 
     // 2. Resolve on-demand: try YouTube Data API if key configured, else key-less fallback
     let matched = if let Some(key) = api_key.map(|s| s.trim()).filter(|s| !s.is_empty()) {
-        match resolve_youtube_match(key, &track.artist, &track.title) {
+        match resolve_youtube_match_for_track(key, track) {
             Ok(m) => m,
-            Err(_) => crate::streams::downloader::resolve_youtube_match_keyless(&track.artist, &track.title)?,
+            Err(_) => crate::streams::downloader::resolve_youtube_match_keyless_for_track(track)?,
         }
     } else {
-        crate::streams::downloader::resolve_youtube_match_keyless(&track.artist, &track.title)?
+        crate::streams::downloader::resolve_youtube_match_keyless_for_track(track)?
     };
 
     // 3. Cache pairing in SQLite for instant future plays
-    let _ = db.set_stream_match(
-        cache_key,
+    let _ = db.upsert_stream_match(
+        &cache_key,
         &matched.video_id,
         &matched.title,
         &matched.channel_title,
@@ -311,27 +323,35 @@ pub fn prefetch_next_track_match(
     next_track: StreamTrack,
 ) {
     thread::spawn(move || {
-        let key = if !next_track.id.is_empty() {
-            &next_track.id
-        } else {
-            &next_track.uri
-        };
+        let cache_key = next_track.provider_cache_key();
 
-        // If already in SQLite cache, nothing to do
-        if let Ok(Some(_)) = db.get_stream_match(key) {
+        // If already in SQLite cache (and fresh), nothing to do
+        if let Ok(Some(_)) = db.get_cached_stream_match(
+            &cache_key,
+            Some(crate::library::db::DEFAULT_STREAM_MATCH_TTL_SECS),
+        ) {
             return;
         }
 
-        if let Some(ref api_k) = api_key {
-            if let Ok(matched) = resolve_youtube_match(api_k, &next_track.artist, &next_track.title) {
-                let _ = db.set_stream_match(
-                    key,
-                    &matched.video_id,
-                    &matched.title,
-                    &matched.channel_title,
-                    matched.duration_secs,
-                );
-            }
+        let matched = if let Some(key) = api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            resolve_youtube_match_for_track(key, &next_track)
+                .or_else(|_| crate::streams::downloader::resolve_youtube_match_keyless_for_track(&next_track))
+        } else {
+            crate::streams::downloader::resolve_youtube_match_keyless_for_track(&next_track)
+        };
+
+        if let Ok(matched) = matched {
+            let _ = db.upsert_stream_match(
+                &cache_key,
+                &matched.video_id,
+                &matched.title,
+                &matched.channel_title,
+                matched.duration_secs,
+            );
         }
     });
 }

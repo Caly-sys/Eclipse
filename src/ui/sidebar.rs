@@ -19,7 +19,6 @@ pub enum NavTab {
     RandomDiscovery,
     // Stream
     Spotify,
-    YouTubeMusic,
     // Playlists
     Playlists,
     Playlist(i64),

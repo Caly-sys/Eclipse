@@ -2,6 +2,24 @@
 
 All notable changes to Eclipse are documented in this file.
 
+## [v1.4.0] - 2026-12-09
+
+### Added
+- **Explore Hub**: A zero-login streaming page built on Deezer's public catalog with Top Charts, genre filters, new releases, curated playlists, and track, album and artist search. Album, artist and playlist pages open with Play All, Shuffle, Save as Playlist and Download.
+- **Persistent Match Cache**: Matches between a streamed track and its audio source are saved in SQLite, so replays start without searching again. Dead sources are re-matched automatically.
+- **Next-Track Pre-Matching**: Audio is only resolved when you press play, and the next track in the chart or album is matched quietly in the background.
+
+### Improved
+- **Precision Matcher**: Candidates are ranked by duration (within 5 seconds is preferred, more than 15 seconds off is penalized), official audio and Topic channels are favored, and live, cover, nightcore, slowed, sped-up and remix uploads are penalized unless the source title says so.
+- **Editorial Explore Layout**: Full-width featured banner, frameless cover shelf, and a balanced two-column split with Top Tracks, Curated Playlists and New Releases on the left and Browse Genres and Top Artists on the right.
+- **Import URL**: Spotify link import now lives inside Explore as the Import URL tab.
+
+### Changed
+- **YouTube Music view removed**: The YouTube Music sidebar page, its search, and the YouTube Data API key settings are gone. Streaming and downloads still use yt-dlp in the background.
+
+### Fixed
+- Explore covers keep a strict square aspect ratio, cards no longer render with white backgrounds, and scrolling no longer paints over the title bar.
+
 ## [v1.3.1] - 2026-12-08
 
 ### Added

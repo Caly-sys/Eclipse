@@ -3922,6 +3922,7 @@ impl App for EclipseApp {
         }
         self.art_manager.update(ctx);
 
+        self.stream_controller.set_repaint_ctx(ctx.clone());
         let stream_events = self.stream_controller.update();
         for event in stream_events {
             match event {
@@ -4042,6 +4043,52 @@ impl App for EclipseApp {
                 }
                 crate::streams::controller::StreamEvent::AlternativeSelected { spotify_id, matched } => {
                     self.set_status(&format!("Match updated for {spotify_id}: {}", matched.title));
+                }
+                crate::streams::controller::StreamEvent::StreamTrackAddedToPlaylist {
+                    track_title,
+                    ..
+                } => {
+                    let msg = format!("Added '{}' to playlist", track_title);
+                    self.set_status(&msg);
+                    self.streams_state.status_msg = Some((msg, false));
+                    self.reload_data();
+                    ctx.request_repaint();
+                }
+                crate::streams::controller::StreamEvent::DeezerGenresLoaded(ref res) => {
+                    if let Err(err) = res {
+                        self.set_status(&format!("Deezer genres error: {}", err));
+                    }
+                    ctx.request_repaint();
+                }
+                crate::streams::controller::StreamEvent::DeezerChartsLoaded { ref result, .. } => {
+                    if let Err(err) = result {
+                        self.set_status(&format!("Deezer charts error: {}", err));
+                    }
+                    ctx.request_repaint();
+                }
+                crate::streams::controller::StreamEvent::DeezerSearchLoaded { ref result, .. } => {
+                    if let Err(err) = result {
+                        self.set_status(&format!("Deezer search error: {}", err));
+                    }
+                    ctx.request_repaint();
+                }
+                crate::streams::controller::StreamEvent::DeezerAlbumLoaded { ref result, .. } => {
+                    if let Err(err) = result {
+                        self.set_status(&format!("Deezer album error: {}", err));
+                    }
+                    ctx.request_repaint();
+                }
+                crate::streams::controller::StreamEvent::DeezerArtistLoaded { ref result, .. } => {
+                    if let Err(err) = result {
+                        self.set_status(&format!("Deezer artist error: {}", err));
+                    }
+                    ctx.request_repaint();
+                }
+                crate::streams::controller::StreamEvent::DeezerPlaylistLoaded { ref result, .. } => {
+                    if let Err(err) = result {
+                        self.set_status(&format!("Deezer playlist error: {}", err));
+                    }
+                    ctx.request_repaint();
                 }
                 crate::streams::controller::StreamEvent::Error { provider_id, action, message } => {
                     self.player.is_buffering_stream = false;
@@ -4522,7 +4569,6 @@ impl App for EclipseApp {
                                         self.tracks.len(),
                                         self.playlists.len(),
                                         self.cfg.streaming.enable_streaming && self.cfg.streaming.show_spotify,
-                                        self.cfg.streaming.enable_streaming && self.cfg.streaming.show_youtube_music,
                                         Some(&mut self.art_manager),
                                     );
                                 },
@@ -4566,7 +4612,7 @@ impl App for EclipseApp {
                                         vec2(center_w, workspace_height),
                                         Layout::top_down(egui::Align::Min),
                                         |ui| {
-                                        let center_frame = if self.current_tab == NavTab::Home {
+                                        let center_frame = if self.current_tab == NavTab::Home || self.current_tab == NavTab::Spotify {
                                             egui::Frame::none()
                                                 .fill(palette.bg_center)
                                                 .rounding(Rounding::ZERO)
@@ -4902,16 +4948,7 @@ impl App for EclipseApp {
                                         &self.theme,
                                         &mut self.streams_state,
                                         &mut self.art_manager,
-                                        &mut on_navigate,
-                                    );
-                                }
-                                NavTab::YouTubeMusic => {
-                                    render_youtube_view(
-                                        ui,
-                                        &mut self.stream_controller,
-                                        &mut self.player,
-                                        &self.theme,
-                                        &mut self.streams_state,
+                                        &self.playlists,
                                         &mut on_navigate,
                                     );
                                 }

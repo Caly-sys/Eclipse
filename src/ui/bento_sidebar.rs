@@ -41,7 +41,6 @@ pub fn render_bento_sidebar(
     total_tracks: usize,
     total_playlists: usize,
     show_spotify: bool,
-    show_youtube: bool,
     mut art_manager: Option<&mut AlbumArtManager>,
 ) -> BentoSidebarAction {
     let palette = theme.bento_palette();
@@ -105,7 +104,7 @@ pub fn render_bento_sidebar(
                     render_nav_item(ui, current_tab, NavTab::RandomDiscovery, Icon::Dices, "Random Discovery", is_collapsed, None, &palette, &mut action);
 
                     // Section 3: STREAM
-                    if show_spotify || show_youtube {
+                    if show_spotify {
                         ui.add_space(6.0);
                         if !is_collapsed {
                             section_header(ui, "STREAM", None, &palette);
@@ -113,12 +112,7 @@ pub fn render_bento_sidebar(
                             collapsed_divider(ui, &palette);
                         }
 
-                        if show_spotify {
-                            render_nav_item(ui, current_tab, NavTab::Spotify, Icon::Spotify, "Spotify", is_collapsed, None, &palette, &mut action);
-                        }
-                        if show_youtube {
-                            render_nav_item(ui, current_tab, NavTab::YouTubeMusic, Icon::YouTube, "YouTube Music", is_collapsed, None, &palette, &mut action);
-                        }
+                        render_nav_item(ui, current_tab, NavTab::Spotify, Icon::Disc, "Explore", is_collapsed, None, &palette, &mut action);
                     }
 
                     ui.add_space(6.0);
@@ -749,7 +743,6 @@ mod tests {
                     320,
                     1,
                     true,
-                    true,
                     None,
                 );
 
@@ -774,7 +767,6 @@ mod tests {
                     &theme,
                     150,
                     0,
-                    false,
                     false,
                     None,
                 );

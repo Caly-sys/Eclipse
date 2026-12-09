@@ -1,5 +1,6 @@
 use crate::library::db::Database;
 use crate::library::model::Track;
+use crate::streams::playback::YouTubeAlternativeMatch;
 use crate::streams::provider::StreamTrack;
 
 pub const DEFAULT_DURATION_TOLERANCE_SECS: f64 = 5.0;
@@ -532,6 +533,146 @@ pub fn save_imported_playlist(
     })
 }
 
+const YOUTUBE_UNWANTED_KEYWORDS: &[&str] = &[
+    "live",
+    "cover",
+    "karaoke",
+    "nightcore",
+    "sped up",
+    "speed up",
+    "slowed",
+    "reverb",
+    "8d",
+    "instrumental",
+    "remix",
+    "1 hour",
+    "10 hours",
+    "loop",
+    "reaction",
+];
+
+/// Checks whether `keyword` appears in `haystack_lower` at alphanumeric word boundaries.
+fn contains_keyword_word_boundary(haystack_lower: &str, keyword: &str) -> bool {
+    for (idx, _) in haystack_lower.match_indices(keyword) {
+        let before_ok = haystack_lower[..idx]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric());
+        let after_ok = haystack_lower[idx + keyword.len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric());
+        if before_ok && after_ok {
+            return true;
+        }
+    }
+    false
+}
+
+/// Scores a YouTube search candidate against a source `StreamTrack` for audio-first matching.
+pub fn score_youtube_candidate(source: &StreamTrack, candidate: &YouTubeAlternativeMatch) -> f64 {
+    let s_title = normalize_string(&source.title);
+    let s_artist = normalize_string(&source.artist);
+    let s_primary = primary_artist(&source.artist);
+
+    let c_title = normalize_string(&candidate.title);
+    let c_channel = normalize_string(&candidate.channel_title);
+
+    let mut score = 0.0;
+
+    // 1. Base title match (+60 exact / +35 containment / token overlap)
+    if !s_title.is_empty() && !c_title.is_empty() {
+        if s_title == c_title {
+            score += 60.0;
+        } else if c_title.contains(&s_title) || s_title.contains(&c_title) {
+            score += 35.0;
+        } else {
+            let s_tokens: Vec<&str> = s_title.split_whitespace().collect();
+            let c_tokens: Vec<&str> = c_title.split_whitespace().collect();
+            if !s_tokens.is_empty() && !c_tokens.is_empty() {
+                let overlap = s_tokens.iter().filter(|t| c_tokens.contains(t)).count();
+                if overlap > 0 {
+                    score += (overlap as f64 / s_tokens.len() as f64) * 30.0;
+                }
+            }
+        }
+    }
+
+    // 2. Artist match (+35 if artist appears in channel or title)
+    let artist_matches = (!s_artist.is_empty()
+        && (c_channel.contains(&s_artist) || c_title.contains(&s_artist)))
+        || (!s_primary.is_empty()
+            && (c_channel.contains(&s_primary) || c_title.contains(&s_primary)))
+        || (s_primary.chars().count() >= 3
+            && (c_channel.replace(' ', "").contains(&s_primary.replace(' ', ""))
+                || c_title.replace(' ', "").contains(&s_primary.replace(' ', ""))));
+    if artist_matches {
+        score += 35.0;
+    }
+
+    // 3. Duration closeness when both durations are known
+    if source.duration_secs > 0.0 && candidate.duration_secs > 0.0 {
+        let delta = (source.duration_secs - candidate.duration_secs).abs();
+        if delta <= 5.0 {
+            score += 45.0 - delta * 4.0;
+        } else if delta <= 15.0 {
+            score += 10.0 - (delta - 5.0) * 2.0;
+        } else {
+            score += -60.0 - (delta - 15.0).min(120.0) * 1.5;
+        }
+    }
+
+    // 4. Channel & audio hygiene
+    let cand_channel_lower = candidate.channel_title.trim().to_lowercase();
+    let cand_title_lower = candidate.title.to_lowercase();
+    if cand_channel_lower.ends_with(" - topic") {
+        score += 35.0;
+    }
+    if cand_title_lower.contains("official audio") {
+        score += 18.0;
+    }
+    if cand_channel_lower.contains("vevo")
+        || (!s_artist.is_empty() && c_channel == s_artist)
+        || (!s_primary.is_empty() && c_channel == s_primary)
+    {
+        score += 15.0;
+    }
+    if cand_title_lower.contains("official music video")
+        || cand_title_lower.contains("official video")
+        || cand_title_lower.contains("(mv)")
+    {
+        score -= 8.0;
+    }
+
+    // 5. Unwanted keyword penalty unless explicitly present in source title
+    let src_title_lower = source.title.to_lowercase();
+    let cand_combined_lower = format!("{cand_title_lower} {cand_channel_lower}");
+    if YOUTUBE_UNWANTED_KEYWORDS.iter().any(|kw| {
+        contains_keyword_word_boundary(&cand_combined_lower, kw)
+            && !contains_keyword_word_boundary(&src_title_lower, kw)
+    }) {
+        score -= 55.0;
+    }
+
+    score
+}
+
+/// Selects the highest-scoring YouTube candidate for a source `StreamTrack`.
+pub fn select_best_youtube_candidate<'a>(
+    source: &StreamTrack,
+    candidates: &'a [YouTubeAlternativeMatch],
+) -> Option<&'a YouTubeAlternativeMatch> {
+    let mut best: Option<(&'a YouTubeAlternativeMatch, f64)> = None;
+    for cand in candidates {
+        let score = score_youtube_candidate(source, cand);
+        match best {
+            Some((_, best_score)) if best_score >= score => {}
+            _ => best = Some((cand, score)),
+        }
+    }
+    best.map(|(cand, _)| cand)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -800,5 +941,156 @@ mod tests {
         // Turkish capital 'İ' expands from 2 bytes to 3 bytes under to_lowercase().
         assert_eq!(primary_artist("İstanbul feat. Artist"), "istanbul");
         assert_eq!(normalize_string("İstanbul feat. Guest"), "istanbul");
+    }
+
+    #[test]
+    fn test_youtube_candidate_prefers_topic_audio_over_mv_live_and_slowed() {
+        let source = StreamTrack::new(
+            "sp_midnight",
+            "Midnight City",
+            "M83",
+            "Hurry Up, We're Dreaming",
+            243.0,
+            None,
+            "spotify:track:midnight",
+            "spotify",
+        );
+
+        let mv = YouTubeAlternativeMatch::new(
+            "mv_intro",
+            "M83 - Midnight City (Official Video)",
+            "M83VEVO",
+            288.0, // +45s intro
+            None,
+        );
+        let live = YouTubeAlternativeMatch::new(
+            "live_1",
+            "M83 - Midnight City (Live at Glastonbury)",
+            "Festival Channel",
+            245.0,
+            None,
+        );
+        let slowed = YouTubeAlternativeMatch::new(
+            "slowed_1",
+            "Midnight City (Slowed + Reverb Cover)",
+            "LoFi Edits",
+            243.0,
+            None,
+        );
+        let topic = YouTubeAlternativeMatch::new(
+            "topic_1",
+            "Midnight City",
+            "M83 - Topic",
+            243.0,
+            None,
+        );
+
+        let candidates = vec![mv, live, slowed, topic];
+        let best = select_best_youtube_candidate(&source, &candidates).expect("best candidate");
+        assert_eq!(best.video_id, "topic_1");
+    }
+
+    #[test]
+    fn test_youtube_candidate_allows_intentional_remix_and_live_source_tracks() {
+        let remix_source = StreamTrack::new(
+            "dz_remix",
+            "Song (Remix)",
+            "Artist A",
+            "Album",
+            210.0,
+            None,
+            "deezer:1",
+            "deezer",
+        );
+        let remix_cand = YouTubeAlternativeMatch::new(
+            "yt_remix",
+            "Song (Remix)",
+            "Artist A - Topic",
+            210.0,
+            None,
+        );
+        let cover_cand = YouTubeAlternativeMatch::new(
+            "yt_cover",
+            "Song (Cover)",
+            "Random Singer",
+            210.0,
+            None,
+        );
+
+        assert!(
+            score_youtube_candidate(&remix_source, &remix_cand)
+                > score_youtube_candidate(&remix_source, &cover_cand)
+        );
+        // Intentional remix is not penalized (-55), unlike unrelated cover
+        let remix_score = score_youtube_candidate(&remix_source, &remix_cand);
+        assert!(remix_score > 140.0, "expected unpenalized remix score, got {remix_score}");
+
+        let live_source = StreamTrack::new(
+            "dz_live",
+            "Song (Live at Budokan)",
+            "Artist B",
+            "Live Album",
+            300.0,
+            None,
+            "deezer:2",
+            "deezer",
+        );
+        let live_cand = YouTubeAlternativeMatch::new(
+            "yt_live",
+            "Song (Live at Budokan)",
+            "Artist B - Topic",
+            300.0,
+            None,
+        );
+        let karaoke_cand = YouTubeAlternativeMatch::new(
+            "yt_karaoke",
+            "Song (Karaoke)",
+            "Karaoke Channel",
+            300.0,
+            None,
+        );
+        let live_score = score_youtube_candidate(&live_source, &live_cand);
+        assert!(live_score > 140.0, "expected unpenalized live score, got {live_score}");
+        assert!(live_score > score_youtube_candidate(&live_source, &karaoke_cand));
+    }
+
+    #[test]
+    fn test_youtube_candidate_cjk_topic_beats_karaoke_and_cover() {
+        let source = StreamTrack::new(
+            "dz_gunjo",
+            "群青",
+            "YOASOBI",
+            "THE BOOK 2",
+            248.0,
+            None,
+            "deezer:99",
+            "deezer",
+        );
+
+        let karaoke = YouTubeAlternativeMatch::new(
+            "yt_kar",
+            "群青 (Karaoke)",
+            "JPOP Karaoke",
+            248.0,
+            None,
+        );
+        let cover = YouTubeAlternativeMatch::new(
+            "yt_cov",
+            "YOASOBI - 群青 (Cover)",
+            "Utaite Channel",
+            248.0,
+            None,
+        );
+        let topic = YouTubeAlternativeMatch::new(
+            "yt_topic",
+            "群青",
+            "YOASOBI - Topic",
+            248.0,
+            None,
+        );
+
+        let candidates = vec![karaoke, cover, topic];
+        let best = select_best_youtube_candidate(&source, &candidates).expect("best CJK candidate");
+        assert_eq!(best.video_id, "yt_topic");
     }
 }

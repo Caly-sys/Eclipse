@@ -1,8 +1,16 @@
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StreamSourceKind {
+    Local,
+    Spotify,
+    Deezer,
+    YouTube,
+}
+
 /// Represents an active or selected playback audio source.
 /// `Local`: The built-in Rodio/Symphonia lossless audio engine playing local files.
-/// `Stream(id)`: Remote streaming service (e.g. "spotify", "youtube").
+/// `Stream(id)`: Remote streaming service (e.g. "spotify", "deezer", "youtube").
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum PlaybackSource {
     #[default]
@@ -34,6 +42,7 @@ impl PlaybackSource {
             PlaybackSource::Local => "Local Audio",
             PlaybackSource::Stream(p) => match p.to_lowercase().as_str() {
                 "spotify" => "Spotify",
+                "deezer" => "Deezer",
                 "youtube" | "ytmusic" | "youtube music" => "YouTube Music",
                 _ => p.as_str(),
             },
@@ -173,6 +182,18 @@ impl StreamTrack {
         let mins = total_secs / 60;
         let secs = total_secs % 60;
         format!("{}:{:02}", mins, secs)
+    }
+
+    pub fn provider_cache_key(&self) -> String {
+        if self.id.starts_with("deezer:") || self.id.starts_with("spotify:") {
+            self.id.clone()
+        } else if self.provider.eq_ignore_ascii_case("deezer") && !self.id.is_empty() {
+            format!("deezer:{}", self.id)
+        } else if !self.id.is_empty() {
+            self.id.clone()
+        } else {
+            self.uri.clone()
+        }
     }
 }
 
@@ -424,8 +445,79 @@ mod tests {
         let yt = PlaybackSource::Stream("youtube".to_string());
         assert_eq!(yt.display_name(), "YouTube Music");
 
+        let deezer = PlaybackSource::Stream("deezer".to_string());
+        assert!(!deezer.is_local());
+        assert!(deezer.is_stream());
+        assert_eq!(deezer.provider_id(), Some("deezer"));
+        assert_eq!(deezer.display_name(), "Deezer");
+
         let custom = PlaybackSource::Stream("custom_service".to_string());
         assert_eq!(custom.display_name(), "custom_service");
+    }
+
+    #[test]
+    fn test_stream_track_provider_cache_key() {
+        let prefixed_dz = StreamTrack::new(
+            "deezer:3135553",
+            "One More Time",
+            "Daft Punk",
+            "Discovery",
+            320.0,
+            None,
+            "deezer:3135553",
+            "deezer",
+        );
+        assert_eq!(prefixed_dz.provider_cache_key(), "deezer:3135553");
+
+        let raw_dz = StreamTrack::new(
+            "3135553",
+            "One More Time",
+            "Daft Punk",
+            "Discovery",
+            320.0,
+            None,
+            "deezer:3135553",
+            "Deezer",
+        );
+        assert_eq!(raw_dz.provider_cache_key(), "deezer:3135553");
+
+        let prefixed_sp = StreamTrack::new(
+            "spotify:track:abc",
+            "Song",
+            "Artist",
+            "Album",
+            180.0,
+            None,
+            "spotify:track:abc",
+            "spotify",
+        );
+        assert_eq!(prefixed_sp.provider_cache_key(), "spotify:track:abc");
+
+        let raw_other = StreamTrack::new(
+            "vid123",
+            "Song",
+            "Artist",
+            "Album",
+            180.0,
+            None,
+            "youtube:vid123",
+            "youtube",
+        );
+        assert_eq!(raw_other.provider_cache_key(), "vid123");
+
+        let empty_id = StreamTrack::new(
+            "",
+            "Song",
+            "Artist",
+            "Album",
+            180.0,
+            None,
+            "deezer:999",
+            "deezer",
+        );
+        assert_eq!(empty_id.provider_cache_key(), "deezer:999");
+
+        assert_ne!(StreamSourceKind::Deezer, StreamSourceKind::Spotify);
     }
 
     #[test]

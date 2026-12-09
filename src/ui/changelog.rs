@@ -230,6 +230,6 @@ mod tests {
             releases.iter().all(|r| !r.version.is_empty() && !r.entries.is_empty()),
             "Every embedded changelog release must have a version and non-empty entries"
         );
-        assert_eq!(releases[0].version, "v1.3.1");
+        assert_eq!(releases[0].version, format!("v{}", env!("CARGO_PKG_VERSION")));
     }
 }

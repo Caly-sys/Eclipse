@@ -1,31 +1,384 @@
-//! Stream Views for Eclipse (Spotify Public Link Importer & YouTube Music).
-//! Reference image compliance: pure vector icons, dark purple glass aesthetic, zero login RFC 7636-free importer.
+//! Stream & Explore Views for Eclipse (Deezer Charts + Search + Spotify Public Link Importer & YouTube Music).
+//! Editorial dark layout driven by Eclipse's active BentoPalette tokens with zero white card washes.
 
 use crate::audio::PlayerController;
-use crate::library::model::Track;
+use crate::library::model::{Playlist, Track};
 use crate::streams::controller::StreamController;
-use crate::streams::credentials::CredentialStore;
-use crate::streams::{DownloadStatus, StreamTrack};
+use crate::streams::deezer::{
+    ChartBundle, DeezerAlbumDetail, DeezerAlbumSummary, DeezerArtistDetail, DeezerArtistSummary,
+    DeezerPlaylist, DeezerPlaylistDetail, DeezerSearchBundle, GenreItem,
+};
 use crate::streams::spotify_public::SpotifyImportResult;
-use crate::ui::art::AlbumArtManager;
-use crate::ui::components::{dark_pill_button, format_badge, pill_badge, white_pill_button};
+use crate::streams::{DownloadStatus, StreamTrack};
+use crate::ui::art::{AlbumArtManager, ThumbTier};
+use crate::ui::bento_theme::BentoPalette;
+use crate::ui::components::{dark_pill_button, format_badge, pill_badge};
 use crate::ui::icons::{paint_icon, render_icon, Icon};
 use crate::ui::sidebar::NavTab;
-use crate::ui::theme::Theme;
+use crate::ui::theme::{contrast_text_for, readable_accent_fg, Theme};
 use egui::{
-    pos2, vec2, Align2, Color32, FontId, Layout, Rect, RichText, Rounding, ScrollArea, Sense,
-    Stroke, TextEdit, Ui, UiBuilder,
+    pos2, vec2, Align2, Color32, FontFamily, FontId, Layout, Rect, RichText, Rounding, ScrollArea,
+    Sense, Stroke, TextEdit, Ui, UiBuilder,
 };
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExploreTab {
+    #[default]
+    Charts,
+    Search,
+    ImportUrl,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExploreDrilldown {
+    Album(u64),
+    Artist(u64),
+    Playlist(u64),
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct StreamsViewState {
     pub spotify_url_input: String,
-    pub youtube_search_query: String,
     pub status_msg: Option<(String, bool)>, // (message, is_error)
     pub selected_track_id: Option<String>,
+    pub active_tab: ExploreTab,
+    pub explore_search_input: String,
+    pub active_genre_id: u64,
+    pub drilldown: Option<ExploreDrilldown>,
+    pub genres_requested: bool,
+    pub charts_requested: bool,
+    pub tracks_expanded: bool,
+    pub genres_expanded: bool,
+    pub hero_index: usize,
+    pub hero_last_advance: Option<Instant>,
+    pub albums_scroll_offset: f32,
+    pub albums_scroll_target: Option<f32>,
 }
 
-/// Render the Spotify Public Link Importer view (zero login, zero developer app).
+/// Computes symmetric center-crop UVs so images never stretch inside `target_size`.
+pub fn cover_uv_for_rect(tex_size: egui::Vec2, target_size: egui::Vec2) -> Rect {
+    if tex_size.x <= 0.0 || tex_size.y <= 0.0 || target_size.x <= 0.0 || target_size.y <= 0.0 {
+        return Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    }
+    let tex_aspect = tex_size.x / tex_size.y;
+    let target_aspect = target_size.x / target_size.y;
+    if (tex_aspect - target_aspect).abs() < 0.001 {
+        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0))
+    } else if tex_aspect > target_aspect {
+        let keep_w = (target_aspect / tex_aspect).clamp(0.0, 1.0);
+        let mx = (1.0 - keep_w) * 0.5;
+        Rect::from_min_max(pos2(mx, 0.0), pos2(1.0 - mx, 1.0))
+    } else {
+        let keep_h = (tex_aspect / target_aspect).clamp(0.0, 1.0);
+        let my = (1.0 - keep_h) * 0.5;
+        Rect::from_min_max(pos2(0.0, my), pos2(1.0, 1.0 - my))
+    }
+}
+
+/// Play a stream track slice from `idx` and lazily pre-match only `idx + 1`.
+fn play_deezer_queue_and_prefetch(
+    player: &mut PlayerController,
+    stream_controller: &mut StreamController,
+    context: String,
+    tracks: &[StreamTrack],
+    idx: usize,
+) {
+    player.play_stream_track_queue(Some(context), tracks, idx);
+    if let Some(next_t) = tracks.get(idx + 1) {
+        if !next_t.is_available_locally() {
+            stream_controller.prefetch_next_track(next_t.clone());
+        }
+    }
+}
+
+fn format_fan_count(nb_fan: u64) -> String {
+    if nb_fan >= 1_000_000 {
+        format!("{:.1}M fans", nb_fan as f64 / 1_000_000.0)
+    } else if nb_fan >= 1_000 {
+        format!("{:.1}K fans", nb_fan as f64 / 1_000.0)
+    } else {
+        format!("{nb_fan} fans")
+    }
+}
+
+#[inline]
+fn blend_rgb(base: Color32, target: Color32, factor: f32) -> Color32 {
+    let t = factor.clamp(0.0, 1.0);
+    let mix = |a: u8, b: u8| -> u8 {
+        ((a as f32 + (b as f32 - a as f32) * t).round() as i32).clamp(0, 255) as u8
+    };
+    Color32::from_rgb(mix(base.r(), target.r()), mix(base.g(), target.g()), mix(base.b(), target.b()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_cover_art_cropped(
+    ui: &mut Ui,
+    rect: Rect,
+    url: Option<&str>,
+    art_manager: &mut AlbumArtManager,
+    high_res: bool,
+    fallback_icon: Icon,
+    rounding: Rounding,
+    palette: &BentoPalette,
+) {
+    let mut painted = false;
+    if ui.is_rect_visible(rect) {
+        if let Some(u) = url {
+            if !u.trim().is_empty() {
+                let tex_opt = if high_res {
+                    art_manager.get_or_load(ui.ctx(), u)
+                } else {
+                    art_manager.get_or_load_thumb_tier(ui.ctx(), u, ThumbTier::Card)
+                };
+                if let Some(tex) = tex_opt {
+                    let uv = cover_uv_for_rect(tex.size_vec2(), rect.size());
+                    egui::Image::new(tex)
+                        .uv(uv)
+                        .rounding(rounding)
+                        .paint_at(ui, rect);
+                    painted = true;
+                }
+            }
+        }
+    }
+    if !painted {
+        ui.painter().rect_filled(rect, rounding, palette.bg_card);
+        let icon_r = Rect::from_center_size(rect.center(), rect.size() * 0.34);
+        paint_icon(ui.painter(), fallback_icon, icon_r, palette.text_muted);
+    }
+    ui.painter().rect_stroke(
+        rect,
+        rounding,
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 22)),
+    );
+}
+
+/// Renders an overlay child inside an already-allocated `rect` without advancing or rewinding
+/// the parent layout cursor, while strictly intersecting the active clip rect.
+fn overlay_ui<R>(
+    ui: &mut Ui,
+    rect: Rect,
+    layout: Layout,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let mut child = ui.new_child(UiBuilder::new().max_rect(rect).layout(layout));
+    let clip = child.clip_rect().intersect(rect);
+    child.set_clip_rect(clip);
+    add_contents(&mut child)
+}
+
+fn accent_pill_button(
+    ui: &mut Ui,
+    label: &str,
+    icon: Option<Icon>,
+    palette: &BentoPalette,
+) -> egui::Response {
+    let fg = contrast_text_for(palette.accent);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), FontId::proportional(12.5), fg);
+    let icon_w = if icon.is_some() { 17.0 } else { 0.0 };
+    let pad_left = if icon.is_some() { 13.0 } else { 15.0 };
+    let pad_right = 15.0;
+    let height = 31.0;
+    let width = galley.size().x + icon_w + pad_left + pad_right;
+
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    let bg = if resp.is_pointer_button_down_on() {
+        blend_rgb(palette.accent, Color32::BLACK, 0.16)
+    } else if resp.hovered() {
+        blend_rgb(palette.accent, palette.text_primary, 0.14)
+    } else {
+        palette.accent
+    };
+    ui.painter().rect_filled(rect, Rounding::same(15.5), bg);
+
+    let mut cur_x = rect.min.x + pad_left;
+    let cy = rect.center().y;
+    if let Some(ic) = icon {
+        let icon_rect = Rect::from_center_size(pos2(cur_x + 6.5, cy), vec2(13.0, 13.0));
+        paint_icon(ui.painter(), ic, icon_rect, fg);
+        cur_x += icon_w;
+    }
+    ui.painter()
+        .galley(pos2(cur_x, cy - galley.size().y * 0.5), galley, fg);
+    resp
+}
+
+fn ghost_pill_button(
+    ui: &mut Ui,
+    label: &str,
+    icon: Option<Icon>,
+    palette: &BentoPalette,
+) -> egui::Response {
+    let fg = palette.text_primary;
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), FontId::proportional(12.5), fg);
+    let icon_w = if icon.is_some() { 17.0 } else { 0.0 };
+    let pad_left = if icon.is_some() { 13.0 } else { 15.0 };
+    let pad_right = 15.0;
+    let height = 31.0;
+    let width = galley.size().x + icon_w + pad_left + pad_right;
+
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    let bg = if resp.is_pointer_button_down_on() || resp.hovered() {
+        palette.bg_card_hover
+    } else {
+        palette.bg_card
+    };
+    ui.painter().rect_filled(rect, Rounding::same(15.5), bg);
+    ui.painter()
+        .rect_stroke(rect, Rounding::same(15.5), Stroke::new(1.0_f32, palette.seam));
+
+    let mut cur_x = rect.min.x + pad_left;
+    let cy = rect.center().y;
+    if let Some(ic) = icon {
+        let icon_rect = Rect::from_center_size(pos2(cur_x + 6.5, cy), vec2(13.0, 13.0));
+        paint_icon(ui.painter(), ic, icon_rect, fg);
+        cur_x += icon_w;
+    }
+    ui.painter()
+        .galley(pos2(cur_x, cy - galley.size().y * 0.5), galley, fg);
+    resp
+}
+
+fn inline_action_button(
+    ui: &mut Ui,
+    label: &str,
+    icon: Icon,
+    palette: &BentoPalette,
+) -> egui::Response {
+    let probe = ui.painter().layout_no_wrap(
+        label.to_string(),
+        FontId::proportional(12.0),
+        palette.text_secondary,
+    );
+    let width = probe.size().x + 26.0;
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, 26.0), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        ui.painter()
+            .rect_filled(rect, Rounding::same(6.0), palette.bg_card_hover);
+    }
+    let fg = if resp.hovered() {
+        palette.text_primary
+    } else {
+        palette.text_muted
+    };
+    let icon_rect = Rect::from_center_size(pos2(rect.min.x + 12.0, rect.center().y), vec2(12.0, 12.0));
+    paint_icon(ui.painter(), icon, icon_rect, fg);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), FontId::proportional(12.0), fg);
+    ui.painter().galley(
+        pos2(rect.min.x + 22.0, rect.center().y - galley.size().y * 0.5),
+        galley,
+        fg,
+    );
+    resp
+}
+
+fn icon_circle_button(
+    ui: &mut Ui,
+    icon: Icon,
+    palette: &BentoPalette,
+    tip: &str,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let fill = if resp.hovered() {
+        palette.bg_card_hover
+    } else {
+        palette.bg_card
+    };
+    let fg = if resp.hovered() {
+        palette.text_primary
+    } else {
+        palette.text_secondary
+    };
+    ui.painter().circle_filled(rect.center(), 14.0, fill);
+    ui.painter()
+        .circle_stroke(rect.center(), 14.0, Stroke::new(1.0_f32, palette.seam));
+    let icon_r = Rect::from_center_size(rect.center(), vec2(13.0, 13.0));
+    paint_icon(ui.painter(), icon, icon_r, fg);
+    resp.on_hover_text(tip)
+}
+
+/// Paints a horizontal gradient quad mesh strictly clipped to `clip_rect.intersect(rect)`.
+fn paint_horizontal_gradient(ui: &mut Ui, rect: Rect, stops: &[(f32, Color32)]) {
+    if stops.len() < 2 || rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return;
+    }
+    let mut mesh = egui::Mesh::default();
+    for (t, col) in stops {
+        let x = rect.left() + rect.width() * t.clamp(0.0, 1.0);
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: pos2(x, rect.top()),
+            uv: egui::epaint::WHITE_UV,
+            color: *col,
+        });
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: pos2(x, rect.bottom()),
+            uv: egui::epaint::WHITE_UV,
+            color: *col,
+        });
+    }
+    for i in 0..(stops.len() - 1) {
+        let tl = (i * 2) as u32;
+        let bl = (i * 2 + 1) as u32;
+        let tr = ((i + 1) * 2) as u32;
+        let br = ((i + 1) * 2 + 1) as u32;
+        mesh.add_triangle(tl, tr, bl);
+        mesh.add_triangle(tr, br, bl);
+    }
+    let clip = ui.clip_rect().intersect(rect);
+    ui.painter().with_clip_rect(clip).add(egui::Shape::mesh(mesh));
+}
+
+fn paint_vertical_gradient(ui: &mut Ui, rect: Rect, top_col: Color32, bottom_col: Color32) {
+    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return;
+    }
+    let mut mesh = egui::Mesh::default();
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: pos2(rect.left(), rect.top()),
+        uv: egui::epaint::WHITE_UV,
+        color: top_col,
+    });
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: pos2(rect.right(), rect.top()),
+        uv: egui::epaint::WHITE_UV,
+        color: top_col,
+    });
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: pos2(rect.left(), rect.bottom()),
+        uv: egui::epaint::WHITE_UV,
+        color: bottom_col,
+    });
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: pos2(rect.right(), rect.bottom()),
+        uv: egui::epaint::WHITE_UV,
+        color: bottom_col,
+    });
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(1, 3, 2);
+    let clip = ui.clip_rect().intersect(rect);
+    ui.painter().with_clip_rect(clip).add(egui::Shape::mesh(mesh));
+}
+
+/// Render the Explore Hub (Deezer Charts + Search + Drill-down + Preserved Spotify URL Importer).
 #[allow(clippy::too_many_arguments)]
 pub fn render_spotify_view(
     ui: &mut Ui,
@@ -34,176 +387,2951 @@ pub fn render_spotify_view(
     theme: &Theme,
     state: &mut StreamsViewState,
     art_manager: &mut AlbumArtManager,
+    playlists: &[Playlist],
     on_navigate: &mut Option<NavTab>,
 ) {
+    let palette = theme.bento_palette();
+    let viewport_clip = ui.clip_rect().intersect(ui.max_rect());
+    ui.set_clip_rect(viewport_clip);
+
+    // Auto-fetch genres & All-genre charts once outside unit tests so tests stay strictly offline.
+    if cfg!(not(test)) {
+        if !state.genres_requested
+            && stream_controller.deezer.genres.is_empty()
+            && !stream_controller.deezer.genres_loading
+        {
+            state.genres_requested = true;
+            stream_controller.load_deezer_genres();
+        }
+        if !state.charts_requested
+            && stream_controller.deezer.charts.is_none()
+            && !stream_controller.deezer.charts_loading
+        {
+            state.charts_requested = true;
+            stream_controller.load_deezer_charts(state.active_genre_id);
+        }
+    }
+
     ScrollArea::vertical()
-        .id_salt("spotify_main_scroll")
+        .id_salt("explore_main_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            ui.spacing_mut().item_spacing = vec2(0.0, 14.0);
+            let scroll_clip = ui.clip_rect().intersect(viewport_clip);
+            ui.set_clip_rect(scroll_clip);
 
-            // =================================================================
-            // 1. HEADER GROUP (Reference Design)
-            // =================================================================
-            let header_frame = theme.glass_frame(14.0);
-            header_frame.show(ui, |ui| {
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(0.0, 12.0);
+            egui::Frame::none()
+                .inner_margin(egui::Margin {
+                    left: 24.0,
+                    right: 24.0,
+                    top: 14.0,
+                    bottom: 24.0,
+                })
+                .show(ui, |ui| {
+                    ui.set_clip_rect(ui.clip_rect().intersect(scroll_clip));
+                    ui.spacing_mut().item_spacing = vec2(0.0, 18.0);
 
-                    ui.horizontal(|ui| {
-                        // 68x68 dark glass rounded square card with Spotify green vector icon
-                        let (card_rect, _) = ui.allocate_exact_size(vec2(68.0, 68.0), Sense::hover());
-                        ui.painter().rect_filled(
-                            card_rect,
-                            Rounding::same(14.0),
-                            Color32::from_rgb(20, 20, 24),
-                        );
-                        ui.painter().rect_stroke(
-                            card_rect,
-                            Rounding::same(14.0),
-                            Stroke::new(1.0_f32, Color32::from_rgba_premultiplied(255, 255, 255, 20)),
-                        );
-                        let icon_box = Rect::from_center_size(card_rect.center(), vec2(36.0, 36.0));
-                        paint_icon(ui.painter(), Icon::Spotify, icon_box, Color32::from_rgb(30, 215, 96));
+                    // 1. Minimal Integrated Top Bar
+                    render_explore_topbar(ui, stream_controller, theme, &palette, state);
 
-                        ui.add_space(14.0);
-
-                        // Right of card: Micro-tag, Title, Subtitle
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
-
-                            ui.label(
-                                RichText::new("STREAM")
-                                    .size(10.0)
-                                    .color(theme.text_muted)
-                                    .strong(),
-                            );
-
-                            ui.label(
-                                RichText::new("Spotify")
-                                    .size(29.0)
-                                    .color(theme.text_primary)
-                                    .strong(),
-                            );
-
-                            ui.label(
-                                RichText::new(
-                                    "Paste a public Spotify track, album or playlist link. Save it as a playlist, stream it (matched from YouTube — Spotify doesn't allow third-party streaming) or download it.",
-                                )
-                                .size(12.5)
-                                .color(theme.text_secondary),
-                            );
-                        });
-                    });
-
-                    ui.add_space(4.0);
-
-                    // =========================================================
-                    // 2. INPUT BAR (Reference Design)
-                    // =========================================================
-                    let input_bar_frame = egui::Frame::none()
-                        .fill(Color32::from_rgb(22, 22, 26))
-                        .stroke(Stroke::new(1.0_f32, Color32::from_rgba_premultiplied(255, 255, 255, 18)))
-                        .rounding(Rounding::same(12.0))
-                        .inner_margin(egui::Margin::symmetric(14.0, 8.0));
-
-                    input_bar_frame.show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            render_icon(ui, Icon::Search, 16.0, theme.text_muted);
-                            ui.add_space(8.0);
-
-                            let text_w = (ui.available_width() - 175.0).max(120.0);
-                            let text_resp = ui.add(
-                                TextEdit::singleline(&mut state.spotify_url_input)
-                                    .hint_text("Paste a Spotify link — playlist, album or track (open.spotify.com/...)")
-                                    .desired_width(text_w)
-                                    .frame(false)
-                                    .margin(egui::Margin::symmetric(0.0, 4.0))
-                                    .text_color(theme.text_primary),
-                            );
-
-                            // Right inside input bar: ENTER pill badge
-                            pill_badge(
+                    // 2. Active Tab / Drill-Down Content
+                    match state.active_tab {
+                        ExploreTab::ImportUrl => {
+                            render_spotify_import_section(
                                 ui,
-                                "ENTER",
-                                Color32::from_rgba_premultiplied(255, 255, 255, 12),
-                                theme.text_muted,
+                                stream_controller,
+                                player,
+                                theme,
+                                &palette,
+                                state,
+                                art_manager,
+                                playlists,
+                                on_navigate,
+                            );
+                        }
+                        ExploreTab::Charts | ExploreTab::Search => {
+                            if let Some(drilldown) = state.drilldown {
+                                render_drilldown_view(
+                                    ui,
+                                    drilldown,
+                                    stream_controller,
+                                    player,
+                                    theme,
+                                    &palette,
+                                    state,
+                                    art_manager,
+                                    playlists,
+                                );
+                            } else if state.active_tab == ExploreTab::Charts {
+                                render_charts_tab(
+                                    ui,
+                                    stream_controller,
+                                    player,
+                                    theme,
+                                    &palette,
+                                    state,
+                                    art_manager,
+                                    playlists,
+                                );
+                            } else {
+                                render_search_tab(
+                                    ui,
+                                    stream_controller,
+                                    player,
+                                    theme,
+                                    &palette,
+                                    state,
+                                    art_manager,
+                                    playlists,
+                                );
+                            }
+                        }
+                    }
+                });
+        });
+}
+
+fn render_explore_topbar(
+    ui: &mut Ui,
+    stream_controller: &mut StreamController,
+    theme: &Theme,
+    palette: &BentoPalette,
+    state: &mut StreamsViewState,
+) {
+    let avail_w = ui.available_width();
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing = vec2(0.0, 10.0);
+
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(14.0, 8.0);
+
+            // Left: Slim search input submitting on Enter
+            let search_w = (avail_w - 255.0).clamp(180.0, 400.0);
+            egui::Frame::none()
+                .fill(palette.bg_card)
+                .stroke(Stroke::new(1.0_f32, palette.seam))
+                .rounding(Rounding::same(8.0))
+                .inner_margin(egui::Margin::symmetric(11.0, 6.0))
+                .show(ui, |ui| {
+                    ui.set_width(search_w);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
+                        render_icon(ui, Icon::Search, 14.0, palette.text_muted);
+
+                        let has_clear = !state.explore_search_input.is_empty();
+                        let edit_w = (search_w - if has_clear { 46.0 } else { 26.0 }).max(80.0);
+                        let edit_resp = ui.add(
+                            TextEdit::singleline(&mut state.explore_search_input)
+                                .hint_text(
+                                    RichText::new("Search tracks, albums, artists...")
+                                        .size(12.5)
+                                        .color(palette.text_muted),
+                                )
+                                .desired_width(edit_w)
+                                .frame(false)
+                                .font(FontId::proportional(12.5))
+                                .text_color(palette.text_primary),
+                        );
+
+                        if has_clear {
+                            let (clr_r, clr_resp) =
+                                ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
+                            if clr_resp.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            let ic_col = if clr_resp.hovered() {
+                                palette.text_primary
+                            } else {
+                                palette.text_muted
+                            };
+                            paint_icon(
+                                ui.painter(),
+                                Icon::Close,
+                                Rect::from_center_size(clr_r.center(), vec2(11.0, 11.0)),
+                                ic_col,
+                            );
+                            if clr_resp.clicked() {
+                                state.explore_search_input.clear();
+                            }
+                        }
+
+                        let enter_hit = (edit_resp.has_focus() || edit_resp.lost_focus())
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if enter_hit && !state.explore_search_input.trim().is_empty() {
+                            let q = state.explore_search_input.trim().to_string();
+                            state.active_tab = ExploreTab::Search;
+                            state.drilldown = None;
+                            state.status_msg = None;
+                            stream_controller.search_deezer(&q);
+                        }
+                    });
+                });
+
+            // Right: Minimal underlined text tabs (Explore | Search | Import URL)
+            ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing = vec2(20.0, 0.0);
+                let tabs = [
+                    (ExploreTab::ImportUrl, "Import URL"),
+                    (ExploreTab::Search, "Search"),
+                    (ExploreTab::Charts, "Explore"),
+                ];
+                for (tab, label) in tabs {
+                    let is_active = state.active_tab == tab;
+                    let text_col = if is_active {
+                        palette.text_primary
+                    } else {
+                        palette.text_muted
+                    };
+                    let font = FontId::proportional(13.0);
+                    let galley = ui
+                        .painter()
+                        .layout_no_wrap(label.to_string(), font.clone(), text_col);
+                    let w = galley.size().x + 8.0;
+                    let (rect, resp) = ui.allocate_exact_size(vec2(w, 30.0), Sense::click());
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    let fg = if is_active {
+                        palette.text_primary
+                    } else if resp.hovered() {
+                        palette.text_secondary
+                    } else {
+                        palette.text_muted
+                    };
+                    let g = ui.painter().layout_no_wrap(label.to_string(), font, fg);
+                    ui.painter().galley(
+                        pos2(
+                            rect.center().x - g.size().x * 0.5,
+                            rect.center().y - g.size().y * 0.5 - 1.0,
+                        ),
+                        g,
+                        fg,
+                    );
+                    if is_active {
+                        let line_rect = Rect::from_min_max(
+                            pos2(rect.min.x + 2.0, rect.max.y - 2.0),
+                            pos2(rect.max.x - 2.0, rect.max.y),
+                        );
+                        ui.painter()
+                            .rect_filled(line_rect, Rounding::same(1.0), palette.accent);
+                    }
+                    if resp.clicked() {
+                        state.active_tab = tab;
+                        state.drilldown = None;
+                        if tab == ExploreTab::Charts
+                            && stream_controller.deezer.charts.is_none()
+                            && !stream_controller.deezer.charts_loading
+                            && cfg!(not(test))
+                        {
+                            state.charts_requested = true;
+                            stream_controller.load_deezer_charts(state.active_genre_id);
+                        }
+                    }
+                }
+            });
+        });
+
+        if let Some((ref msg, is_err)) = state.status_msg {
+            render_status_banner(ui, msg, is_err, theme);
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_charts_tab(
+    ui: &mut Ui,
+    stream_controller: &mut StreamController,
+    player: &mut PlayerController,
+    theme: &Theme,
+    palette: &BentoPalette,
+    state: &mut StreamsViewState,
+    art_manager: &mut AlbumArtManager,
+    playlists: &[Playlist],
+) {
+    let charts_loading = stream_controller.deezer.charts_loading;
+    let charts_error = stream_controller.deezer.charts_error.clone();
+    let charts_bundle = stream_controller.deezer.charts.clone();
+
+    if charts_loading && charts_bundle.is_none() {
+        render_explore_loading(ui, palette, "Loading charts...");
+        return;
+    }
+
+    if let Some(ref err) = charts_error {
+        if render_explore_error(ui, "Failed to load charts", err, palette) {
+            state.charts_requested = true;
+            stream_controller.load_deezer_charts(state.active_genre_id);
+        }
+    }
+
+    let Some(ref bundle) = charts_bundle else {
+        if charts_error.is_none()
+            && !charts_loading
+            && render_explore_empty(
+                ui,
+                palette,
+                "No chart data loaded yet",
+                "Click Refresh to load top tracks, albums, and artists.",
+                Some("Refresh"),
+            )
+        {
+            state.charts_requested = true;
+            stream_controller.load_deezer_charts(state.active_genre_id);
+        }
+        return;
+    };
+
+    if bundle.tracks.is_empty()
+        && bundle.albums.is_empty()
+        && bundle.artists.is_empty()
+        && bundle.playlists.is_empty()
+        && bundle.new_releases.is_empty()
+    {
+        render_explore_empty(
+            ui,
+            palette,
+            "No chart entries available for this genre",
+            "Select another genre on the right to continue browsing.",
+            None,
+        );
+        return;
+    }
+
+    let genre_label: Option<String> = stream_controller
+        .deezer
+        .genres
+        .iter()
+        .find(|g| g.id == bundle.genre_id && g.id != 0)
+        .map(|g| g.name.clone());
+
+    // 1. Full-Bleed Editorial Hero Banner
+    if !bundle.tracks.is_empty() {
+        render_hero_banner(
+            ui,
+            bundle,
+            genre_label.as_deref(),
+            stream_controller,
+            player,
+            palette,
+            state,
+            art_manager,
+        );
+    }
+
+    // 2. Frameless Horizontal Cover Shelf (Top Albums)
+    if !bundle.albums.is_empty() {
+        render_top_albums_shelf(
+            ui,
+            &bundle.albums,
+            palette,
+            art_manager,
+            state,
+            stream_controller,
+        );
+    }
+
+    // 3. Responsive Two-Column Lower Split (>= 960 px & avail >= 680 px -> 56% / 44%, 24 px gutter)
+    let screen_w = ui.ctx().screen_rect().width();
+    let avail_w = ui.available_width();
+    let is_two_col = screen_w >= 960.0 && avail_w >= 680.0;
+    let genres = stream_controller.deezer.genres.clone();
+
+    if is_two_col {
+        let gutter = 24.0_f32;
+        let left_w = ((avail_w - gutter) * 0.56).floor().max(260.0);
+        let right_w = (avail_w - gutter - left_w).max(220.0);
+
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing = vec2(gutter, 0.0);
+
+            ui.allocate_ui_with_layout(
+                vec2(left_w, 0.0),
+                Layout::top_down(egui::Align::Min),
+                |ui| {
+                    render_top_tracks_column(
+                        ui,
+                        bundle,
+                        stream_controller,
+                        player,
+                        theme,
+                        palette,
+                        state,
+                        art_manager,
+                        playlists,
+                    );
+                },
+            );
+
+            ui.allocate_ui_with_layout(
+                vec2(right_w, 0.0),
+                Layout::top_down(egui::Align::Min),
+                |ui| {
+                    render_browse_right_column(
+                        ui,
+                        &genres,
+                        &bundle.artists,
+                        palette,
+                        art_manager,
+                        state,
+                        stream_controller,
+                    );
+                },
+            );
+        });
+    } else {
+        render_top_tracks_column(
+            ui,
+            bundle,
+            stream_controller,
+            player,
+            theme,
+            palette,
+            state,
+            art_manager,
+            playlists,
+        );
+        render_browse_right_column(
+            ui,
+            &genres,
+            &bundle.artists,
+            palette,
+            art_manager,
+            state,
+            stream_controller,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_hero_banner(
+    ui: &mut Ui,
+    bundle: &ChartBundle,
+    genre_label: Option<&str>,
+    stream_controller: &mut StreamController,
+    player: &mut PlayerController,
+    palette: &BentoPalette,
+    state: &mut StreamsViewState,
+    art_manager: &mut AlbumArtManager,
+) {
+    let hero_count = bundle.tracks.len().min(5);
+    if hero_count == 0 {
+        return;
+    }
+    state.hero_index %= hero_count;
+
+    let hero_w = ui.available_width().max(260.0);
+    let hero_h = 252.0_f32;
+    let rounding = Rounding::same(12.0);
+    let (hero_rect, hero_hover_resp) = ui.allocate_exact_size(vec2(hero_w, hero_h), Sense::hover());
+    let hero_clip = ui.clip_rect().intersect(hero_rect);
+
+    // Gentle 7s carousel rotation outside tests, paused when hovered
+    if cfg!(not(test)) && hero_count > 1 && !hero_hover_resp.hovered() {
+        let now = Instant::now();
+        let elapsed = state
+            .hero_last_advance
+            .map(|t| now.saturating_duration_since(t))
+            .unwrap_or_else(|| {
+                state.hero_last_advance = Some(now);
+                Duration::ZERO
+            });
+        if elapsed >= Duration::from_secs(7) {
+            state.hero_index = (state.hero_index + 1) % hero_count;
+            state.hero_last_advance = Some(now);
+        }
+    }
+
+    let featured_idx = state.hero_index;
+    let featured = &bundle.tracks[featured_idx];
+    let context = format!("deezer:chart:{}", bundle.genre_id);
+
+    // 1. Dark base fill
+    ui.painter()
+        .with_clip_rect(hero_clip)
+        .rect_filled(hero_rect, rounding, palette.bg_sidebar);
+
+    // 2. Right-side high-res cover backdrop cropped with aspect-preserving UVs
+    let art_left = (hero_rect.max.x - hero_w * 0.64).max(hero_rect.min.x + 110.0);
+    let art_rect = Rect::from_min_max(pos2(art_left, hero_rect.min.y), hero_rect.max);
+    if ui.is_rect_visible(hero_rect) {
+        if let Some(ref url) = featured.art_url {
+            if !url.trim().is_empty() {
+                if let Some(tex) = art_manager.get_or_load(ui.ctx(), url) {
+                    let uv = cover_uv_for_rect(tex.size_vec2(), art_rect.size());
+                    let img_ui = ui.painter().with_clip_rect(hero_clip);
+                    let mut mesh = egui::Mesh::with_texture(tex.id());
+                    mesh.add_rect_with_uv(art_rect, uv, Color32::from_rgb(255, 255, 255));
+                    img_ui.add(egui::Shape::mesh(mesh));
+                }
+            }
+        }
+    }
+
+    // 3. Multi-stop horizontal + vertical gradient scrims into palette.bg_sidebar
+    let bg = palette.bg_sidebar;
+    let rgba = |a: u8| Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), a);
+    paint_horizontal_gradient(
+        ui,
+        hero_rect,
+        &[
+            (0.0, bg),
+            (0.35, rgba(252)),
+            (0.50, rgba(220)),
+            (0.66, rgba(152)),
+            (0.84, rgba(72)),
+            (1.0, rgba(38)),
+        ],
+    );
+    let bottom_scrim = Rect::from_min_max(
+        pos2(hero_rect.left(), (hero_rect.bottom() - 96.0).max(hero_rect.top())),
+        hero_rect.max,
+    );
+    paint_vertical_gradient(ui, bottom_scrim, rgba(0), rgba(224));
+
+    // Mask corner pixels cleanly to 12px rounding
+    ui.painter().with_clip_rect(hero_clip).rect_stroke(
+        hero_rect.expand(1.5),
+        rounding,
+        Stroke::new(3.0_f32, palette.bg_center),
+    );
+    ui.painter()
+        .with_clip_rect(hero_clip)
+        .rect_stroke(hero_rect, rounding, Stroke::new(1.0_f32, palette.seam));
+
+    // 4. Left Editorial Copy & Action Buttons
+    let content_rect = Rect::from_min_max(
+        pos2(hero_rect.min.x + 28.0, hero_rect.min.y + 26.0),
+        pos2(
+            (hero_rect.max.x - 52.0).min(hero_rect.min.x + hero_w * 0.64),
+            hero_rect.max.y - 24.0,
+        ),
+    );
+    overlay_ui(
+        ui,
+        content_rect,
+        Layout::top_down(egui::Align::Min),
+        |cui| {
+            let overline = match genre_label {
+                Some(g) => format!("FEATURED · {}", g.to_uppercase()),
+                None => "FEATURED".to_string(),
+            };
+            cui.label(
+                RichText::new(overline)
+                    .size(10.5)
+                    .color(palette.text_muted)
+                    .strong(),
+            );
+            cui.add_space(6.0);
+
+            // Title block bounded so long/CJK titles never push actions off-card
+            let title_str = featured.display_title();
+            let title_h = 74.0_f32.min((content_rect.max.y - 68.0 - cui.cursor().min.y).max(28.0));
+            let title_box =
+                Rect::from_min_size(cui.cursor().min, vec2(content_rect.width(), title_h));
+            let (allocated_title, _) = cui.allocate_exact_size(title_box.size(), Sense::hover());
+            overlay_ui(
+                cui,
+                allocated_title,
+                Layout::top_down(egui::Align::Min),
+                |tui| {
+                    tui.add(
+                        egui::Label::new(
+                            RichText::new(title_str)
+                                .size(27.0)
+                                .color(palette.text_primary)
+                                .strong(),
+                        )
+                        .wrap(),
+                    )
+                    .on_hover_text(title_str);
+                },
+            );
+
+            cui.add_space(6.0);
+            cui.add(
+                egui::Label::new(
+                    RichText::new(featured.display_artist())
+                        .size(14.0)
+                        .color(palette.text_secondary),
+                )
+                .truncate(),
+            )
+            .on_hover_text(featured.display_artist());
+
+            let actions_rect = Rect::from_min_max(
+                pos2(content_rect.min.x, (content_rect.max.y - 34.0).max(content_rect.min.y)),
+                content_rect.max,
+            );
+            overlay_ui(
+                cui,
+                actions_rect,
+                Layout::left_to_right(egui::Align::Center),
+                |aui| {
+                    aui.spacing_mut().item_spacing = vec2(10.0, 0.0);
+                    if accent_pill_button(aui, "Play", Some(Icon::Play), palette).clicked() {
+                        play_deezer_queue_and_prefetch(
+                            player,
+                            stream_controller,
+                            context.clone(),
+                            &bundle.tracks,
+                            featured_idx,
+                        );
+                    }
+                    if ghost_pill_button(aui, "Queue", Some(Icon::Plus), palette).clicked() {
+                        player.enqueue_track(featured.to_track(), true);
+                        state.status_msg = Some((
+                            format!("Queued '{}' next", featured.display_title()),
+                            false,
+                        ));
+                    }
+                },
+            );
+        },
+    );
+
+    // 5. Far-right Vertical Carousel Pagination Dots
+    if hero_count > 1 {
+        let dot_strip_h = hero_count as f32 * 14.0 + 14.0;
+        let strip_top = hero_rect.center().y - dot_strip_h * 0.5;
+        let strip_rect = Rect::from_min_max(
+            pos2(hero_rect.max.x - 28.0, strip_top),
+            pos2(hero_rect.max.x - 10.0, strip_top + dot_strip_h),
+        );
+        overlay_ui(
+            ui,
+            strip_rect,
+            Layout::top_down(egui::Align::Center),
+            |dui| {
+                dui.spacing_mut().item_spacing = vec2(0.0, 6.0);
+                for i in 0..hero_count {
+                    let active = i == featured_idx;
+                    let sz = if active { vec2(6.0, 18.0) } else { vec2(6.0, 6.0) };
+                    let (r, resp) = dui.allocate_exact_size(vec2(14.0, sz.y + 4.0), Sense::click());
+                    if resp.hovered() {
+                        dui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    let dot_r = Rect::from_center_size(r.center(), sz);
+                    let dot_col = if active {
+                        palette.accent
+                    } else if resp.hovered() {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 190)
+                    } else {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 95)
+                    };
+                    dui.painter().rect_filled(dot_r, Rounding::same(3.0), dot_col);
+                    if resp.clicked() {
+                        state.hero_index = i;
+                        state.hero_last_advance = Some(Instant::now());
+                    }
+                }
+            },
+        );
+    }
+}
+
+fn render_top_albums_shelf(
+    ui: &mut Ui,
+    albums: &[DeezerAlbumSummary],
+    palette: &BentoPalette,
+    art_manager: &mut AlbumArtManager,
+    state: &mut StreamsViewState,
+    stream_controller: &mut StreamController,
+) {
+    let avail_w = ui.available_width().max(180.0);
+
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+            ui.label(
+                RichText::new("CHARTS")
+                    .size(10.0)
+                    .color(palette.text_muted)
+                    .strong(),
+            );
+            ui.label(
+                RichText::new("Top Albums")
+                    .size(18.0)
+                    .color(palette.text_primary)
+                    .strong(),
+            );
+        });
+
+        ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
+            if icon_circle_button(ui, Icon::ChevronRight, palette, "Scroll right").clicked() {
+                state.albums_scroll_target = Some(state.albums_scroll_offset + 328.0);
+            }
+            if icon_circle_button(ui, Icon::ChevronLeft, palette, "Scroll left").clicked() {
+                state.albums_scroll_target = Some((state.albums_scroll_offset - 328.0).max(0.0));
+            }
+        });
+    });
+
+    let shelf_h = 200.0_f32;
+    let shelf_bounds =
+        Rect::from_min_size(ui.cursor().min, vec2(avail_w, shelf_h + 6.0)).intersect(ui.clip_rect());
+
+    ui.allocate_ui_with_layout(
+        vec2(avail_w, shelf_h),
+        Layout::top_down(egui::Align::Min),
+        |ui| {
+            ui.set_clip_rect(shelf_bounds);
+            let mut scroll = ScrollArea::horizontal()
+                .id_salt("explore_top_albums_shelf")
+                .max_width(avail_w)
+                .auto_shrink([false, false])
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
+            if let Some(target) = state.albums_scroll_target.take() {
+                scroll = scroll.horizontal_scroll_offset(target.max(0.0));
+            }
+            let out = scroll.show(ui, |ui| {
+                ui.set_clip_rect(shelf_bounds);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(16.0, 0.0);
+                    for alb in albums {
+                        render_frameless_album_tile(
+                            ui,
+                            alb,
+                            148.0,
+                            palette,
+                            art_manager,
+                            state,
+                            stream_controller,
+                        );
+                    }
+                });
+            });
+            state.albums_scroll_offset = out.state.offset.x.max(0.0);
+        },
+    );
+}
+
+fn render_frameless_album_tile(
+    ui: &mut Ui,
+    alb: &DeezerAlbumSummary,
+    card_size: f32,
+    palette: &BentoPalette,
+    art_manager: &mut AlbumArtManager,
+    state: &mut StreamsViewState,
+    stream_controller: &mut StreamController,
+) {
+    let title = if alb.title.trim().is_empty() {
+        "Unknown Album"
+    } else {
+        &alb.title
+    };
+    let artist = if alb.artist.trim().is_empty() {
+        "Unknown Artist"
+    } else {
+        &alb.artist
+    };
+
+    let tile_h = card_size + 46.0;
+    ui.allocate_ui_with_layout(
+        vec2(card_size, tile_h),
+        Layout::top_down(egui::Align::Min),
+        |tui| {
+            tui.set_clip_rect(tui.clip_rect().intersect(tui.max_rect()));
+            tui.spacing_mut().item_spacing = vec2(0.0, 6.0);
+
+            let (art_rect, resp) =
+                tui.allocate_exact_size(egui::Vec2::splat(card_size), Sense::click());
+            if resp.hovered() {
+                tui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+
+            let rounding = Rounding::same(8.0);
+            paint_cover_art_cropped(
+                tui,
+                art_rect,
+                alb.cover_url.as_deref(),
+                art_manager,
+                false,
+                Icon::Disc,
+                rounding,
+                palette,
+            );
+
+            if resp.hovered() {
+                tui.painter().rect_filled(
+                    art_rect,
+                    rounding,
+                    Color32::from_rgba_unmultiplied(0, 0, 0, 92),
+                );
+                let play_c = pos2(art_rect.max.x - 22.0, art_rect.max.y - 22.0);
+                tui.painter().circle_filled(play_c, 16.0, palette.accent);
+                let ic_rect = Rect::from_center_size(pos2(play_c.x + 1.0, play_c.y), vec2(13.0, 13.0));
+                paint_icon(
+                    tui.painter(),
+                    Icon::Play,
+                    ic_rect,
+                    contrast_text_for(palette.accent),
+                );
+            }
+
+            tui.allocate_ui_with_layout(
+                vec2(card_size, 36.0),
+                Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_clip_rect(ui.clip_rect().intersect(ui.max_rect()));
+                    ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(title)
+                                .size(13.0)
+                                .color(palette.text_primary)
+                                .strong(),
+                        )
+                        .truncate(),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(artist).size(12.0).color(palette.text_muted),
+                        )
+                        .truncate(),
+                    );
+                },
+            );
+
+            if resp
+                .on_hover_text(format!("{title} — {artist}"))
+                .clicked()
+            {
+                state.drilldown = Some(ExploreDrilldown::Album(alb.id));
+                stream_controller.load_deezer_album(alb.id);
+            }
+        },
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_top_tracks_column(
+    ui: &mut Ui,
+    bundle: &ChartBundle,
+    stream_controller: &mut StreamController,
+    player: &mut PlayerController,
+    theme: &Theme,
+    palette: &BentoPalette,
+    state: &mut StreamsViewState,
+    art_manager: &mut AlbumArtManager,
+    playlists: &[Playlist],
+) {
+    const TOP_TRACKS_COLLAPSED: usize = 12;
+    let context = format!("deezer:chart:{}", bundle.genre_id);
+
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing = vec2(0.0, 22.0);
+
+        // 1. Top Tracks (12 visible by default + quiet inline toggle to 20)
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing = vec2(0.0, 10.0);
+
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                ui.label(
+                    RichText::new("Top Tracks")
+                        .size(18.0)
+                        .color(palette.text_primary)
+                        .strong(),
+                );
+
+                if !bundle.tracks.is_empty() {
+                    ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
+                        if inline_action_button(ui, "Save", Icon::Playlist, palette).clicked() {
+                            let genre_name = stream_controller
+                                .deezer
+                                .genres
+                                .iter()
+                                .find(|g| g.id == bundle.genre_id && g.id != 0)
+                                .map(|g| g.name.as_str());
+                            let pl_name = match genre_name {
+                                Some(g) => format!("Deezer {g} Charts"),
+                                None => "Deezer Top Charts".to_string(),
+                            };
+                            stream_controller
+                                .save_imported_playlist(pl_name, bundle.tracks.clone());
+                        }
+                        if inline_action_button(ui, "Shuffle", Icon::Shuffle, palette).clicked() {
+                            player.set_shuffle(true);
+                            play_deezer_queue_and_prefetch(
+                                player,
+                                stream_controller,
+                                context.clone(),
+                                &bundle.tracks,
+                                0,
+                            );
+                        }
+                        if inline_action_button(ui, "Play All", Icon::Play, palette).clicked() {
+                            play_deezer_queue_and_prefetch(
+                                player,
+                                stream_controller,
+                                context.clone(),
+                                &bundle.tracks,
+                                0,
+                            );
+                        }
+                    });
+                }
+            });
+
+            if bundle.tracks.is_empty() {
+                ui.label(
+                    RichText::new("No chart tracks returned.")
+                        .size(12.5)
+                        .color(palette.text_muted),
+                );
+            } else {
+                let total_tracks = bundle.tracks.len();
+                let show_count = if state.tracks_expanded {
+                    total_tracks
+                } else {
+                    total_tracks.min(TOP_TRACKS_COLLAPSED)
+                };
+                render_stream_track_list(
+                    ui,
+                    &context,
+                    &bundle.tracks[..show_count],
+                    player,
+                    stream_controller,
+                    state,
+                    theme,
+                    palette,
+                    art_manager,
+                    playlists,
+                );
+
+                if total_tracks > TOP_TRACKS_COLLAPSED {
+                    let toggle_label = if state.tracks_expanded {
+                        "Show less".to_string()
+                    } else {
+                        format!("Show all ({total_tracks})")
+                    };
+                    ui.horizontal(|ui| {
+                        ui.add_space(4.0);
+                        let resp = ui.add(
+                            egui::Button::new(
+                                RichText::new(&toggle_label)
+                                    .size(12.0)
+                                    .color(palette.text_muted),
+                            )
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(Stroke::NONE),
+                        );
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if resp.clicked() {
+                            state.tracks_expanded = !state.tracks_expanded;
+                        }
+                    });
+                }
+            }
+        });
+
+        // 2. Curated Playlists (2-column grid of up to 6 horizontal mini-cards)
+        if !bundle.playlists.is_empty() {
+            render_curated_playlists_grid(
+                ui,
+                &bundle.playlists,
+                palette,
+                art_manager,
+                state,
+                stream_controller,
+            );
+        }
+
+        // 3. New Releases (4-column frameless square cover row, when non-empty)
+        if !bundle.new_releases.is_empty() {
+            render_new_releases_row(
+                ui,
+                &bundle.new_releases,
+                palette,
+                art_manager,
+                state,
+                stream_controller,
+            );
+        }
+    });
+}
+
+fn render_curated_playlists_grid(
+    ui: &mut Ui,
+    playlists: &[DeezerPlaylist],
+    palette: &BentoPalette,
+    art_manager: &mut AlbumArtManager,
+    state: &mut StreamsViewState,
+    stream_controller: &mut StreamController,
+) {
+    let displayed = &playlists[..playlists.len().min(6)];
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing = vec2(0.0, 12.0);
+        ui.label(
+            RichText::new("Curated Playlists")
+                .size(18.0)
+                .color(palette.text_primary)
+                .strong(),
+        );
+
+        let avail_w = ui.available_width().max(180.0);
+        let spacing = 12.0_f32;
+        let cols = if avail_w >= 360.0 { 2 } else { 1 };
+        let card_w = ((avail_w - spacing * (cols as f32 - 1.0)) / cols as f32).max(160.0);
+        let card_h = 68.0_f32;
+        let cover_side = 56.0_f32;
+        let pad = 6.0_f32;
+        let rounding = Rounding::same(8.0);
+
+        for chunk in displayed.chunks(cols) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = vec2(spacing, 0.0);
+                for pl in chunk {
+                    let title = if pl.title.trim().is_empty() {
+                        "Untitled Playlist"
+                    } else {
+                        pl.title.trim()
+                    };
+                    let subtitle = if pl.nb_tracks > 0 {
+                        format!("{} tracks", pl.nb_tracks)
+                    } else {
+                        pl.creator_name
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or("Curated mix")
+                            .to_string()
+                    };
+                    let tooltip = match pl.creator_name.as_deref().filter(|s| !s.trim().is_empty())
+                    {
+                        Some(c) if pl.nb_tracks > 0 => {
+                            format!("{title} — {c} ({} tracks)", pl.nb_tracks)
+                        }
+                        Some(c) => format!("{title} — {c}"),
+                        None => format!("{title} ({subtitle})"),
+                    };
+
+                    let (rect, resp) = ui.allocate_exact_size(vec2(card_w, card_h), Sense::click());
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+
+                    let fill = if resp.hovered() {
+                        palette.bg_card_hover
+                    } else {
+                        palette.bg_card
+                    };
+                    let border = if resp.hovered() {
+                        palette.accent
+                    } else {
+                        palette.seam
+                    };
+                    ui.painter().rect_filled(rect, rounding, fill);
+                    ui.painter()
+                        .rect_stroke(rect, rounding, Stroke::new(1.0_f32, border));
+
+                    let inner = rect.shrink2(vec2(pad + 2.0, pad));
+                    overlay_ui(
+                        ui,
+                        inner,
+                        Layout::left_to_right(egui::Align::Center),
+                        |cui| {
+                            cui.spacing_mut().item_spacing = vec2(10.0, 0.0);
+                            let (cover_rect, _) = cui.allocate_exact_size(
+                                egui::Vec2::splat(cover_side),
+                                Sense::hover(),
+                            );
+                            paint_cover_art_cropped(
+                                cui,
+                                cover_rect,
+                                pl.picture_url.as_deref(),
+                                art_manager,
+                                false,
+                                Icon::Playlist,
+                                Rounding::same(6.0),
+                                palette,
                             );
 
-                            ui.add_space(8.0);
+                            let text_w = cui.available_width().max(40.0);
+                            cui.allocate_ui_with_layout(
+                                vec2(text_w, cover_side),
+                                Layout::top_down(egui::Align::Min),
+                                |tui| {
+                                    tui.set_clip_rect(tui.clip_rect().intersect(tui.max_rect()));
+                                    tui.spacing_mut().item_spacing = vec2(0.0, 3.0);
+                                    tui.add_space(6.0);
+                                    tui.add(
+                                        egui::Label::new(
+                                            RichText::new(title)
+                                                .size(13.0)
+                                                .color(palette.text_primary)
+                                                .strong(),
+                                        )
+                                        .truncate(),
+                                    );
+                                    tui.add(
+                                        egui::Label::new(
+                                            RichText::new(&subtitle)
+                                                .size(11.5)
+                                                .color(palette.text_muted),
+                                        )
+                                        .truncate(),
+                                    );
+                                },
+                            );
+                        },
+                    );
 
-                            // Right button: White pill button "Import"
-                            let import_btn = white_pill_button(ui, "Import", Some(Icon::Search));
+                    if resp.on_hover_text(tooltip).clicked() {
+                        state.drilldown = Some(ExploreDrilldown::Playlist(pl.id));
+                        stream_controller.load_deezer_playlist(pl.id, Some(pl.clone()));
+                    }
+                }
+            });
+            ui.add_space(10.0);
+        }
+    });
+}
 
-                            let enter_hit = (text_resp.has_focus() || text_resp.lost_focus())
-                                && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                            if (import_btn.clicked() || enter_hit) && !state.spotify_url_input.trim().is_empty() {
-                                let url = state.spotify_url_input.trim().to_string();
-                                state.status_msg = None;
-                                stream_controller.import_spotify_link(&url);
-                            }
-                        });
-                    });
+fn render_new_releases_row(
+    ui: &mut Ui,
+    releases: &[DeezerAlbumSummary],
+    palette: &BentoPalette,
+    art_manager: &mut AlbumArtManager,
+    state: &mut StreamsViewState,
+    stream_controller: &mut StreamController,
+) {
+    let displayed = &releases[..releases.len().min(4)];
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing = vec2(0.0, 12.0);
+        ui.label(
+            RichText::new("New Releases")
+                .size(18.0)
+                .color(palette.text_primary)
+                .strong(),
+        );
 
-                    // Feedback status banner if present
-                    if let Some((ref msg, is_err)) = state.status_msg {
-                        ui.add_space(2.0);
-                        render_status_banner(ui, msg, is_err, theme);
+        let avail_w = ui.available_width().max(160.0);
+        let spacing = 12.0_f32;
+        let cols = if avail_w >= 320.0 { 4 } else { 2 };
+        let card_size =
+            ((avail_w - spacing * (cols as f32 - 1.0)) / cols as f32).clamp(68.0, 152.0);
+
+        for chunk in displayed.chunks(cols) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = vec2(spacing, 12.0);
+                for alb in chunk {
+                    render_frameless_album_tile(
+                        ui,
+                        alb,
+                        card_size,
+                        palette,
+                        art_manager,
+                        state,
+                        stream_controller,
+                    );
+                }
+            });
+            ui.add_space(4.0);
+        }
+    });
+}
+
+fn render_browse_right_column(
+    ui: &mut Ui,
+    genres: &[GenreItem],
+    artists: &[DeezerArtistSummary],
+    palette: &BentoPalette,
+    art_manager: &mut AlbumArtManager,
+    state: &mut StreamsViewState,
+    stream_controller: &mut StreamController,
+) {
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing = vec2(0.0, 18.0);
+
+        render_browse_genres_grid(ui, genres, palette, state, stream_controller);
+
+        if !artists.is_empty() {
+            render_artist_cards_section(
+                ui,
+                "Top Artists",
+                artists,
+                true,
+                palette,
+                art_manager,
+                state,
+                stream_controller,
+            );
+        }
+    });
+}
+
+fn render_browse_genres_grid(
+    ui: &mut Ui,
+    genres: &[GenreItem],
+    palette: &BentoPalette,
+    state: &mut StreamsViewState,
+    stream_controller: &mut StreamController,
+) {
+    // Muted dark-compatible gradient tones (blended subtly onto palette.bg_card)
+    const GENRE_TONES: [Color32; 6] = [
+        Color32::from_rgb(122, 82, 168),
+        Color32::from_rgb(66, 108, 152),
+        Color32::from_rgb(154, 72, 86),
+        Color32::from_rgb(56, 128, 122),
+        Color32::from_rgb(152, 110, 62),
+        Color32::from_rgb(76, 122, 92),
+    ];
+
+    const GENRES_COLLAPSED: usize = 8;
+
+    let all_genres: Vec<&GenreItem> = genres
+        .iter()
+        .filter(|g| g.id != 0 && !g.name.trim().is_empty())
+        .collect();
+    let total_genres = all_genres.len();
+    let visible_count = if state.genres_expanded {
+        total_genres
+    } else {
+        total_genres.min(GENRES_COLLAPSED)
+    };
+    let visible_genres = &all_genres[..visible_count];
+
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing = vec2(0.0, 10.0);
+
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Browse Genres")
+                    .size(18.0)
+                    .color(palette.text_primary)
+                    .strong(),
+            );
+            if total_genres > GENRES_COLLAPSED || state.active_genre_id != 0 {
+                ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
+                    if total_genres > GENRES_COLLAPSED {
+                        let lbl = if state.genres_expanded {
+                            "Less"
+                        } else {
+                            "All genres"
+                        };
+                        let resp = ui.add(
+                            egui::Button::new(
+                                RichText::new(lbl).size(12.0).color(palette.text_muted),
+                            )
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(Stroke::NONE),
+                        );
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if resp.clicked() {
+                            state.genres_expanded = !state.genres_expanded;
+                        }
+                    }
+                    if state.active_genre_id != 0 {
+                        let fg = readable_accent_fg(palette.accent, palette.bg_center);
+                        let resp = ui.add(
+                            egui::Button::new(RichText::new("All").size(12.0).color(fg).strong())
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::NONE),
+                        );
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if resp.clicked() {
+                            state.active_genre_id = 0;
+                            state.hero_index = 0;
+                            state.charts_requested = true;
+                            stream_controller.load_deezer_charts(0);
+                        }
+                    }
+                });
+            }
+        });
+
+        if visible_genres.is_empty() {
+            ui.label(
+                RichText::new("Genres will appear here once loaded.")
+                    .size(12.5)
+                    .color(palette.text_muted),
+            );
+            return;
+        }
+
+        let avail_w = ui.available_width().max(160.0);
+        let spacing = 10.0_f32;
+        let cols = if avail_w >= 260.0 { 2 } else { 1 };
+        let card_w = ((avail_w - spacing * (cols as f32 - 1.0)) / cols as f32).max(110.0);
+        let card_h = 72.0_f32;
+        let rounding = Rounding::same(10.0);
+
+        let mut picked_genre: Option<u64> = None;
+        for (row_idx, chunk) in visible_genres.chunks(cols).enumerate() {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = vec2(spacing, spacing);
+                for (col_idx, genre) in chunk.iter().enumerate() {
+                    let tone = GENRE_TONES[(row_idx * cols + col_idx) % GENRE_TONES.len()];
+                    let is_active = state.active_genre_id == genre.id;
+                    let (rect, resp) = ui.allocate_exact_size(vec2(card_w, card_h), Sense::click());
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+
+                    let tint_strength = if is_active || resp.hovered() { 0.30 } else { 0.20 };
+                    let left_col = blend_rgb(palette.bg_card, tone, tint_strength * 0.65);
+                    let right_col = blend_rgb(palette.bg_card, tone, tint_strength);
+                    ui.painter().rect_filled(rect, rounding, left_col);
+                    paint_horizontal_gradient(ui, rect, &[(0.0, left_col), (1.0, right_col)]);
+                    ui.painter().rect_stroke(
+                        rect.expand(1.0),
+                        rounding,
+                        Stroke::new(2.0_f32, palette.bg_center),
+                    );
+                    ui.painter().rect_stroke(
+                        rect,
+                        rounding,
+                        Stroke::new(
+                            if is_active { 1.5_f32 } else { 1.0_f32 },
+                            if is_active { palette.accent } else { palette.seam },
+                        ),
+                    );
+
+                    if is_active {
+                        ui.painter().circle_filled(
+                            pos2(rect.max.x - 12.0, rect.min.y + 12.0),
+                            3.5,
+                            palette.accent,
+                        );
+                    }
+
+                    let label_rect = Rect::from_min_max(
+                        pos2(rect.min.x + 12.0, rect.max.y - 30.0),
+                        pos2(rect.max.x - 10.0, rect.max.y - 10.0),
+                    );
+                    overlay_ui(
+                        ui,
+                        label_rect,
+                        Layout::left_to_right(egui::Align::Max),
+                        |lui| {
+                            lui.add(
+                                egui::Label::new(
+                                    RichText::new(&genre.name)
+                                        .size(13.0)
+                                        .color(palette.text_primary)
+                                        .strong(),
+                                )
+                                .truncate(),
+                            );
+                        },
+                    );
+
+                    if resp.on_hover_text(&genre.name).clicked() {
+                        picked_genre = Some(if is_active { 0 } else { genre.id });
+                    }
+                }
+            });
+            ui.add_space(6.0);
+        }
+
+        if let Some(next_id) = picked_genre {
+            state.active_genre_id = next_id;
+            state.hero_index = 0;
+            state.charts_requested = true;
+            stream_controller.load_deezer_charts(next_id);
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_search_tab(
+    ui: &mut Ui,
+    stream_controller: &mut StreamController,
+    player: &mut PlayerController,
+    theme: &Theme,
+    palette: &BentoPalette,
+    state: &mut StreamsViewState,
+    art_manager: &mut AlbumArtManager,
+    playlists: &[Playlist],
+) {
+    let search_loading = stream_controller.deezer.search_loading;
+    let search_error = stream_controller.deezer.search_error.clone();
+    let search_bundle = stream_controller.deezer.search.clone();
+
+    if search_loading {
+        render_explore_loading(ui, palette, "Searching catalog...");
+        return;
+    }
+
+    if let Some(ref err) = search_error {
+        if render_explore_error(ui, "Search failed", err, palette) {
+            let q = state.explore_search_input.trim().to_string();
+            if !q.is_empty() {
+                stream_controller.search_deezer(&q);
+            }
+        }
+        return;
+    }
+
+    if let Some(ref bundle) = search_bundle {
+        render_search_bundle_sections(
+            ui,
+            bundle,
+            stream_controller,
+            player,
+            theme,
+            palette,
+            state,
+            art_manager,
+            playlists,
+        );
+    } else {
+        render_explore_empty(
+            ui,
+            palette,
+            "Search catalog",
+            "Type an artist, album, or track above and press Enter.",
+            None,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_search_bundle_sections(
+    ui: &mut Ui,
+    bundle: &DeezerSearchBundle,
+    stream_controller: &mut StreamController,
+    player: &mut PlayerController,
+    theme: &Theme,
+    palette: &BentoPalette,
+    state: &mut StreamsViewState,
+    art_manager: &mut AlbumArtManager,
+    playlists: &[Playlist],
+) {
+    if bundle.tracks.is_empty() && bundle.albums.is_empty() && bundle.artists.is_empty() {
+        render_explore_empty(
+            ui,
+            palette,
+            &format!("No results for \"{}\"", truncate_str(&bundle.query, 40)),
+            "Check your spelling or try a broader artist/song query.",
+            None,
+        );
+        return;
+    }
+
+    if !bundle.tracks.is_empty() {
+        let context = format!("deezer:search:{}", bundle.query);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing = vec2(0.0, 10.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("Tracks matching \"{}\"", bundle.query))
+                            .size(18.0)
+                            .color(palette.text_primary)
+                            .strong(),
+                    )
+                    .truncate(),
+                );
+                ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                    if inline_action_button(ui, "Play All", Icon::Play, palette).clicked() {
+                        play_deezer_queue_and_prefetch(
+                            player,
+                            stream_controller,
+                            context.clone(),
+                            &bundle.tracks,
+                            0,
+                        );
                     }
                 });
             });
 
-            // =================================================================
-            // 3. MAIN CONTENT: Loading, Error, Truncated, Empty, or Track Table
-            // =================================================================
-            if stream_controller.is_busy {
-                render_loading_state(ui, theme);
-            } else if let Some(ref import_res) = stream_controller.last_spotify_import.clone() {
-                match import_res {
-                    Ok(import) => {
-                        // Truncation banner if needed
-                        if import.is_truncated {
-                            let note = import.truncation_message.as_deref().unwrap_or(
-                                "Showing first 100 tracks from public Spotify embed",
-                            );
-                            render_truncation_notice(ui, note, theme);
-                        }
+            render_stream_track_list(
+                ui,
+                &context,
+                &bundle.tracks,
+                player,
+                stream_controller,
+                state,
+                theme,
+                palette,
+                art_manager,
+                playlists,
+            );
+        });
+    }
 
-                        // Summary & Action Buttons Header
-                        render_imported_header(
-                            ui,
-                            import,
-                            player,
-                            stream_controller,
-                            state,
-                            theme,
-                            art_manager,
-                            on_navigate,
-                        );
+    if !bundle.albums.is_empty() {
+        render_album_cards_section(
+            ui,
+            "Albums",
+            &bundle.albums,
+            palette,
+            art_manager,
+            state,
+            stream_controller,
+        );
+    }
 
-                        // Tracks Table
-                        render_imported_track_table(
-                            ui,
-                            &import.id,
-                            &import.tracks,
-                            player,
-                            stream_controller,
-                            state,
-                            theme,
-                            art_manager,
-                        );
-                    }
-                    Err(err) => {
-                        render_error_card(ui, err, theme, state, stream_controller);
-                        render_empty_guide(ui, state, stream_controller, theme);
-                    }
+    if !bundle.artists.is_empty() {
+        render_artist_cards_section(
+            ui,
+            "Artists",
+            &bundle.artists,
+            false,
+            palette,
+            art_manager,
+            state,
+            stream_controller,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_drilldown_view(
+    ui: &mut Ui,
+    drilldown: ExploreDrilldown,
+    stream_controller: &mut StreamController,
+    player: &mut PlayerController,
+    theme: &Theme,
+    palette: &BentoPalette,
+    state: &mut StreamsViewState,
+    art_manager: &mut AlbumArtManager,
+    playlists: &[Playlist],
+) {
+    ui.horizontal(|ui| {
+        if ghost_pill_button(ui, "Back", Some(Icon::ChevronLeft), palette).clicked() {
+            state.drilldown = None;
+        }
+    });
+
+    if stream_controller.deezer.drilldown_loading {
+        let msg = match drilldown {
+            ExploreDrilldown::Album(_) => "Loading album tracklist...",
+            ExploreDrilldown::Artist(_) => "Loading artist top tracks...",
+            ExploreDrilldown::Playlist(_) => "Loading playlist tracks...",
+        };
+        render_explore_loading(ui, palette, msg);
+        return;
+    }
+
+    if let Some(ref err) = stream_controller.deezer.drilldown_error.clone() {
+        if render_explore_error(ui, "Failed to load details", err, palette) {
+            match drilldown {
+                ExploreDrilldown::Album(id) => stream_controller.load_deezer_album(id),
+                ExploreDrilldown::Artist(id) => stream_controller.load_deezer_artist(id),
+                ExploreDrilldown::Playlist(id) => {
+                    let hint = stream_controller
+                        .deezer
+                        .charts
+                        .as_ref()
+                        .and_then(|c| c.playlists.iter().find(|p| p.id == id).cloned());
+                    stream_controller.load_deezer_playlist(id, hint);
+                }
+            }
+        }
+        return;
+    }
+
+    match drilldown {
+        ExploreDrilldown::Album(album_id) => {
+            if let Some(ref detail) = stream_controller.deezer.album_detail.clone() {
+                if detail.album.id == album_id {
+                    render_album_detail(
+                        ui,
+                        detail,
+                        stream_controller,
+                        player,
+                        theme,
+                        palette,
+                        state,
+                        art_manager,
+                        playlists,
+                    );
+                } else {
+                    render_explore_loading(ui, palette, "Loading album...");
                 }
             } else {
+                render_explore_loading(ui, palette, "Loading album...");
+            }
+        }
+        ExploreDrilldown::Artist(artist_id) => {
+            if let Some(ref detail) = stream_controller.deezer.artist_detail.clone() {
+                if detail.artist.id == artist_id {
+                    render_artist_detail(
+                        ui,
+                        detail,
+                        stream_controller,
+                        player,
+                        theme,
+                        palette,
+                        state,
+                        art_manager,
+                        playlists,
+                    );
+                } else {
+                    render_explore_loading(ui, palette, "Loading artist...");
+                }
+            } else {
+                render_explore_loading(ui, palette, "Loading artist...");
+            }
+        }
+        ExploreDrilldown::Playlist(playlist_id) => {
+            if let Some(ref detail) = stream_controller.deezer.playlist_detail.clone() {
+                if detail.playlist.id == playlist_id {
+                    render_playlist_detail(
+                        ui,
+                        detail,
+                        stream_controller,
+                        player,
+                        theme,
+                        palette,
+                        state,
+                        art_manager,
+                        playlists,
+                    );
+                } else {
+                    render_explore_loading(ui, palette, "Loading playlist...");
+                }
+            } else {
+                render_explore_loading(ui, palette, "Loading playlist...");
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_collection_detail_view(
+    ui: &mut Ui,
+    context: &str,
+    overline: &str,
+    title_text: &str,
+    subtitle: &str,
+    cover_url: Option<&str>,
+    fallback_icon: Icon,
+    empty_heading: &str,
+    empty_body: &str,
+    tracks: &[StreamTrack],
+    stream_controller: &mut StreamController,
+    player: &mut PlayerController,
+    theme: &Theme,
+    palette: &BentoPalette,
+    state: &mut StreamsViewState,
+    art_manager: &mut AlbumArtManager,
+    playlists: &[Playlist],
+) {
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing = vec2(0.0, 14.0);
+
+        ui.horizontal(|ui| {
+            let (cover_rect, _) = ui.allocate_exact_size(egui::Vec2::splat(112.0), Sense::hover());
+            paint_cover_art_cropped(
+                ui,
+                cover_rect,
+                cover_url,
+                art_manager,
+                true,
+                fallback_icon,
+                Rounding::same(10.0),
+                palette,
+            );
+            ui.add_space(16.0);
+
+            ui.vertical(|meta| {
+                meta.spacing_mut().item_spacing = vec2(0.0, 4.0);
+                meta.label(
+                    RichText::new(overline)
+                        .size(10.5)
+                        .color(palette.text_muted)
+                        .strong(),
+                );
+                meta.add(
+                    egui::Label::new(
+                        RichText::new(title_text)
+                            .size(23.0)
+                            .color(palette.text_primary)
+                            .strong(),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(title_text);
+                meta.add(
+                    egui::Label::new(
+                        RichText::new(subtitle)
+                            .size(13.0)
+                            .color(palette.text_secondary),
+                    )
+                    .truncate(),
+                );
+
+                meta.add_space(8.0);
+                meta.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                    if accent_pill_button(ui, "Play All", Some(Icon::Play), palette).clicked()
+                        && !tracks.is_empty()
+                    {
+                        play_deezer_queue_and_prefetch(
+                            player,
+                            stream_controller,
+                            context.to_string(),
+                            tracks,
+                            0,
+                        );
+                    }
+                    if ghost_pill_button(ui, "Shuffle", Some(Icon::Shuffle), palette).clicked()
+                        && !tracks.is_empty()
+                    {
+                        player.set_shuffle(true);
+                        play_deezer_queue_and_prefetch(
+                            player,
+                            stream_controller,
+                            context.to_string(),
+                            tracks,
+                            0,
+                        );
+                    }
+                    if ghost_pill_button(ui, "Save Playlist", Some(Icon::Playlist), palette)
+                        .clicked()
+                        && !tracks.is_empty()
+                    {
+                        stream_controller
+                            .save_imported_playlist(title_text.to_string(), tracks.to_vec());
+                    }
+                    render_batch_download_action(ui, tracks, stream_controller, palette);
+                });
+            });
+        });
+
+        if tracks.is_empty() {
+            render_explore_empty(ui, palette, empty_heading, empty_body, None);
+        } else {
+            render_stream_track_list(
+                ui,
+                context,
+                tracks,
+                player,
+                stream_controller,
+                state,
+                theme,
+                palette,
+                art_manager,
+                playlists,
+            );
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_album_detail(
+    ui: &mut Ui,
+    detail: &DeezerAlbumDetail,
+    stream_controller: &mut StreamController,
+    player: &mut PlayerController,
+    theme: &Theme,
+    palette: &BentoPalette,
+    state: &mut StreamsViewState,
+    art_manager: &mut AlbumArtManager,
+    playlists: &[Playlist],
+) {
+    let context = format!("deezer:album:{}", detail.album.id);
+    let title_text = if detail.album.title.trim().is_empty() {
+        "Unknown Album"
+    } else {
+        &detail.album.title
+    };
+    let artist_text = if detail.album.artist.trim().is_empty() {
+        "Unknown Artist"
+    } else {
+        &detail.album.artist
+    };
+    let subtitle = format!("{artist_text} · {} tracks", detail.tracks.len());
+    render_collection_detail_view(
+        ui,
+        &context,
+        "ALBUM",
+        title_text,
+        &subtitle,
+        detail.album.cover_url.as_deref(),
+        Icon::Disc,
+        "No tracks returned for this album",
+        "Deezer returned an empty tracklist for this album.",
+        &detail.tracks,
+        stream_controller,
+        player,
+        theme,
+        palette,
+        state,
+        art_manager,
+        playlists,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_playlist_detail(
+    ui: &mut Ui,
+    detail: &DeezerPlaylistDetail,
+    stream_controller: &mut StreamController,
+    player: &mut PlayerController,
+    theme: &Theme,
+    palette: &BentoPalette,
+    state: &mut StreamsViewState,
+    art_manager: &mut AlbumArtManager,
+    playlists: &[Playlist],
+) {
+    let context = format!("deezer:playlist:{}", detail.playlist.id);
+    let title_text = if detail.playlist.title.trim().is_empty() {
+        "Untitled Playlist"
+    } else {
+        &detail.playlist.title
+    };
+    let subtitle = match detail
+        .playlist
+        .creator_name
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        Some(creator) => format!("{creator} · {} tracks", detail.tracks.len()),
+        None => format!("{} tracks", detail.tracks.len()),
+    };
+    render_collection_detail_view(
+        ui,
+        &context,
+        "CURATED PLAYLIST",
+        title_text,
+        &subtitle,
+        detail.playlist.picture_url.as_deref(),
+        Icon::Playlist,
+        "No tracks returned for this playlist",
+        "Deezer returned an empty tracklist for this playlist.",
+        &detail.tracks,
+        stream_controller,
+        player,
+        theme,
+        palette,
+        state,
+        art_manager,
+        playlists,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_artist_detail(
+    ui: &mut Ui,
+    detail: &DeezerArtistDetail,
+    stream_controller: &mut StreamController,
+    player: &mut PlayerController,
+    theme: &Theme,
+    palette: &BentoPalette,
+    state: &mut StreamsViewState,
+    art_manager: &mut AlbumArtManager,
+    playlists: &[Playlist],
+) {
+    let context = format!("deezer:artist:{}", detail.artist.id);
+    let artist_name = if detail.artist.name.trim().is_empty() {
+        "Unknown Artist"
+    } else {
+        &detail.artist.name
+    };
+
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing = vec2(0.0, 14.0);
+
+        ui.horizontal(|ui| {
+            let (avatar_rect, _) = ui.allocate_exact_size(egui::Vec2::splat(112.0), Sense::hover());
+            paint_cover_art_cropped(
+                ui,
+                avatar_rect,
+                detail.artist.picture_url.as_deref(),
+                art_manager,
+                true,
+                Icon::Mic,
+                Rounding::same(56.0),
+                palette,
+            );
+            ui.add_space(16.0);
+
+            ui.vertical(|meta| {
+                meta.spacing_mut().item_spacing = vec2(0.0, 4.0);
+                meta.label(
+                    RichText::new("ARTIST · TOP TRACKS")
+                        .size(10.5)
+                        .color(palette.text_muted)
+                        .strong(),
+                );
+                meta.add(
+                    egui::Label::new(
+                        RichText::new(artist_name)
+                            .size(24.0)
+                            .color(palette.text_primary)
+                            .strong(),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(artist_name);
+
+                let subtitle = match detail.artist.nb_fan {
+                    Some(fans) => {
+                        format!("{} · {} tracks", format_fan_count(fans), detail.top_tracks.len())
+                    }
+                    None => format!("{} tracks", detail.top_tracks.len()),
+                };
+                meta.label(
+                    RichText::new(subtitle)
+                        .size(13.0)
+                        .color(palette.text_secondary),
+                );
+
+                meta.add_space(8.0);
+                meta.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                    if accent_pill_button(ui, "Play All", Some(Icon::Play), palette).clicked()
+                        && !detail.top_tracks.is_empty()
+                    {
+                        play_deezer_queue_and_prefetch(
+                            player,
+                            stream_controller,
+                            context.clone(),
+                            &detail.top_tracks,
+                            0,
+                        );
+                    }
+                    if ghost_pill_button(ui, "Shuffle", Some(Icon::Shuffle), palette).clicked()
+                        && !detail.top_tracks.is_empty()
+                    {
+                        player.set_shuffle(true);
+                        play_deezer_queue_and_prefetch(
+                            player,
+                            stream_controller,
+                            context.clone(),
+                            &detail.top_tracks,
+                            0,
+                        );
+                    }
+                    if ghost_pill_button(ui, "Save Playlist", Some(Icon::Playlist), palette)
+                        .clicked()
+                        && !detail.top_tracks.is_empty()
+                    {
+                        stream_controller.save_imported_playlist(
+                            format!("{artist_name} Top Tracks"),
+                            detail.top_tracks.clone(),
+                        );
+                    }
+                    render_batch_download_action(
+                        ui,
+                        &detail.top_tracks,
+                        stream_controller,
+                        palette,
+                    );
+                });
+            });
+        });
+
+        if detail.top_tracks.is_empty() {
+            render_explore_empty(
+                ui,
+                palette,
+                "No top tracks found for this artist",
+                "Deezer returned an empty top tracklist for this artist.",
+                None,
+            );
+        } else {
+            render_stream_track_list(
+                ui,
+                &context,
+                &detail.top_tracks,
+                player,
+                stream_controller,
+                state,
+                theme,
+                palette,
+                art_manager,
+                playlists,
+            );
+        }
+    });
+}
+
+fn render_album_cards_section(
+    ui: &mut Ui,
+    heading: &str,
+    albums: &[DeezerAlbumSummary],
+    palette: &BentoPalette,
+    art_manager: &mut AlbumArtManager,
+    state: &mut StreamsViewState,
+    stream_controller: &mut StreamController,
+) {
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing = vec2(0.0, 12.0);
+        ui.label(
+            RichText::new(heading)
+                .size(18.0)
+                .color(palette.text_primary)
+                .strong(),
+        );
+
+        let avail_w = ui.available_width().max(160.0);
+        let spacing = 16.0_f32;
+        let card_w = 148.0_f32.min(avail_w);
+        let cols = ((avail_w + spacing) / (card_w + spacing))
+            .floor()
+            .max(1.0) as usize;
+
+        for chunk in albums.chunks(cols) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = vec2(spacing, 16.0);
+                for alb in chunk {
+                    render_frameless_album_tile(
+                        ui,
+                        alb,
+                        card_w,
+                        palette,
+                        art_manager,
+                        state,
+                        stream_controller,
+                    );
+                }
+            });
+            ui.add_space(4.0);
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_artist_cards_section(
+    ui: &mut Ui,
+    heading: &str,
+    artists: &[DeezerArtistSummary],
+    cap_balanced_rows: bool,
+    palette: &BentoPalette,
+    art_manager: &mut AlbumArtManager,
+    state: &mut StreamsViewState,
+    stream_controller: &mut StreamController,
+) {
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing = vec2(0.0, 12.0);
+        ui.label(
+            RichText::new(heading)
+                .size(18.0)
+                .color(palette.text_primary)
+                .strong(),
+        );
+
+        let avail_w = ui.available_width().max(140.0);
+        let spacing = 14.0_f32;
+        let img_side = 92.0_f32;
+        let col_w = 104.0_f32.min(avail_w);
+        let cols = ((avail_w + spacing) / (col_w + spacing))
+            .floor()
+            .max(1.0) as usize;
+        let cap = if cap_balanced_rows {
+            if cols >= 3 {
+                9
+            } else if cols == 2 {
+                6
+            } else {
+                4
+            }
+        } else {
+            artists.len()
+        };
+        let displayed = &artists[..artists.len().min(cap)];
+
+        for chunk in displayed.chunks(cols) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = vec2(spacing, 14.0);
+                for art in chunk {
+                    let name = if art.name.trim().is_empty() {
+                        "Unknown Artist"
+                    } else {
+                        &art.name
+                    };
+
+                    ui.allocate_ui_with_layout(
+                        vec2(col_w, img_side + 42.0),
+                        Layout::top_down(egui::Align::Center),
+                        |aui| {
+                            aui.set_clip_rect(aui.clip_rect().intersect(aui.max_rect()));
+                            aui.spacing_mut().item_spacing = vec2(0.0, 6.0);
+
+                            let (img_rect, resp) =
+                                aui.allocate_exact_size(egui::Vec2::splat(img_side), Sense::click());
+                            if resp.hovered() {
+                                aui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+
+                            let rounding = Rounding::same(img_side * 0.5);
+                            paint_cover_art_cropped(
+                                aui,
+                                img_rect,
+                                art.picture_url.as_deref(),
+                                art_manager,
+                                false,
+                                Icon::Mic,
+                                rounding,
+                                palette,
+                            );
+
+                            if resp.hovered() {
+                                aui.painter().circle_stroke(
+                                    img_rect.center(),
+                                    img_side * 0.5,
+                                    Stroke::new(1.5_f32, palette.accent),
+                                );
+                            }
+
+                            aui.allocate_ui_with_layout(
+                                vec2(col_w, 34.0),
+                                Layout::top_down(egui::Align::Center),
+                                |tui| {
+                                    tui.set_clip_rect(tui.clip_rect().intersect(tui.max_rect()));
+                                    tui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+                                    tui.add(
+                                        egui::Label::new(
+                                            RichText::new(name)
+                                                .size(12.5)
+                                                .color(palette.text_primary)
+                                                .strong(),
+                                        )
+                                        .truncate(),
+                                    );
+                                    if let Some(fans) = art.nb_fan {
+                                        tui.add(
+                                            egui::Label::new(
+                                                RichText::new(format_fan_count(fans))
+                                                    .size(11.0)
+                                                    .color(palette.text_muted),
+                                            )
+                                            .truncate(),
+                                        );
+                                    }
+                                },
+                            );
+
+                            if resp.on_hover_text(name).clicked() {
+                                state.drilldown = Some(ExploreDrilldown::Artist(art.id));
+                                stream_controller.load_deezer_artist(art.id);
+                            }
+                        },
+                    );
+                }
+            });
+            ui.add_space(4.0);
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_stream_track_list(
+    ui: &mut Ui,
+    playlist_ctx: &str,
+    tracks: &[StreamTrack],
+    player: &mut PlayerController,
+    stream_controller: &mut StreamController,
+    state: &mut StreamsViewState,
+    theme: &Theme,
+    palette: &BentoPalette,
+    art_manager: &mut AlbumArtManager,
+    playlists: &[Playlist],
+) {
+    let total_width = ui.available_width().max(240.0);
+    let show_album = total_width >= 520.0;
+    let col_num_w = 28.0;
+    let col_actions_w = 64.0;
+    let col_time_w = 46.0;
+    let fixed_w = col_num_w + col_actions_w + col_time_w + 18.0;
+    let flex_w = (total_width - fixed_w).max(100.0);
+    let (col_title_w, col_album_w) = if show_album {
+        (flex_w * 0.60, flex_w * 0.40)
+    } else {
+        (flex_w, 0.0)
+    };
+
+    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+
+    for (idx, track) in tracks.iter().enumerate() {
+        let is_same_context = player.active_playlist_id.as_deref() == Some(playlist_ctx);
+        let is_current = if is_same_context {
+            player.current_index == Some(idx)
+        } else {
+            player.playback_source.is_stream()
+                && player.active_stream_track.as_ref().map(|t| &t.id) == Some(&track.id)
+        };
+        let is_selected = state.selected_track_id.as_deref() == Some(&track.id);
+
+        let row_height = 48.0;
+        let (row_rect, row_resp) =
+            ui.allocate_exact_size(vec2(total_width, row_height), Sense::click());
+        let is_row_hovered = row_resp.hovered();
+
+        if is_current {
+            ui.painter()
+                .rect_filled(row_rect, Rounding::same(6.0), palette.accent_soft);
+        } else if is_selected || is_row_hovered {
+            let bg = Color32::from_rgba_unmultiplied(
+                palette.bg_card_hover.r(),
+                palette.bg_card_hover.g(),
+                palette.bg_card_hover.b(),
+                if is_selected { 210 } else { 145 },
+            );
+            ui.painter().rect_filled(row_rect, Rounding::same(6.0), bg);
+        }
+
+        if idx + 1 < tracks.len() {
+            ui.painter().line_segment(
+                [
+                    pos2(row_rect.min.x + col_num_w + 8.0, row_rect.max.y),
+                    pos2(row_rect.max.x - 4.0, row_rect.max.y),
+                ],
+                Stroke::new(1.0_f32, palette.seam),
+            );
+        }
+
+        // Index / Play / Buffering indicator
+        let idx_center = pos2(row_rect.min.x + col_num_w * 0.5, row_rect.center().y);
+        let accent_fg = readable_accent_fg(palette.accent, palette.bg_center);
+        if is_current {
+            let icon_r = Rect::from_center_size(idx_center, vec2(13.0, 13.0));
+            let icon = if player.is_buffering_stream {
+                Icon::Hourglass
+            } else if player.engine.is_playing()
+                || (player.playback_source.is_stream()
+                    && stream_controller
+                        .active_state
+                        .as_ref()
+                        .map(|s| s.is_playing)
+                        .unwrap_or(true))
+            {
+                Icon::Play
+            } else {
+                Icon::Pause
+            };
+            paint_icon(ui.painter(), icon, icon_r, accent_fg);
+        } else if is_row_hovered {
+            let icon_r = Rect::from_center_size(idx_center, vec2(12.0, 12.0));
+            paint_icon(ui.painter(), Icon::Play, icon_r, palette.text_primary);
+        } else {
+            ui.painter().text(
+                idx_center,
+                Align2::CENTER_CENTER,
+                format!("{}", idx + 1),
+                FontId::new(11.5, FontFamily::Monospace),
+                palette.text_muted,
+            );
+        }
+
+        // 36x36 strict 1:1 rounded square cover
+        let x_title = row_rect.min.x + col_num_w + 6.0;
+        let thumb_rect = Rect::from_min_size(
+            pos2(x_title, row_rect.center().y - 18.0),
+            egui::Vec2::splat(36.0),
+        );
+        let mut painted_thumb = false;
+        if ui.is_rect_visible(thumb_rect) {
+            if let Some(ref art_url) = track.art_url {
+                if let Some(tex) = art_manager.get_or_load_thumb(ui.ctx(), art_url) {
+                    let uv = cover_uv_for_rect(tex.size_vec2(), thumb_rect.size());
+                    egui::Image::new(tex)
+                        .uv(uv)
+                        .rounding(Rounding::same(6.0))
+                        .paint_at(ui, thumb_rect);
+                    painted_thumb = true;
+                }
+            }
+        }
+        if !painted_thumb {
+            ui.painter()
+                .rect_filled(thumb_rect, Rounding::same(6.0), palette.bg_card);
+            let icon_r = Rect::from_center_size(thumb_rect.center(), vec2(15.0, 15.0));
+            paint_icon(ui.painter(), Icon::Disc, icon_r, palette.text_muted);
+        }
+
+        // Title + Artist
+        let text_start_x = x_title + 46.0;
+        let lines_max_x = (x_title + col_title_w).max(text_start_x + 40.0);
+        let lines_rect = Rect::from_min_max(
+            pos2(text_start_x, row_rect.min.y + 6.0),
+            pos2(lines_max_x, row_rect.max.y - 6.0),
+        );
+        overlay_ui(
+            ui,
+            lines_rect,
+            Layout::top_down(egui::Align::Min),
+            |lui| {
+                lui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+                let title_color = if is_current {
+                    accent_fg
+                } else {
+                    palette.text_primary
+                };
+                lui.add(
+                    egui::Label::new(
+                        RichText::new(track.display_title())
+                            .size(13.5)
+                            .color(title_color)
+                            .strong(),
+                    )
+                    .truncate(),
+                );
+                lui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(5.0, 0.0);
+                    if is_current && player.is_buffering_stream {
+                        pill_badge(ui, "BUFFERING", palette.accent_soft, accent_fg);
+                    } else if track.is_available_locally() {
+                        format_badge(ui, "LOCAL", true, theme);
+                    }
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(track.display_artist())
+                                .size(11.5)
+                                .color(palette.text_muted),
+                        )
+                        .truncate(),
+                    );
+                });
+            },
+        );
+
+        if show_album {
+            let x_album = x_title + col_title_w + 8.0;
+            let album_rect = Rect::from_min_max(
+                pos2(x_album, row_rect.min.y),
+                pos2((x_album + col_album_w - 8.0).max(x_album + 20.0), row_rect.max.y),
+            );
+            overlay_ui(
+                ui,
+                album_rect,
+                Layout::left_to_right(egui::Align::Center),
+                |aui| {
+                    aui.add(
+                        egui::Label::new(
+                            RichText::new(track.display_album())
+                                .size(12.0)
+                                .color(palette.text_muted),
+                        )
+                        .truncate(),
+                    );
+                },
+            );
+        }
+
+        // Right: Quiet hover-only Download / + Playlist buttons + tabular Duration
+        let x_time_end = row_rect.max.x - 4.0;
+        let x_actions_start = (x_time_end - col_time_w - col_actions_w).max(text_start_x + 36.0);
+        let actions_rect = Rect::from_min_max(
+            pos2(x_actions_start, row_rect.min.y),
+            pos2(x_actions_start + col_actions_w, row_rect.max.y),
+        );
+        let plus_popup_id = ui.make_persistent_id(("explore_track_plus", playlist_ctx, idx, &track.id));
+        let is_plus_open = ui.memory(|m| m.is_popup_open(plus_popup_id));
+        let mut action_clicked = false;
+        let mut plus_btn_rect: Option<Rect> = None;
+
+        overlay_ui(
+            ui,
+            actions_rect,
+            Layout::right_to_left(egui::Align::Center),
+            |aui| {
+                aui.spacing_mut().item_spacing = vec2(4.0, 0.0);
+
+                if is_row_hovered || is_plus_open {
+                    let (p_rect, p_resp) =
+                        aui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
+                    plus_btn_rect = Some(p_rect);
+                    if p_resp.hovered() {
+                        aui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    let fg = if p_resp.hovered() || is_plus_open {
+                        palette.text_primary
+                    } else {
+                        palette.text_muted
+                    };
+                    paint_icon(
+                        aui.painter(),
+                        Icon::Plus,
+                        Rect::from_center_size(p_rect.center(), vec2(12.0, 12.0)),
+                        fg,
+                    );
+                    if p_resp.on_hover_text("Queue / Add to Playlist").clicked() {
+                        action_clicked = true;
+                        aui.memory_mut(|m| m.toggle_popup(plus_popup_id));
+                    }
+                }
+
+                if render_track_download_cell(
+                    aui,
+                    track,
+                    stream_controller,
+                    palette,
+                    is_row_hovered,
+                ) {
+                    action_clicked = true;
+                }
+            },
+        );
+
+        let time_rect = Rect::from_min_max(
+            pos2(x_actions_start + col_actions_w, row_rect.min.y),
+            pos2(x_time_end, row_rect.max.y),
+        );
+        overlay_ui(
+            ui,
+            time_rect,
+            Layout::right_to_left(egui::Align::Center),
+            |tui| {
+                tui.label(
+                    RichText::new(track.formatted_duration())
+                        .font(FontId::new(12.0, FontFamily::Monospace))
+                        .color(palette.text_muted),
+                );
+            },
+        );
+
+        let hover_text = format!(
+            "{} — {} ({})",
+            track.display_title(),
+            track.display_artist(),
+            track.display_album()
+        );
+        let row_resp = row_resp.on_hover_text(hover_text);
+
+        if is_row_hovered && !action_clicked {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if !action_clicked && (row_resp.double_clicked() || row_resp.clicked()) {
+            state.selected_track_id = Some(track.id.clone());
+            play_deezer_queue_and_prefetch(
+                player,
+                stream_controller,
+                playlist_ctx.to_string(),
+                tracks,
+                idx,
+            );
+        }
+
+        attach_stream_track_context_menu(
+            &row_resp,
+            track,
+            idx,
+            tracks,
+            playlist_ctx,
+            player,
+            stream_controller,
+            playlists,
+            palette,
+            state,
+        );
+
+        if is_plus_open {
+            let anchor = plus_btn_rect
+                .map(|r| pos2((r.max.x - 190.0).max(8.0), r.max.y + 4.0))
+                .unwrap_or_else(|| pos2(actions_rect.left(), row_rect.max.y));
+            let area_resp = egui::Area::new(plus_popup_id.with("area"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(anchor)
+                .show(ui.ctx(), |pui| {
+                    egui::Frame::none()
+                        .fill(palette.bg_card)
+                        .stroke(Stroke::new(1.0_f32, palette.seam))
+                        .rounding(Rounding::same(8.0))
+                        .inner_margin(egui::Margin::same(8.0))
+                        .show(pui, |ui| {
+                            ui.set_min_width(176.0);
+                            ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+                            if popup_menu_item(ui, "Queue Next", palette).clicked() {
+                                player.enqueue_track(track.to_track(), true);
+                                state.status_msg = Some((
+                                    format!("Queued '{}' next", track.display_title()),
+                                    false,
+                                ));
+                                ui.memory_mut(|m| m.close_popup());
+                            }
+                            ui.separator();
+                            ui.label(
+                                RichText::new("ADD TO PLAYLIST")
+                                    .size(9.5)
+                                    .color(palette.text_muted)
+                                    .strong(),
+                            );
+                            if playlists.is_empty() {
+                                ui.label(
+                                    RichText::new("No playlists yet")
+                                        .size(11.5)
+                                        .color(palette.text_muted),
+                                );
+                            } else {
+                                for pl in playlists {
+                                    if popup_menu_item(ui, &truncate_str(&pl.name, 26), palette)
+                                        .clicked()
+                                    {
+                                        stream_controller
+                                            .add_stream_track_to_playlist(pl.id, track.clone());
+                                        ui.memory_mut(|m| m.close_popup());
+                                    }
+                                }
+                            }
+                        });
+                });
+            if ui.input(|i| i.key_pressed(egui::Key::Escape))
+                || (area_resp.response.clicked_elsewhere() && !action_clicked)
+            {
+                ui.memory_mut(|m| m.close_popup());
+            }
+        }
+    }
+}
+
+fn popup_menu_item(ui: &mut Ui, label: &str, palette: &BentoPalette) -> egui::Response {
+    let resp = ui.add(
+        egui::Button::new(
+            RichText::new(label)
+                .size(12.0)
+                .color(palette.text_primary),
+        )
+        .fill(Color32::TRANSPARENT)
+        .stroke(Stroke::NONE)
+        .rounding(Rounding::same(5.0))
+        .min_size(vec2(170.0, 24.0)),
+    );
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attach_stream_track_context_menu(
+    resp: &egui::Response,
+    track: &StreamTrack,
+    idx: usize,
+    tracks: &[StreamTrack],
+    playlist_ctx: &str,
+    player: &mut PlayerController,
+    stream_controller: &mut StreamController,
+    playlists: &[Playlist],
+    palette: &BentoPalette,
+    state: &mut StreamsViewState,
+) {
+    resp.context_menu(|ui| {
+        if ui.button("Play").clicked() {
+            state.selected_track_id = Some(track.id.clone());
+            play_deezer_queue_and_prefetch(
+                player,
+                stream_controller,
+                playlist_ctx.to_string(),
+                tracks,
+                idx,
+            );
+            ui.close_menu();
+        }
+        if ui.button("Queue Next").clicked() {
+            player.enqueue_track(track.to_track(), true);
+            state.status_msg = Some((
+                format!("Queued '{}' next", track.display_title()),
+                false,
+            ));
+            ui.close_menu();
+        }
+        ui.menu_button("Add to Playlist", |sub_ui| {
+            if playlists.is_empty() {
+                sub_ui.label(
+                    RichText::new("No playlists yet")
+                        .size(11.5)
+                        .color(palette.text_muted),
+                );
+            } else {
+                for pl in playlists {
+                    if sub_ui.button(truncate_str(&pl.name, 28)).clicked() {
+                        stream_controller.add_stream_track_to_playlist(pl.id, track.clone());
+                        sub_ui.close_menu();
+                    }
+                }
+            }
+        });
+        if !track.is_available_locally() {
+            let fmt = stream_controller.selected_download_format.label();
+            if ui.button(format!("Download ({fmt})")).clicked() {
+                stream_controller.download_track(track.clone());
+                ui.close_menu();
+            }
+        }
+    });
+}
+
+fn render_batch_download_action(
+    ui: &mut Ui,
+    tracks: &[StreamTrack],
+    stream_controller: &mut StreamController,
+    palette: &BentoPalette,
+) {
+    if tracks.is_empty() {
+        return;
+    }
+    let stream_tracks: Vec<StreamTrack> = tracks
+        .iter()
+        .filter(|t| !t.is_available_locally())
+        .cloned()
+        .collect();
+
+    if stream_tracks.is_empty() {
+        pill_badge(
+            ui,
+            "All Downloaded",
+            Color32::from_rgba_unmultiplied(30, 215, 96, 25),
+            Color32::from_rgb(30, 215, 96),
+        );
+    } else {
+        let active_count = stream_tracks
+            .iter()
+            .filter(|t| {
+                let tid = if !t.id.is_empty() { &t.id } else { &t.uri };
+                stream_controller
+                    .download_jobs
+                    .iter()
+                    .any(|j| j.id == *tid && j.is_active())
+            })
+            .count();
+
+        if active_count > 0 {
+            let total_count = stream_tracks.len();
+            let completed_count = total_count.saturating_sub(active_count);
+            let label = format!("Downloading ({completed_count}/{total_count})...");
+            let _ = ghost_pill_button(ui, &label, Some(Icon::Download), palette);
+        } else {
+            let label = format!("Download All ({})", stream_tracks.len());
+            if ghost_pill_button(ui, &label, Some(Icon::Download), palette).clicked() {
+                stream_controller.download_tracks_batch(stream_tracks);
+            }
+        }
+    }
+}
+
+fn render_track_download_cell(
+    ui: &mut Ui,
+    track: &StreamTrack,
+    stream_controller: &mut StreamController,
+    palette: &BentoPalette,
+    is_row_hovered: bool,
+) -> bool {
+    let mut download_clicked = false;
+    let active_job = stream_controller
+        .download_jobs
+        .iter()
+        .find(|j| j.track.id == track.id || (!j.id.is_empty() && j.id == track.id))
+        .cloned();
+
+    let is_locally_available = track.is_available_locally()
+        || active_job
+            .as_ref()
+            .map(|j| j.is_completed())
+            .unwrap_or(false);
+    let is_job_active = active_job
+        .as_ref()
+        .map(|j| j.is_active())
+        .unwrap_or(false);
+
+    if is_locally_available {
+        let fg = Color32::from_rgb(34, 197, 94);
+        let (r, _) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
+        paint_icon(
+            ui.painter(),
+            Icon::Download,
+            Rect::from_center_size(r.center(), vec2(12.0, 12.0)),
+            Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 170),
+        );
+    } else if is_job_active {
+        if let Some(ref job) = active_job {
+            let accent_fg = readable_accent_fg(palette.accent, palette.bg_center);
+            match &job.status {
+                DownloadStatus::Downloading(pct) => {
+                    let p_text = format!("{:.0}%", pct * 100.0);
+                    pill_badge(ui, &p_text, palette.accent_soft, accent_fg);
+                }
+                DownloadStatus::Resolving => {
+                    pill_badge(ui, job.format.label(), palette.accent_soft, accent_fg);
+                }
+                DownloadStatus::Tagging => {
+                    pill_badge(ui, "TAG", palette.accent_soft, accent_fg);
+                }
+                _ => {
+                    pill_badge(
+                        ui,
+                        job.format.label(),
+                        palette.bg_card,
+                        palette.text_secondary,
+                    );
+                }
+            }
+        }
+    } else if is_row_hovered {
+        let (btn_rect, btn_resp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
+        let btn_color = if btn_resp.hovered() {
+            palette.text_primary
+        } else {
+            palette.text_muted
+        };
+        let icon_r = Rect::from_center_size(btn_rect.center(), vec2(12.0, 12.0));
+        paint_icon(ui.painter(), Icon::Download, icon_r, btn_color);
+
+        let current_fmt = stream_controller.selected_download_format.label();
+        let btn_resp = btn_resp.on_hover_text(format!("Download as {current_fmt}"));
+
+        if btn_resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if btn_resp.clicked() {
+            download_clicked = true;
+            stream_controller.download_track(track.clone());
+        }
+    }
+
+    download_clicked
+}
+
+fn render_explore_loading(ui: &mut Ui, palette: &BentoPalette, msg: &str) {
+    egui::Frame::none()
+        .fill(palette.bg_card)
+        .stroke(Stroke::new(1.0_f32, palette.seam))
+        .rounding(Rounding::same(12.0))
+        .inner_margin(egui::Margin::symmetric(16.0, 18.0))
+        .show(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                render_icon(ui, Icon::Hourglass, 20.0, palette.accent);
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(msg)
+                        .size(13.5)
+                        .color(palette.text_primary)
+                        .strong(),
+                );
+            });
+        });
+}
+
+fn render_explore_error(
+    ui: &mut Ui,
+    heading: &str,
+    err_msg: &str,
+    palette: &BentoPalette,
+) -> bool {
+    let mut retry_clicked = false;
+    let err_frame = egui::Frame::none()
+        .fill(Color32::from_rgba_unmultiplied(239, 68, 68, 25))
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(239, 68, 68, 60)))
+        .rounding(Rounding::same(12.0))
+        .inner_margin(egui::Margin::symmetric(16.0, 12.0));
+
+    err_frame.show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            render_icon(ui, Icon::Info, 18.0, Color32::from_rgb(252, 165, 165));
+            ui.add_space(8.0);
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new(heading)
+                        .size(13.5)
+                        .color(Color32::from_rgb(254, 202, 202))
+                        .strong(),
+                );
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(err_msg)
+                            .size(12.0)
+                            .color(Color32::from_rgb(252, 165, 165)),
+                    )
+                    .wrap(),
+                );
+            });
+
+            ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                if ghost_pill_button(ui, "Retry", Some(Icon::Refresh), palette).clicked() {
+                    retry_clicked = true;
+                }
+            });
+        });
+    });
+    retry_clicked
+}
+
+fn render_explore_empty(
+    ui: &mut Ui,
+    palette: &BentoPalette,
+    heading: &str,
+    body: &str,
+    action_label: Option<&str>,
+) -> bool {
+    let mut clicked = false;
+    egui::Frame::none()
+        .fill(palette.bg_card)
+        .stroke(Stroke::new(1.0_f32, palette.seam))
+        .rounding(Rounding::same(12.0))
+        .inner_margin(egui::Margin::symmetric(16.0, 18.0))
+        .show(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                render_icon(ui, Icon::Disc, 22.0, palette.text_muted);
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(heading)
+                        .size(14.5)
+                        .color(palette.text_primary)
+                        .strong(),
+                );
+                ui.label(
+                    RichText::new(body)
+                        .size(12.0)
+                        .color(palette.text_secondary),
+                );
+                if let Some(lbl) = action_label {
+                    ui.add_space(8.0);
+                    if ghost_pill_button(ui, lbl, Some(Icon::Refresh), palette).clicked() {
+                        clicked = true;
+                    }
+                }
+            });
+        });
+    clicked
+}
+
+/// Render the preserved Spotify public URL importer inside the Import URL tab.
+#[allow(clippy::too_many_arguments)]
+fn render_spotify_import_section(
+    ui: &mut Ui,
+    stream_controller: &mut StreamController,
+    player: &mut PlayerController,
+    theme: &Theme,
+    palette: &BentoPalette,
+    state: &mut StreamsViewState,
+    art_manager: &mut AlbumArtManager,
+    playlists: &[Playlist],
+    on_navigate: &mut Option<NavTab>,
+) {
+    let header_frame = theme.glass_frame(14.0);
+    header_frame.show(ui, |ui| {
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing = vec2(0.0, 12.0);
+
+            ui.horizontal(|ui| {
+                let (card_rect, _) = ui.allocate_exact_size(vec2(56.0, 56.0), Sense::hover());
+                ui.painter()
+                    .rect_filled(card_rect, Rounding::same(12.0), palette.bg_sidebar);
+                ui.painter().rect_stroke(
+                    card_rect,
+                    Rounding::same(12.0),
+                    Stroke::new(1.0_f32, palette.seam),
+                );
+                let icon_box = Rect::from_center_size(card_rect.center(), vec2(30.0, 30.0));
+                paint_icon(
+                    ui.painter(),
+                    Icon::Spotify,
+                    icon_box,
+                    Color32::from_rgb(30, 215, 96),
+                );
+
+                ui.add_space(12.0);
+
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+                    ui.label(
+                        RichText::new("Spotify Public Link Importer")
+                            .size(18.0)
+                            .color(palette.text_primary)
+                            .strong(),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "Paste a public Spotify track, album or playlist link. Save it as a playlist, match locally, stream or download it.",
+                            )
+                            .size(12.0)
+                            .color(palette.text_secondary),
+                        )
+                        .wrap(),
+                    );
+                });
+            });
+
+            let input_bar_frame = egui::Frame::none()
+                .fill(palette.bg_card)
+                .stroke(Stroke::new(1.0_f32, palette.seam))
+                .rounding(Rounding::same(10.0))
+                .inner_margin(egui::Margin::symmetric(14.0, 8.0));
+
+            input_bar_frame.show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    render_icon(ui, Icon::Search, 16.0, palette.text_muted);
+                    ui.add_space(8.0);
+
+                    let text_w = (ui.available_width() - 125.0).max(100.0);
+                    let text_resp = ui.add(
+                        TextEdit::singleline(&mut state.spotify_url_input)
+                            .hint_text(
+                                "Paste a Spotify link — playlist, album or track (open.spotify.com/...)",
+                            )
+                            .desired_width(text_w)
+                            .frame(false)
+                            .margin(egui::Margin::symmetric(0.0, 4.0))
+                            .text_color(palette.text_primary),
+                    );
+
+                    ui.add_space(8.0);
+
+                    let import_btn = accent_pill_button(ui, "Import", Some(Icon::Search), palette);
+                    let enter_hit = (text_resp.has_focus() || text_resp.lost_focus())
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if (import_btn.clicked() || enter_hit)
+                        && !state.spotify_url_input.trim().is_empty()
+                    {
+                        let url = state.spotify_url_input.trim().to_string();
+                        state.status_msg = None;
+                        stream_controller.import_spotify_link(&url);
+                    }
+                });
+            });
+        });
+    });
+
+    if stream_controller.is_busy {
+        render_loading_state(ui, theme);
+    } else if let Some(ref import_res) = stream_controller.last_spotify_import.clone() {
+        match import_res {
+            Ok(import) => {
+                if import.is_truncated {
+                    let note = import.truncation_message.as_deref().unwrap_or(
+                        "Showing first 100 tracks from public Spotify embed",
+                    );
+                    render_truncation_notice(ui, note, theme);
+                }
+
+                render_imported_header(
+                    ui,
+                    import,
+                    player,
+                    stream_controller,
+                    state,
+                    theme,
+                    palette,
+                    art_manager,
+                    on_navigate,
+                );
+
+                render_imported_track_table(
+                    ui,
+                    &import.id,
+                    &import.tracks,
+                    player,
+                    stream_controller,
+                    state,
+                    theme,
+                    palette,
+                    art_manager,
+                    playlists,
+                );
+            }
+            Err(err) => {
+                render_error_card(ui, err, theme, state, stream_controller);
                 render_empty_guide(ui, state, stream_controller, theme);
             }
-
-            ui.add_space(32.0);
-        });
+        }
+    } else {
+        render_empty_guide(ui, state, stream_controller, theme);
+    }
 }
 
 /// Render the Imported Results Header with Cover Art, Metadata, Badges, and Action Buttons
@@ -215,6 +3343,7 @@ fn render_imported_header(
     stream_controller: &mut StreamController,
     state: &mut StreamsViewState,
     theme: &Theme,
+    palette: &BentoPalette,
     art_manager: &mut AlbumArtManager,
     on_navigate: &mut Option<NavTab>,
 ) {
@@ -223,53 +3352,30 @@ fn render_imported_header(
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing = vec2(0.0, 12.0);
 
-            // Row 1: Cover Art + Header Metadata & Badges + Clear Button
             ui.horizontal(|ui| {
-                // Cover Art (104x104px)
-                let cover_size = vec2(104.0, 104.0);
-                let (cover_rect, _) = ui.allocate_exact_size(cover_size, Sense::hover());
+                let (cover_rect, _) =
+                    ui.allocate_exact_size(egui::Vec2::splat(104.0), Sense::hover());
 
-                let mut painted_cover = false;
                 let cover_url = import
                     .cover_url
                     .as_deref()
                     .or_else(|| import.tracks.iter().find_map(|t| t.art_url.as_deref()));
-
-                if let Some(url) = cover_url {
-                    if let Some(tex) = art_manager.get_or_load(ui.ctx(), url) {
-                        let img = egui::Image::new(tex).rounding(Rounding::same(10.0));
-                        img.paint_at(ui, cover_rect);
-                        ui.painter().rect_stroke(
-                            cover_rect,
-                            Rounding::same(10.0),
-                            Stroke::new(1.0_f32, Color32::from_rgba_premultiplied(255, 255, 255, 20)),
-                        );
-                        painted_cover = true;
-                    }
-                }
-
-                if !painted_cover {
-                    ui.painter().rect_filled(
-                        cover_rect,
-                        Rounding::same(10.0),
-                        Color32::from_rgb(20, 20, 24),
-                    );
-                    ui.painter().rect_stroke(
-                        cover_rect,
-                        Rounding::same(10.0),
-                        Stroke::new(1.0_f32, Color32::from_rgba_premultiplied(255, 255, 255, 15)),
-                    );
-                    let icon_box = Rect::from_center_size(cover_rect.center(), vec2(38.0, 38.0));
-                    paint_icon(ui.painter(), Icon::Spotify, icon_box, Color32::from_rgb(30, 215, 96));
-                }
+                paint_cover_art_cropped(
+                    ui,
+                    cover_rect,
+                    cover_url,
+                    art_manager,
+                    true,
+                    Icon::Spotify,
+                    Rounding::same(10.0),
+                    palette,
+                );
 
                 ui.add_space(14.0);
 
-                // Right of cover art: Subtitle, Title, Badges
                 ui.vertical(|meta_ui| {
                     meta_ui.spacing_mut().item_spacing = vec2(0.0, 4.0);
 
-                    // Top line: Subtitle on left, "Clear Import" on right
                     meta_ui.horizontal(|ui| {
                         let sub_text = import
                             .subtitle
@@ -285,7 +3391,7 @@ fn render_imported_header(
                                     egui::Label::new(
                                         RichText::new(&sub_text)
                                             .size(10.5)
-                                            .color(theme.text_muted)
+                                            .color(palette.text_muted)
                                             .strong(),
                                     )
                                     .truncate(),
@@ -294,7 +3400,9 @@ fn render_imported_header(
                         );
 
                         ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-                            if dark_pill_button(ui, "Clear Import", Some(Icon::Close)).clicked() {
+                            if ghost_pill_button(ui, "Clear Import", Some(Icon::Close), palette)
+                                .clicked()
+                            {
                                 stream_controller.last_spotify_import = None;
                                 state.spotify_url_input.clear();
                                 state.status_msg = None;
@@ -302,12 +3410,11 @@ fn render_imported_header(
                         });
                     });
 
-                    // Title
                     meta_ui.add(
                         egui::Label::new(
                             RichText::new(&import.title)
                                 .size(24.0)
-                                .color(theme.text_primary)
+                                .color(palette.text_primary)
                                 .strong(),
                         )
                         .truncate(),
@@ -315,8 +3422,11 @@ fn render_imported_header(
 
                     meta_ui.add_space(2.0);
 
-                    // Badges: TRACKS, LOCAL, STREAM
-                    let local_count = import.tracks.iter().filter(|t| t.is_available_locally()).count();
+                    let local_count = import
+                        .tracks
+                        .iter()
+                        .filter(|t| t.is_available_locally())
+                        .count();
                     let stream_count = import.tracks.len().saturating_sub(local_count);
 
                     meta_ui.horizontal(|ui| {
@@ -325,20 +3435,20 @@ fn render_imported_header(
                         pill_badge(
                             ui,
                             &format!("{} TRACKS", import.tracks.len()),
-                            Color32::from_rgba_premultiplied(255, 255, 255, 14),
-                            theme.text_secondary,
+                            palette.bg_sidebar,
+                            palette.text_secondary,
                         );
 
                         pill_badge(
                             ui,
-                            &format!("{} LOCAL", local_count),
+                            &format!("{local_count} LOCAL"),
                             Color32::from_rgba_unmultiplied(168, 85, 247, 30),
                             Color32::from_rgb(192, 132, 252),
                         );
 
                         pill_badge(
                             ui,
-                            &format!("{} STREAM", stream_count),
+                            &format!("{stream_count} STREAM"),
                             Color32::from_rgba_unmultiplied(30, 215, 96, 25),
                             Color32::from_rgb(30, 215, 96),
                         );
@@ -348,75 +3458,44 @@ fn render_imported_header(
 
             ui.separator();
 
-            // Row 2: Action buttons (wrap gracefully on narrow viewports so Format pill stays reachable)
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(10.0, 6.0);
 
-                if white_pill_button(ui, "Play", Some(Icon::Play)).clicked() && !import.tracks.is_empty() {
+                if accent_pill_button(ui, "Play", Some(Icon::Play), palette).clicked()
+                    && !import.tracks.is_empty()
+                {
                     let tracks: Vec<Track> = import.tracks.iter().map(|st| st.to_track()).collect();
                     player.load_queue_with_context(Some(format!("spotify:{}", import.id)), tracks, 0);
                 }
 
-                if dark_pill_button(ui, "Shuffle", Some(Icon::Shuffle)).clicked() && !import.tracks.is_empty() {
+                if ghost_pill_button(ui, "Shuffle", Some(Icon::Shuffle), palette).clicked()
+                    && !import.tracks.is_empty()
+                {
                     let tracks: Vec<Track> = import.tracks.iter().map(|st| st.to_track()).collect();
                     player.set_shuffle(true);
                     player.load_queue_with_context(Some(format!("spotify:{}", import.id)), tracks, 0);
                 }
 
-                if dark_pill_button(ui, "Save as Playlist", Some(Icon::Playlist)).clicked() && !import.tracks.is_empty() {
-                    stream_controller.save_imported_playlist(import.title.clone(), import.tracks.clone());
+                if ghost_pill_button(ui, "Save as Playlist", Some(Icon::Playlist), palette)
+                    .clicked()
+                    && !import.tracks.is_empty()
+                {
+                    stream_controller
+                        .save_imported_playlist(import.title.clone(), import.tracks.clone());
                 }
 
-                if dark_pill_button(ui, "Find in my library", Some(Icon::Search)).clicked() && !import.tracks.is_empty() {
+                if ghost_pill_button(ui, "Find in my library", Some(Icon::Search), palette)
+                    .clicked()
+                    && !import.tracks.is_empty()
+                {
                     stream_controller.match_library(import.tracks.clone());
                 }
 
-                // "Download All" Button / Live Progress / All Downloaded Status Badge
-                if !import.tracks.is_empty() {
-                    let stream_tracks: Vec<StreamTrack> = import
-                        .tracks
-                        .iter()
-                        .filter(|t| !t.is_available_locally())
-                        .cloned()
-                        .collect();
+                render_batch_download_action(ui, &import.tracks, stream_controller, palette);
 
-                    if stream_tracks.is_empty() {
-                        pill_badge(
-                            ui,
-                            "All Downloaded",
-                            Color32::from_rgba_unmultiplied(30, 215, 96, 25),
-                            Color32::from_rgb(30, 215, 96),
-                        );
-                    } else {
-                        let active_count = stream_tracks
-                            .iter()
-                            .filter(|t| {
-                                let tid = if !t.id.is_empty() { &t.id } else { &t.uri };
-                                stream_controller
-                                    .download_jobs
-                                    .iter()
-                                    .any(|j| j.id == *tid && j.is_active())
-                            })
-                            .count();
-
-                        if active_count > 0 {
-                            let total_count = stream_tracks.len();
-                            let completed_count = total_count.saturating_sub(active_count);
-                            let label = format!("Downloading ({}/{})...", completed_count, total_count);
-                            let _ = dark_pill_button(ui, &label, Some(Icon::Download));
-                        } else {
-                            let label = format!("Download All ({})", stream_tracks.len());
-                            if dark_pill_button(ui, &label, Some(Icon::Download)).clicked() {
-                                stream_controller.download_tracks_batch(stream_tracks);
-                            }
-                        }
-                    }
-                }
-
-                // Audio Download Format Selector / Dropdown
                 let current_format = stream_controller.selected_download_format;
                 let fmt_btn_text = format!("Format: {}", current_format.label());
-                let fmt_btn = dark_pill_button(ui, &fmt_btn_text, Some(Icon::Download))
+                let fmt_btn = ghost_pill_button(ui, &fmt_btn_text, Some(Icon::Download), palette)
                     .on_hover_text(format!(
                         "Download audio format: {}\nClick to cycle (M4A -> MP3)\nRight-click for format menu",
                         current_format.label()
@@ -434,22 +3513,26 @@ fn render_imported_header(
                     ui.label(
                         RichText::new("Choose Download Format")
                             .size(11.0)
-                            .color(theme.text_muted)
+                            .color(palette.text_muted)
                             .strong(),
                     );
                     ui.separator();
                     for fmt in crate::streams::DownloadFormat::ALL {
                         let is_sel = current_format == fmt;
-                        let fill = if is_sel { theme.accent } else { Color32::TRANSPARENT };
-                        let fg = if is_sel {
-                            crate::ui::theme::contrast_text_for(theme.accent)
+                        let fill = if is_sel {
+                            palette.accent
                         } else {
-                            theme.text_primary
+                            Color32::TRANSPARENT
+                        };
+                        let fg = if is_sel {
+                            contrast_text_for(palette.accent)
+                        } else {
+                            palette.text_primary
                         };
                         let item = egui::Button::new(RichText::new(fmt.label()).color(fg).strong())
                             .fill(fill)
                             .stroke(Stroke::NONE)
-                            .rounding(Rounding::same(theme.button_rounding.max(4.0)))
+                            .rounding(Rounding::same(palette.button_rounding.max(4.0)))
                             .min_size(vec2(140.0, 26.0));
                         if ui.add(item).clicked() {
                             stream_controller.set_download_format(fmt);
@@ -463,7 +3546,7 @@ fn render_imported_header(
                         egui::Button::new(
                             RichText::new("Recently streamed")
                                 .size(12.5)
-                                .color(theme.text_secondary)
+                                .color(palette.text_secondary)
                                 .underline(),
                         )
                         .fill(Color32::TRANSPARENT)
@@ -481,7 +3564,7 @@ fn render_imported_header(
     });
 }
 
-/// Render the multi-column Track Table matching the reference layout
+/// Render the multi-column Track Table for Spotify URL imports
 #[allow(clippy::too_many_arguments)]
 fn render_imported_track_table(
     ui: &mut Ui,
@@ -491,23 +3574,24 @@ fn render_imported_track_table(
     stream_controller: &mut StreamController,
     state: &mut StreamsViewState,
     theme: &Theme,
+    palette: &BentoPalette,
     art_manager: &mut AlbumArtManager,
+    playlists: &[Playlist],
 ) {
-    let right_padding = 20.0;
+    let right_padding = 12.0;
     let total_width = (ui.available_width() - right_padding).max(280.0);
 
     let col_num_w = 40.0;
-    let col_added_w = 80.0;
+    let col_added_w = 72.0;
     let col_plays_w = 60.0;
-    let col_time_w = 75.0;
+    let col_time_w = 68.0;
     let gap = 10.0;
     let total_gaps = gap * 5.0;
     let fixed_w = col_num_w + col_added_w + col_plays_w + col_time_w;
     let remaining_w = (total_width - fixed_w - total_gaps).max(100.0);
 
-    let total_fr = 4.0;
-    let col_title_w = remaining_w * 2.5 / total_fr;
-    let col_album_w = remaining_w * 1.5 / total_fr;
+    let col_title_w = remaining_w * 0.625;
+    let col_album_w = remaining_w * 0.375;
 
     let x1 = col_num_w + gap;
     let x2 = x1 + col_title_w + gap;
@@ -515,384 +3599,280 @@ fn render_imported_track_table(
     let x4 = x3 + col_added_w + gap;
     let x5 = x4 + col_plays_w + gap;
 
-    // Multi-Column Table Header
     let (header_rect, _) = ui.allocate_exact_size(vec2(total_width, 28.0), Sense::hover());
     ui.painter().line_segment(
         [
             pos2(header_rect.min.x, header_rect.max.y),
             pos2(header_rect.max.x, header_rect.max.y),
         ],
-        Stroke::new(1.0_f32, Color32::from_rgba_premultiplied(255, 255, 255, 15)),
+        Stroke::new(1.0_f32, palette.seam),
     );
 
-    ui.painter().text(
-        pos2(header_rect.min.x + 20.0, header_rect.center().y),
-        Align2::CENTER_CENTER,
-        "#",
-        FontId::proportional(11.0),
-        theme.text_muted,
-    );
-    ui.painter().text(
-        pos2(header_rect.min.x + x1 + 4.0, header_rect.center().y),
-        Align2::LEFT_CENTER,
-        "TITLE",
-        FontId::proportional(11.0),
-        theme.text_muted,
-    );
-    ui.painter().text(
-        pos2(header_rect.min.x + x2, header_rect.center().y),
-        Align2::LEFT_CENTER,
-        "ALBUM",
-        FontId::proportional(11.0),
-        theme.text_muted,
-    );
-    ui.painter().text(
-        pos2(header_rect.min.x + x3, header_rect.center().y),
-        Align2::LEFT_CENTER,
-        "ADDED",
-        FontId::proportional(11.0),
-        theme.text_muted,
-    );
-    ui.painter().text(
-        pos2(header_rect.min.x + x4, header_rect.center().y),
-        Align2::LEFT_CENTER,
-        "PLAYS",
-        FontId::proportional(11.0),
-        theme.text_muted,
-    );
-    ui.painter().text(
-        pos2(header_rect.max.x - 4.0, header_rect.center().y),
-        Align2::RIGHT_CENTER,
-        "TIME",
-        FontId::proportional(11.0),
-        theme.text_muted,
-    );
+    for (pos_x, align, text) in [
+        (header_rect.min.x + 20.0, Align2::CENTER_CENTER, "#"),
+        (header_rect.min.x + x1 + 4.0, Align2::LEFT_CENTER, "TITLE"),
+        (header_rect.min.x + x2, Align2::LEFT_CENTER, "ALBUM"),
+        (header_rect.min.x + x3, Align2::LEFT_CENTER, "ADDED"),
+        (header_rect.min.x + x4, Align2::LEFT_CENTER, "STATUS"),
+        (header_rect.max.x - 4.0, Align2::RIGHT_CENTER, "TIME"),
+    ] {
+        ui.painter().text(
+            pos2(pos_x, header_rect.center().y),
+            align,
+            text,
+            FontId::proportional(11.0),
+            palette.text_muted,
+        );
+    }
 
     ui.add_space(4.0);
 
-    // Track Rows in ScrollArea with unique ID salt
-    ScrollArea::vertical()
-        .id_salt("spotify_tracks_table_scroll")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing = vec2(0.0, 3.0);
+    let playlist_ctx = format!("spotify:{import_id}");
+    let accent_fg = readable_accent_fg(palette.accent, palette.bg_center);
 
-            let playlist_ctx = format!("spotify:{}", import_id);
-            for (idx, track) in tracks.iter().enumerate() {
-                let is_same_context = player.active_playlist_id.as_deref() == Some(&playlist_ctx);
-                let is_current = if is_same_context {
-                    player.current_index == Some(idx)
+    for (idx, track) in tracks.iter().enumerate() {
+        let is_same_context = player.active_playlist_id.as_deref() == Some(&playlist_ctx);
+        let is_current = if is_same_context {
+            player.current_index == Some(idx)
+        } else {
+            player.playback_source.is_stream()
+                && player.active_stream_track.as_ref().map(|t| &t.id) == Some(&track.id)
+        };
+        let is_selected = state.selected_track_id.as_deref() == Some(&track.id);
+
+        let row_height = 48.0;
+        let (row_rect, row_resp) =
+            ui.allocate_exact_size(vec2(total_width, row_height), Sense::click());
+        let is_row_hovered = row_resp.hovered();
+
+        if is_current {
+            ui.painter()
+                .rect_filled(row_rect, Rounding::same(6.0), palette.accent_soft);
+        } else if is_selected || is_row_hovered {
+            let bg = Color32::from_rgba_unmultiplied(
+                palette.bg_card_hover.r(),
+                palette.bg_card_hover.g(),
+                palette.bg_card_hover.b(),
+                if is_selected { 210 } else { 145 },
+            );
+            ui.painter().rect_filled(row_rect, Rounding::same(6.0), bg);
+        }
+
+        if is_current {
+            if player.is_buffering_stream {
+                let icon_r =
+                    Rect::from_center_size(pos2(row_rect.min.x + 20.0, row_rect.center().y), vec2(14.0, 14.0));
+                paint_icon(ui.painter(), Icon::Hourglass, icon_r, accent_fg);
+            } else {
+                let is_playing = if player.playback_source.is_stream() {
+                    if player.engine.is_playing() {
+                        true
+                    } else if player.engine.current_path().is_some() && player.engine.is_paused() {
+                        false
+                    } else {
+                        stream_controller
+                            .active_state
+                            .as_ref()
+                            .map(|s| s.is_playing)
+                            .unwrap_or(true)
+                    }
                 } else {
-                    player.playback_source.is_stream()
-                        && player.active_stream_track.as_ref().map(|t| &t.id) == Some(&track.id)
+                    player.engine.is_playing()
                 };
-                let is_selected = state.selected_track_id.as_deref() == Some(&track.id);
+                let play_icon = if is_playing { Icon::Play } else { Icon::Pause };
+                let icon_r =
+                    Rect::from_center_size(pos2(row_rect.min.x + 20.0, row_rect.center().y), vec2(14.0, 14.0));
+                paint_icon(ui.painter(), play_icon, icon_r, accent_fg);
+            }
+        } else if is_row_hovered {
+            let icon_r =
+                Rect::from_center_size(pos2(row_rect.min.x + 20.0, row_rect.center().y), vec2(13.0, 13.0));
+            paint_icon(ui.painter(), Icon::Play, icon_r, palette.text_primary);
+        } else {
+            ui.painter().text(
+                pos2(row_rect.min.x + 20.0, row_rect.center().y),
+                Align2::CENTER_CENTER,
+                format!("{}", idx + 1),
+                FontId::new(11.5, FontFamily::Monospace),
+                palette.text_muted,
+            );
+        }
 
-                let row_height = 48.0;
-                let (row_rect, row_resp) = ui.allocate_exact_size(vec2(total_width, row_height), Sense::click());
-                let is_row_hovered = row_resp.hovered();
-
-                let row_bg = if is_current {
-                    theme.accent_glow
-                } else if is_selected {
-                    Color32::from_rgba_premultiplied(124, 77, 255, if is_row_hovered { 50 } else { 35 })
-                } else if is_row_hovered {
-                    Color32::from_rgba_premultiplied(124, 77, 255, 20)
-                } else {
-                    Color32::TRANSPARENT
-                };
-
-                if row_bg != Color32::TRANSPARENT {
-                    ui.painter().rect_filled(row_rect, Rounding::same(6.0), row_bg);
-                }
-
-                // Col 0: # / Play Icon on Hover
-                if is_current {
-                    if player.is_buffering_stream {
-                        let icon_r = Rect::from_center_size(pos2(row_rect.min.x + 20.0, row_rect.center().y), vec2(14.0, 14.0));
-                        paint_icon(ui.painter(), Icon::Hourglass, icon_r, theme.accent);
-                    } else {
-                        let is_playing = if player.playback_source.is_stream() {
-                            if player.engine.is_playing() {
-                                true
-                            } else if player.engine.current_path().is_some() && player.engine.is_paused() {
-                                false
-                            } else {
-                                stream_controller.active_state.as_ref().map(|s| s.is_playing).unwrap_or(true)
-                            }
-                        } else {
-                            player.engine.is_playing()
-                        };
-                        let play_icon = if is_playing { Icon::Play } else { Icon::Pause };
-                        let icon_r = Rect::from_center_size(pos2(row_rect.min.x + 20.0, row_rect.center().y), vec2(14.0, 14.0));
-                        paint_icon(ui.painter(), play_icon, icon_r, theme.accent);
-                    }
-                } else if is_row_hovered {
-                    let icon_r = Rect::from_center_size(pos2(row_rect.min.x + 20.0, row_rect.center().y), vec2(13.0, 13.0));
-                    paint_icon(ui.painter(), Icon::Play, icon_r, Color32::WHITE);
-                } else {
-                    let num_color = if is_selected || is_row_hovered {
-                        Color32::from_rgb(212, 212, 216)
-                    } else {
-                        theme.text_muted
-                    };
-                    ui.painter().text(
-                        pos2(row_rect.min.x + 20.0, row_rect.center().y),
-                        Align2::CENTER_CENTER,
-                        format!("{}", idx + 1),
-                        FontId::proportional(12.0),
-                        num_color,
-                    );
-                }
-
-                // Col 1: TITLE (40x40 thumbnail + 2 stacked lines)
-                let title_start_x = row_rect.min.x + x1;
-                let thumb_rect = Rect::from_min_size(
-                    pos2(title_start_x, row_rect.center().y - 20.0),
-                    vec2(40.0, 40.0),
-                );
-
-                let mut painted_thumb = false;
-                if ui.is_rect_visible(thumb_rect) {
-                    if let Some(ref art_url) = track.art_url {
-                        if let Some(tex) = art_manager.get_or_load_thumb(ui.ctx(), art_url) {
-                            let img = egui::Image::new(tex).rounding(Rounding::same(6.0));
-                            img.paint_at(ui, thumb_rect);
-                            ui.painter().rect_stroke(
-                                thumb_rect,
-                                Rounding::same(6.0),
-                                Stroke::new(1.0_f32, Color32::from_rgba_premultiplied(255, 255, 255, 15)),
-                            );
-                            painted_thumb = true;
-                        }
-                    }
-                }
-
-                if !painted_thumb {
-                    ui.painter().rect_filled(thumb_rect, Rounding::same(6.0), Color32::from_rgb(26, 26, 30));
-                    ui.painter().rect_stroke(
-                        thumb_rect,
-                        Rounding::same(6.0),
-                        Stroke::new(1.0_f32, Color32::from_rgba_premultiplied(255, 255, 255, 10)),
-                    );
-                    let icon_r = Rect::from_center_size(thumb_rect.center(), vec2(16.0, 16.0));
-                    paint_icon(ui.painter(), Icon::Spotify, icon_r, Color32::from_rgb(30, 215, 96));
-                }
-
-                // 2 stacked lines: Title and (LOCAL/STREAM badge + Artist)
-                let lines_rect = Rect::from_min_max(
-                    pos2(title_start_x + 48.0, row_rect.min.y + 5.0),
-                    pos2((title_start_x + col_title_w - 4.0).max(title_start_x + 50.0), row_rect.max.y - 5.0),
-                );
-                ui.allocate_new_ui(UiBuilder::new().max_rect(lines_rect).layout(Layout::top_down(egui::Align::Min)), |lines_ui| {
-                    lines_ui.spacing_mut().item_spacing = vec2(0.0, 3.0);
-
-                    let title_color = if is_current {
-                        theme.accent
-                    } else if is_selected || is_row_hovered {
-                        Color32::WHITE
-                    } else {
-                        Color32::from_rgb(244, 244, 245)
-                    };
-                    lines_ui.add(egui::Label::new(RichText::new(track.display_title()).size(13.5).color(title_color).strong()).truncate());
-
-                    lines_ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(5.0, 0.0);
-
-                        // Visual badge indicating LOCAL vs STREAM vs BUFFERING
-                        if is_current && player.is_buffering_stream {
-                            pill_badge(
-                                ui,
-                                "BUFFERING",
-                                Color32::from_rgba_unmultiplied(124, 77, 255, 40),
-                                theme.accent,
-                            );
-                        } else if track.is_available_locally() {
-                            format_badge(ui, "LOCAL", true, theme);
-                        } else {
-                            pill_badge(
-                                ui,
-                                "STREAM",
-                                Color32::from_rgba_unmultiplied(30, 215, 96, 28),
-                                Color32::from_rgb(30, 215, 96),
-                            );
-                        }
-
-                        let artist_color = if is_selected || is_row_hovered {
-                            Color32::from_rgb(212, 212, 216)
-                        } else {
-                            Color32::from_rgb(161, 161, 170)
-                        };
-                        ui.add(egui::Label::new(RichText::new(track.display_artist()).size(11.5).color(artist_color)).truncate());
-                    });
-                });
-
-                // Col 2: ALBUM
-                let album_rect = Rect::from_min_max(
-                    pos2(row_rect.min.x + x2, row_rect.min.y),
-                    pos2(row_rect.min.x + x2 + col_album_w, row_rect.max.y),
-                );
-                ui.allocate_new_ui(UiBuilder::new().max_rect(album_rect).layout(Layout::left_to_right(egui::Align::Center)), |album_ui| {
-                    let album_color = if is_selected || is_row_hovered {
-                        Color32::from_rgb(212, 212, 216)
-                    } else {
-                        Color32::from_rgb(161, 161, 170)
-                    };
-                    album_ui.add(egui::Label::new(RichText::new(track.display_album()).size(12.0).color(album_color)).truncate());
-                });
-
-                // Col 3: ADDED ("1 d")
-                let added_rect = Rect::from_min_max(
-                    pos2(row_rect.min.x + x3, row_rect.min.y),
-                    pos2(row_rect.min.x + x3 + col_added_w, row_rect.max.y),
-                );
-                ui.allocate_new_ui(UiBuilder::new().max_rect(added_rect).layout(Layout::left_to_right(egui::Align::Center)), |added_ui| {
-                    let added_color = if is_selected || is_row_hovered {
-                        Color32::from_rgb(212, 212, 216)
-                    } else {
-                        Color32::from_rgb(161, 161, 170)
-                    };
-                    added_ui.label(RichText::new("1 d").size(12.0).color(added_color));
-                });
-
-                // Col 4: PLAYS / Download arrow (ISOLATED button with progress/status indicator)
-                let mut download_clicked = false;
-                let active_job = stream_controller
-                    .download_jobs
-                    .iter()
-                    .find(|j| j.track.id == track.id || (!j.id.is_empty() && j.id == track.id))
-                    .cloned();
-
-                let is_locally_available = track.is_available_locally()
-                    || active_job.as_ref().map(|j| j.is_completed()).unwrap_or(false);
-
-                let is_job_active = active_job.as_ref().map(|j| j.is_active()).unwrap_or(false);
-
-                let plays_rect = Rect::from_min_max(
-                    pos2(row_rect.min.x + x4, row_rect.min.y),
-                    pos2(row_rect.min.x + x4 + col_plays_w, row_rect.max.y),
-                );
-                ui.allocate_new_ui(UiBuilder::new().max_rect(plays_rect).layout(Layout::left_to_right(egui::Align::Center)), |plays_ui| {
-                    if is_locally_available {
-                        // LOCAL / SAVED badge with disabled local indicator
-                        pill_badge(
-                            plays_ui,
-                            "SAVED",
-                            Color32::from_rgba_unmultiplied(34, 197, 94, 25),
-                            Color32::from_rgb(34, 197, 94),
-                        );
-                    } else if is_job_active {
-                        // Inline spinner / status indicator
-                        if let Some(ref job) = active_job {
-                            match &job.status {
-                                DownloadStatus::Downloading(pct) => {
-                                    let p_text = format!("{} {:.0}%", job.format.label(), pct * 100.0);
-                                    pill_badge(
-                                        plays_ui,
-                                        &p_text,
-                                        Color32::from_rgba_premultiplied(124, 77, 255, 30),
-                                        theme.accent,
-                                    );
-                                }
-                                DownloadStatus::Resolving => {
-                                    pill_badge(
-                                        plays_ui,
-                                        job.format.label(),
-                                        Color32::from_rgba_premultiplied(124, 77, 255, 30),
-                                        theme.accent,
-                                    );
-                                }
-                                DownloadStatus::Tagging => {
-                                    pill_badge(
-                                        plays_ui,
-                                        "TAG",
-                                        Color32::from_rgba_premultiplied(124, 77, 255, 30),
-                                        theme.accent,
-                                    );
-                                }
-                                _ => {
-                                    pill_badge(
-                                        plays_ui,
-                                        job.format.label(),
-                                        Color32::from_rgba_premultiplied(255, 255, 255, 15),
-                                        theme.text_secondary,
-                                    );
-                                }
-                            }
-                        }
-                    } else {
-                        // Isolated per-row download button (does NOT trigger row click/playback!)
-                        let (btn_rect, btn_resp) = plays_ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
-                        let btn_color = if btn_resp.hovered() {
-                            theme.accent
-                        } else {
-                            theme.text_muted
-                        };
-                        let icon_r = Rect::from_center_size(btn_rect.center(), vec2(13.0, 13.0));
-                        paint_icon(plays_ui.painter(), Icon::Download, icon_r, btn_color);
-
-                        let current_fmt = stream_controller.selected_download_format.label();
-                        let btn_resp = btn_resp.on_hover_text(format!("Download as {}", current_fmt));
-
-                        if btn_resp.hovered() {
-                            plays_ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                        }
-                        if btn_resp.clicked() {
-                            download_clicked = true;
-                            stream_controller.download_track(track.clone());
-                        }
-
-                        // Compact format badge / label beside download icon
-                        plays_ui.add_space(2.0);
-                        let fmt_color = if btn_resp.hovered() || is_row_hovered {
-                            theme.accent
-                        } else {
-                            Color32::from_rgba_premultiplied(255, 255, 255, 70)
-                        };
-                        plays_ui.label(
-                            RichText::new(current_fmt)
-                                .size(9.5)
-                                .color(fmt_color)
-                                .strong(),
-                        );
-                    }
-                });
-
-                // Col 5: TIME
-                let time_rect = Rect::from_min_max(
-                    pos2(row_rect.min.x + x5, row_rect.min.y),
-                    pos2(row_rect.max.x - 4.0, row_rect.max.y),
-                );
-                ui.allocate_new_ui(UiBuilder::new().max_rect(time_rect).layout(Layout::right_to_left(egui::Align::Center)), |time_ui| {
-                    let time_color = if is_selected || is_row_hovered {
-                        Color32::from_rgb(212, 212, 216)
-                    } else {
-                        Color32::from_rgb(161, 161, 170)
-                    };
-                    time_ui.label(RichText::new(track.formatted_duration()).size(12.0).color(time_color));
-                });
-
-                if row_resp.hovered() && !download_clicked {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                }
-
-                // Row Click / Double-Click Play Interaction (Clicking Download icon does NOT trigger play!)
-                if !download_clicked && (row_resp.double_clicked() || row_resp.clicked()) {
-                    state.selected_track_id = Some(track.id.clone());
-
-                    let track_list: Vec<Track> = tracks.iter().map(|st| st.to_track()).collect();
-                    player.play_track_in_playlist(Some(format!("spotify:{}", import_id)), track_list, idx);
-
-                    if let Some(next_t) = tracks.get(idx + 1) {
-                        if !next_t.is_available_locally() {
-                            stream_controller.prefetch_next_track(next_t.clone());
-                        }
-                    }
+        let title_start_x = row_rect.min.x + x1;
+        let thumb_rect = Rect::from_min_size(
+            pos2(title_start_x, row_rect.center().y - 18.0),
+            egui::Vec2::splat(36.0),
+        );
+        let mut painted_thumb = false;
+        if ui.is_rect_visible(thumb_rect) {
+            if let Some(ref art_url) = track.art_url {
+                if let Some(tex) = art_manager.get_or_load_thumb(ui.ctx(), art_url) {
+                    let uv = cover_uv_for_rect(tex.size_vec2(), thumb_rect.size());
+                    egui::Image::new(tex)
+                        .uv(uv)
+                        .rounding(Rounding::same(6.0))
+                        .paint_at(ui, thumb_rect);
+                    painted_thumb = true;
                 }
             }
+        }
+        if !painted_thumb {
+            ui.painter()
+                .rect_filled(thumb_rect, Rounding::same(6.0), palette.bg_card);
+            let icon_r = Rect::from_center_size(thumb_rect.center(), vec2(15.0, 15.0));
+            paint_icon(
+                ui.painter(),
+                Icon::Spotify,
+                icon_r,
+                Color32::from_rgb(30, 215, 96),
+            );
+        }
 
-            ui.add_space(80.0);
-        });
+        let lines_rect = Rect::from_min_max(
+            pos2(title_start_x + 46.0, row_rect.min.y + 5.0),
+            pos2((title_start_x + col_title_w - 4.0).max(title_start_x + 48.0), row_rect.max.y - 5.0),
+        );
+        overlay_ui(
+            ui,
+            lines_rect,
+            Layout::top_down(egui::Align::Min),
+            |lines_ui| {
+                lines_ui.spacing_mut().item_spacing = vec2(0.0, 3.0);
+
+                let title_color = if is_current {
+                    accent_fg
+                } else {
+                    palette.text_primary
+                };
+                lines_ui.add(
+                    egui::Label::new(
+                        RichText::new(track.display_title())
+                            .size(13.5)
+                            .color(title_color)
+                            .strong(),
+                    )
+                    .truncate(),
+                );
+
+                lines_ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(5.0, 0.0);
+                    if is_current && player.is_buffering_stream {
+                        pill_badge(ui, "BUFFERING", palette.accent_soft, accent_fg);
+                    } else if track.is_available_locally() {
+                        format_badge(ui, "LOCAL", true, theme);
+                    }
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(track.display_artist())
+                                .size(11.5)
+                                .color(palette.text_secondary),
+                        )
+                        .truncate(),
+                    );
+                });
+            },
+        );
+
+        let album_rect = Rect::from_min_max(
+            pos2(row_rect.min.x + x2, row_rect.min.y),
+            pos2(row_rect.min.x + x2 + col_album_w, row_rect.max.y),
+        );
+        overlay_ui(
+            ui,
+            album_rect,
+            Layout::left_to_right(egui::Align::Center),
+            |album_ui| {
+                album_ui.add(
+                    egui::Label::new(
+                        RichText::new(track.display_album())
+                            .size(12.0)
+                            .color(palette.text_muted),
+                    )
+                    .truncate(),
+                );
+            },
+        );
+
+        let added_rect = Rect::from_min_max(
+            pos2(row_rect.min.x + x3, row_rect.min.y),
+            pos2(row_rect.min.x + x3 + col_added_w, row_rect.max.y),
+        );
+        overlay_ui(
+            ui,
+            added_rect,
+            Layout::left_to_right(egui::Align::Center),
+            |added_ui| {
+                added_ui.label(RichText::new("1 d").size(12.0).color(palette.text_muted));
+            },
+        );
+
+        let mut download_clicked = false;
+        let plays_rect = Rect::from_min_max(
+            pos2(row_rect.min.x + x4, row_rect.min.y),
+            pos2(row_rect.min.x + x4 + col_plays_w, row_rect.max.y),
+        );
+        overlay_ui(
+            ui,
+            plays_rect,
+            Layout::left_to_right(egui::Align::Center),
+            |plays_ui| {
+                download_clicked = render_track_download_cell(
+                    plays_ui,
+                    track,
+                    stream_controller,
+                    palette,
+                    is_row_hovered,
+                );
+            },
+        );
+
+        let time_rect = Rect::from_min_max(
+            pos2(row_rect.min.x + x5, row_rect.min.y),
+            pos2(row_rect.max.x - 4.0, row_rect.max.y),
+        );
+        overlay_ui(
+            ui,
+            time_rect,
+            Layout::right_to_left(egui::Align::Center),
+            |time_ui| {
+                time_ui.label(
+                    RichText::new(track.formatted_duration())
+                        .font(FontId::new(12.0, FontFamily::Monospace))
+                        .color(palette.text_muted),
+                );
+            },
+        );
+
+        if row_resp.hovered() && !download_clicked {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+
+        if !download_clicked && (row_resp.double_clicked() || row_resp.clicked()) {
+            state.selected_track_id = Some(track.id.clone());
+
+            let track_list: Vec<Track> = tracks.iter().map(|st| st.to_track()).collect();
+            player.play_track_in_playlist(Some(format!("spotify:{import_id}")), track_list, idx);
+
+            if let Some(next_t) = tracks.get(idx + 1) {
+                if !next_t.is_available_locally() {
+                    stream_controller.prefetch_next_track(next_t.clone());
+                }
+            }
+        }
+
+        attach_stream_track_context_menu(
+            &row_resp,
+            track,
+            idx,
+            tracks,
+            &playlist_ctx,
+            player,
+            stream_controller,
+            playlists,
+            palette,
+            state,
+        );
+    }
 }
 
 /// Render the Empty State Guide with clickable sample links
@@ -1081,270 +4061,6 @@ fn render_truncation_notice(ui: &mut Ui, note: &str, _theme: &Theme) {
 }
 
 /// Render the YouTube Music search and playback view.
-pub fn render_youtube_view(
-    ui: &mut Ui,
-    stream_controller: &mut StreamController,
-    player: &mut PlayerController,
-    theme: &Theme,
-    state: &mut StreamsViewState,
-    on_navigate: &mut Option<NavTab>,
-) {
-    let has_api_key = CredentialStore::get_youtube_api_key()
-        .ok()
-        .flatten()
-        .map(|k| !k.trim().is_empty())
-        .unwrap_or(false);
-
-    ScrollArea::vertical()
-        .id_salt("youtube_main_scroll")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing = vec2(0.0, 14.0);
-
-            // =================================================================
-            // 1. HEADER GROUP
-            // =================================================================
-            let header_frame = theme.glass_frame(14.0);
-            header_frame.show(ui, |ui| {
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(0.0, 12.0);
-
-                    ui.horizontal(|ui| {
-                        let (card_rect, _) = ui.allocate_exact_size(vec2(68.0, 68.0), Sense::hover());
-                        ui.painter().rect_filled(
-                            card_rect,
-                            Rounding::same(14.0),
-                            Color32::from_rgb(20, 20, 24),
-                        );
-                        ui.painter().rect_stroke(
-                            card_rect,
-                            Rounding::same(14.0),
-                            Stroke::new(1.0_f32, Color32::from_rgba_premultiplied(255, 255, 255, 20)),
-                        );
-                        let icon_box = Rect::from_center_size(card_rect.center(), vec2(36.0, 36.0));
-                        paint_icon(ui.painter(), Icon::YouTube, icon_box, Color32::from_rgb(255, 60, 60));
-
-                        ui.add_space(14.0);
-
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
-
-                            ui.label(
-                                RichText::new("STREAM")
-                                    .size(10.0)
-                                    .color(theme.text_muted)
-                                    .strong(),
-                            );
-
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new("YouTube Music")
-                                        .size(29.0)
-                                        .color(theme.text_primary)
-                                        .strong(),
-                                );
-                                pill_badge(
-                                    ui,
-                                    "OFFICIAL DATA API V3",
-                                    Color32::from_rgba_unmultiplied(255, 60, 60, 30),
-                                    Color32::from_rgb(255, 100, 100),
-                                );
-                            });
-
-                            ui.label(
-                                RichText::new(
-                                    "Search music with YouTube Data API v3 and play cached streams through Eclipse's built-in audio engine.",
-                                )
-                                .size(12.5)
-                                .color(theme.text_secondary),
-                            );
-                        });
-                    });
-
-                    ui.add_space(4.0);
-
-                    // If API Key missing: show inline banner with link to Settings > Streaming
-                    if !has_api_key {
-                        let notice_frame = egui::Frame::none()
-                            .fill(Color32::from_rgba_unmultiplied(234, 179, 8, 25))
-                            .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(234, 179, 8, 60)))
-                            .rounding(Rounding::same(10.0))
-                            .inner_margin(egui::Margin::symmetric(14.0, 10.0));
-
-                        notice_frame.show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                render_icon(ui, Icon::Info, 16.0, Color32::from_rgb(250, 204, 21));
-                                ui.add_space(8.0);
-                                ui.vertical(|ui| {
-                                    ui.label(
-                                        RichText::new("YouTube Data API v3 key not configured")
-                                            .size(13.0)
-                                            .color(theme.text_primary)
-                                            .strong(),
-                                    );
-                                    ui.label(
-                                        RichText::new(
-                                            "Add your free YouTube Data API v3 key in Settings > Streaming to enable full search and track matching.",
-                                        )
-                                        .size(12.0)
-                                        .color(theme.text_secondary),
-                                    );
-                                });
-
-                                ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if white_pill_button(ui, "Settings > Streaming", Some(Icon::Settings)).clicked() {
-                                        *on_navigate = Some(NavTab::Settings);
-                                    }
-                                });
-                            });
-                        });
-                    } else {
-                        // Search bar
-                        let input_bar_frame = egui::Frame::none()
-                            .fill(Color32::from_rgb(22, 22, 26))
-                            .stroke(Stroke::new(1.0_f32, Color32::from_rgba_premultiplied(255, 255, 255, 18)))
-                            .rounding(Rounding::same(12.0))
-                            .inner_margin(egui::Margin::symmetric(14.0, 8.0));
-
-                        input_bar_frame.show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                render_icon(ui, Icon::Search, 16.0, theme.text_muted);
-                                ui.add_space(8.0);
-
-                                let text_w = (ui.available_width() - 175.0).max(120.0);
-                                let edit_resp = ui.add(
-                                    TextEdit::singleline(&mut state.youtube_search_query)
-                                        .hint_text("Search music videos, songs, or artists on YouTube...")
-                                        .desired_width(text_w)
-                                        .frame(false)
-                                        .margin(egui::Margin::symmetric(0.0, 4.0))
-                                        .text_color(theme.text_primary),
-                                );
-
-                                pill_badge(
-                                    ui,
-                                    "ENTER",
-                                    Color32::from_rgba_premultiplied(255, 255, 255, 12),
-                                    theme.text_muted,
-                                );
-
-                                ui.add_space(8.0);
-
-                                let do_search = edit_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                if (white_pill_button(ui, "Search", Some(Icon::Search)).clicked() || do_search)
-                                    && !state.youtube_search_query.trim().is_empty()
-                                {
-                                    let q = state.youtube_search_query.trim().to_string();
-                                    stream_controller.search("youtube", &q);
-                                }
-                            });
-                        });
-                    }
-                });
-            });
-
-            // =================================================================
-            // 2. YOUTUBE RESULTS LIST
-            // =================================================================
-            if let Some(results) = stream_controller.search_results.get("youtube").cloned() {
-                if !results.is_empty() {
-                    let results_frame = theme.card_frame(14.0);
-                    results_frame.show(ui, |ui| {
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(0.0, 8.0);
-
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new("Search Results")
-                                        .size(16.0)
-                                        .color(theme.text_primary)
-                                        .strong(),
-                                );
-                                ui.label(
-                                    RichText::new(format!("· {} tracks found", results.len()))
-                                        .size(12.5)
-                                        .color(theme.text_muted),
-                                );
-                            });
-
-                            ui.separator();
-
-                            for track in results {
-                                let (row_rect, row_resp) = ui.allocate_exact_size(
-                                    vec2(ui.available_width(), 44.0),
-                                    Sense::click(),
-                                );
-                                let bg = if row_resp.hovered() {
-                                    Color32::from_rgb(28, 28, 31)
-                                } else {
-                                    Color32::TRANSPARENT
-                                };
-                                if bg != Color32::TRANSPARENT {
-                                    ui.painter().rect_filled(row_rect, Rounding::same(6.0), bg);
-                                }
-
-                                ui.allocate_new_ui(UiBuilder::new().max_rect(row_rect).layout(Layout::left_to_right(egui::Align::Center)), |row_ui| {
-                                    row_ui.add_space(8.0);
-                                    render_icon(row_ui, Icon::YouTube, 16.0, Color32::from_rgb(255, 60, 60));
-                                    row_ui.add_space(8.0);
-
-                                    let text_w = (row_ui.available_width() - 136.0).max(80.0);
-                                    row_ui.allocate_ui_with_layout(
-                                        vec2(text_w, 34.0),
-                                        Layout::top_down(egui::Align::Min),
-                                        |ui| {
-                                            ui.set_clip_rect(ui.max_rect());
-                                            ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(track.display_title())
-                                                        .size(13.0)
-                                                        .color(theme.text_primary)
-                                                        .strong(),
-                                                )
-                                                .truncate(),
-                                            );
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(track.display_artist())
-                                                        .size(11.0)
-                                                        .color(theme.text_muted),
-                                                )
-                                                .truncate(),
-                                            );
-                                        },
-                                    );
-
-                                    row_ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-                                        ui.add_space(8.0);
-                                        if dark_pill_button(ui, "Play", Some(Icon::Play)).clicked() {
-                                            let req_id = player.switch_to_stream("youtube", Some(track.clone()));
-                                            player.is_buffering_stream = true;
-                                            stream_controller.play_stream_track_with_id(req_id, track.clone());
-                                        }
-                                        ui.add_space(8.0);
-                                        ui.label(RichText::new(track.formatted_duration()).size(11.5).color(theme.text_muted));
-                                    });
-                                });
-
-                                if row_resp.hovered() {
-                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                                }
-                                if row_resp.clicked() {
-                                    let req_id = player.switch_to_stream("youtube", Some(track.clone()));
-                                    player.is_buffering_stream = true;
-                                    stream_controller.play_stream_track_with_id(req_id, track.clone());
-                                }
-                            }
-                        });
-                    });
-                }
-            }
-
-            ui.add_space(32.0);
-        });
-}
-
 fn render_status_banner(ui: &mut Ui, message: &str, is_error: bool, _theme: &Theme) {
     let (bg, stroke, text_color, icon) = if is_error {
         (
@@ -1401,12 +4117,38 @@ mod tests {
     }
 
     #[test]
+    fn test_cover_uv_for_rect_preserves_aspect_ratio() {
+        // Equal aspect -> identity UV
+        let eq = cover_uv_for_rect(vec2(500.0, 500.0), vec2(148.0, 148.0));
+        assert_eq!(eq, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)));
+
+        // Wide landscape texture inside square -> symmetric horizontal crop
+        let wide = cover_uv_for_rect(vec2(200.0, 100.0), vec2(100.0, 100.0));
+        assert!((wide.min.x - 0.25).abs() < 1e-4);
+        assert!((wide.max.x - 0.75).abs() < 1e-4);
+        assert_eq!(wide.min.y, 0.0);
+        assert_eq!(wide.max.y, 1.0);
+
+        // Tall portrait texture inside wide hero -> symmetric vertical crop
+        let tall = cover_uv_for_rect(vec2(100.0, 200.0), vec2(100.0, 100.0));
+        assert_eq!(tall.min.x, 0.0);
+        assert_eq!(tall.max.x, 1.0);
+        assert!((tall.min.y - 0.25).abs() < 1e-4);
+        assert!((tall.max.y - 0.75).abs() < 1e-4);
+
+        // Zero guard
+        let zero = cover_uv_for_rect(vec2(0.0, 100.0), vec2(100.0, 0.0));
+        assert_eq!(zero, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)));
+    }
+
+    #[test]
     fn test_streams_view_state_defaults() {
         let state = StreamsViewState::default();
         assert!(state.spotify_url_input.is_empty());
-        assert!(state.youtube_search_query.is_empty());
         assert!(state.status_msg.is_none());
         assert!(state.selected_track_id.is_none());
+        assert_eq!(state.active_tab, ExploreTab::Charts);
+        assert!(state.drilldown.is_none());
     }
 
     #[test]
@@ -1418,7 +4160,10 @@ mod tests {
                 let cfg = crate::config::AppConfig::default();
                 let mut player = PlayerController::new(&cfg);
                 let theme = Theme::from_name("Eclipse", None);
-                let mut state = StreamsViewState::default();
+                let mut state = StreamsViewState {
+                    active_tab: ExploreTab::ImportUrl,
+                    ..Default::default()
+                };
                 let mut art_manager = AlbumArtManager::new();
                 let mut on_navigate = None;
 
@@ -1429,6 +4174,7 @@ mod tests {
                     &theme,
                     &mut state,
                     &mut art_manager,
+                    &[],
                     &mut on_navigate,
                 );
             });
@@ -1444,7 +4190,10 @@ mod tests {
                 let cfg = crate::config::AppConfig::default();
                 let mut player = PlayerController::new(&cfg);
                 let theme = Theme::from_name("Eclipse", None);
-                let mut state = StreamsViewState::default();
+                let mut state = StreamsViewState {
+                    active_tab: ExploreTab::ImportUrl,
+                    ..Default::default()
+                };
                 let mut art_manager = AlbumArtManager::new();
                 let mut on_navigate = None;
 
@@ -1492,6 +4241,7 @@ mod tests {
                     &theme,
                     &mut state,
                     &mut art_manager,
+                    &[],
                     &mut on_navigate,
                 );
             });
@@ -1507,11 +4257,13 @@ mod tests {
                 let cfg = crate::config::AppConfig::default();
                 let mut player = PlayerController::new(&cfg);
                 let theme = Theme::from_name("Eclipse", None);
-                let mut state = StreamsViewState::default();
+                let mut state = StreamsViewState {
+                    active_tab: ExploreTab::ImportUrl,
+                    ..Default::default()
+                };
                 let mut art_manager = AlbumArtManager::new();
                 let mut on_navigate = None;
 
-                // Truncated test
                 ctrl.last_spotify_import = Some(Ok(SpotifyImportResult {
                     resource_type: crate::streams::spotify_public::SpotifyResourceType::Playlist,
                     id: "test_truncated".to_string(),
@@ -1532,10 +4284,10 @@ mod tests {
                     &theme,
                     &mut state,
                     &mut art_manager,
+                    &[],
                     &mut on_navigate,
                 );
 
-                // Error test
                 ctrl.last_spotify_import = Some(Err("Network timeout fetching embed".to_string()));
                 render_spotify_view(
                     ui,
@@ -1544,30 +4296,7 @@ mod tests {
                     &theme,
                     &mut state,
                     &mut art_manager,
-                    &mut on_navigate,
-                );
-            });
-        });
-    }
-
-    #[test]
-    fn test_render_youtube_view_smoke() {
-        let ctx = egui::Context::default();
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                let mut ctrl = StreamController::new(vec![]);
-                let cfg = crate::config::AppConfig::default();
-                let mut player = PlayerController::new(&cfg);
-                let theme = Theme::from_name("Eclipse", None);
-                let mut state = StreamsViewState::default();
-                let mut on_navigate = None;
-
-                render_youtube_view(
-                    ui,
-                    &mut ctrl,
-                    &mut player,
-                    &theme,
-                    &mut state,
+                    &[],
                     &mut on_navigate,
                 );
             });
@@ -1583,7 +4312,10 @@ mod tests {
                 let cfg = crate::config::AppConfig::default();
                 let mut player = PlayerController::new(&cfg);
                 let theme = Theme::from_name("Eclipse", None);
-                let mut state = StreamsViewState::default();
+                let mut state = StreamsViewState {
+                    active_tab: ExploreTab::ImportUrl,
+                    ..Default::default()
+                };
                 let mut art_manager = AlbumArtManager::new();
                 let mut on_navigate = None;
 
@@ -1621,7 +4353,6 @@ mod tests {
                     original_url: "https://open.spotify.com/playlist/pl_download_all".to_string(),
                 }));
 
-                // State 1: 2 stream tracks, not yet downloading
                 render_spotify_view(
                     ui,
                     &mut ctrl,
@@ -1629,15 +4360,14 @@ mod tests {
                     &theme,
                     &mut state,
                     &mut art_manager,
+                    &[],
                     &mut on_navigate,
                 );
 
-                // Queue batch download
                 let queued = ctrl.download_tracks_batch(vec![stream_t1.clone(), stream_t2.clone()]);
                 assert_eq!(queued, 2);
                 assert_eq!(ctrl.active_downloads_count(), 2);
 
-                // State 2: Actively downloading
                 render_spotify_view(
                     ui,
                     &mut ctrl,
@@ -1645,10 +4375,10 @@ mod tests {
                     &theme,
                     &mut state,
                     &mut art_manager,
+                    &[],
                     &mut on_navigate,
                 );
 
-                // State 3: Both tracks marked as local
                 if let Some(Ok(ref mut import)) = ctrl.last_spotify_import {
                     for trk in &mut import.tracks {
                         trk.local_track_id = Some(100);
@@ -1662,7 +4392,342 @@ mod tests {
                     &theme,
                     &mut state,
                     &mut art_manager,
+                    &[],
                     &mut on_navigate,
+                );
+            });
+        });
+    }
+
+    #[test]
+    fn test_render_explore_charts_search_drilldown_and_break_ui() {
+        let long_cjk_title =
+            "超長い日本語タイトルテスト_夜の高速道路を走り抜けるシンセウェーブサウンドトラック_Ver2.0";
+        let long_artist = "極端に長いアーティスト名_Supercalifragilisticexpialidocious_Ensemble";
+
+        let trk1 = StreamTrack::new(
+            "deezer:3135556",
+            long_cjk_title,
+            long_artist,
+            "超長いアルバムタイトル_Discovery_2001_Deluxe_Edition",
+            320.0,
+            None,
+            "deezer:3135556",
+            "deezer",
+        );
+        let trk_empty = StreamTrack::new(
+            "deezer:999",
+            "",
+            "",
+            "",
+            0.0,
+            None,
+            "deezer:999",
+            "deezer",
+        );
+
+        let playlists = vec![Playlist {
+            id: 7,
+            name: "VeryLongPlaylistNameInJapanese_東京深夜ドライブミックス2026".to_string(),
+            created: 0.0,
+            description: String::new(),
+            track_count: 3,
+            cover_path: None,
+        }];
+
+        for theme_name in ["Eclipse", "Crimson Terminal", "Obsidian Mono", "Gruvbox Warm"] {
+            for screen_sz in [vec2(960.0, 640.0), vec2(1280.0, 800.0)] {
+                let raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, screen_sz)),
+                    ..Default::default()
+                };
+                let ctx = egui::Context::default();
+                let theme = Theme::from_name(theme_name, None);
+
+                let _ = ctx.run(raw, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let mut ctrl = StreamController::new(vec![]);
+                        let cfg = crate::config::AppConfig::default();
+                        let mut player = PlayerController::new(&cfg);
+                        let mut art_manager = AlbumArtManager::new();
+                        let mut on_navigate = None;
+
+                        ctrl.deezer.genres = vec![
+                            GenreItem {
+                                id: 0,
+                                name: "All".to_string(),
+                                picture_url: None,
+                            },
+                            GenreItem {
+                                id: 132,
+                                name: "Pop".to_string(),
+                                picture_url: None,
+                            },
+                            GenreItem {
+                                id: 113,
+                                name: "Dance & Electronic Music".to_string(),
+                                picture_url: None,
+                            },
+                        ];
+                        ctrl.deezer.charts = Some(ChartBundle {
+                            genre_id: 0,
+                            tracks: vec![trk1.clone(), trk_empty.clone()],
+                            albums: vec![DeezerAlbumSummary {
+                                id: 302127,
+                                title: long_cjk_title.to_string(),
+                                artist: long_artist.to_string(),
+                                cover_url: None,
+                                track_count: Some(14),
+                            }],
+                            artists: vec![DeezerArtistSummary {
+                                id: 27,
+                                name: long_artist.to_string(),
+                                picture_url: None,
+                                nb_fan: Some(9_450_000),
+                            }],
+                            playlists: vec![DeezerPlaylist {
+                                id: 9102,
+                                title: long_cjk_title.to_string(),
+                                nb_tracks: 24,
+                                picture_url: None,
+                                creator_name: Some(long_artist.to_string()),
+                            }],
+                            new_releases: vec![DeezerAlbumSummary {
+                                id: 8801,
+                                title: long_cjk_title.to_string(),
+                                artist: long_artist.to_string(),
+                                cover_url: None,
+                                track_count: Some(10),
+                            }],
+                        });
+
+                        // 1. Explore / Charts tab
+                        let mut state = StreamsViewState::default();
+                        render_spotify_view(
+                            ui,
+                            &mut ctrl,
+                            &mut player,
+                            &theme,
+                            &mut state,
+                            &mut art_manager,
+                            &playlists,
+                            &mut on_navigate,
+                        );
+
+                        // 2. Search tab
+                        state.active_tab = ExploreTab::Search;
+                        ctrl.deezer.search = Some(DeezerSearchBundle {
+                            query: long_cjk_title.to_string(),
+                            tracks: vec![trk1.clone()],
+                            albums: vec![DeezerAlbumSummary {
+                                id: 302127,
+                                title: long_cjk_title.to_string(),
+                                artist: long_artist.to_string(),
+                                cover_url: None,
+                                track_count: Some(14),
+                            }],
+                            artists: vec![DeezerArtistSummary {
+                                id: 27,
+                                name: long_artist.to_string(),
+                                picture_url: None,
+                                nb_fan: Some(9_450_000),
+                            }],
+                        });
+                        render_spotify_view(
+                            ui,
+                            &mut ctrl,
+                            &mut player,
+                            &theme,
+                            &mut state,
+                            &mut art_manager,
+                            &playlists,
+                            &mut on_navigate,
+                        );
+
+                        // 3. Album drill-down
+                        ctrl.deezer.album_detail = Some(DeezerAlbumDetail {
+                            album: DeezerAlbumSummary {
+                                id: 302127,
+                                title: long_cjk_title.to_string(),
+                                artist: long_artist.to_string(),
+                                cover_url: None,
+                                track_count: Some(1),
+                            },
+                            tracks: vec![trk1.clone()],
+                        });
+                        state.drilldown = Some(ExploreDrilldown::Album(302127));
+                        render_spotify_view(
+                            ui,
+                            &mut ctrl,
+                            &mut player,
+                            &theme,
+                            &mut state,
+                            &mut art_manager,
+                            &playlists,
+                            &mut on_navigate,
+                        );
+
+                        // 4. Artist drill-down
+                        ctrl.deezer.artist_detail = Some(DeezerArtistDetail {
+                            artist: DeezerArtistSummary {
+                                id: 27,
+                                name: long_artist.to_string(),
+                                picture_url: None,
+                                nb_fan: Some(9_450_000),
+                            },
+                            top_tracks: vec![trk1.clone()],
+                        });
+                        state.drilldown = Some(ExploreDrilldown::Artist(27));
+                        render_spotify_view(
+                            ui,
+                            &mut ctrl,
+                            &mut player,
+                            &theme,
+                            &mut state,
+                            &mut art_manager,
+                            &playlists,
+                            &mut on_navigate,
+                        );
+
+                        // 5. Playlist drill-down
+                        ctrl.deezer.playlist_detail = Some(DeezerPlaylistDetail {
+                            playlist: DeezerPlaylist {
+                                id: 9102,
+                                title: long_cjk_title.to_string(),
+                                nb_tracks: 1,
+                                picture_url: None,
+                                creator_name: Some(long_artist.to_string()),
+                            },
+                            tracks: vec![trk1.clone()],
+                        });
+                        state.drilldown = Some(ExploreDrilldown::Playlist(9102));
+                        render_spotify_view(
+                            ui,
+                            &mut ctrl,
+                            &mut player,
+                            &theme,
+                            &mut state,
+                            &mut art_manager,
+                            &playlists,
+                            &mut on_navigate,
+                        );
+                    });
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn test_explore_hero_and_genre_layout_do_not_rewind_cursor() {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 800.0))),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let palette = Theme::from_name("Eclipse", None).bento_palette();
+
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut ctrl = StreamController::new(vec![]);
+                let cfg = crate::config::AppConfig::default();
+                let mut player = PlayerController::new(&cfg);
+                let mut state = StreamsViewState::default();
+                let mut art_manager = AlbumArtManager::new();
+
+                let tracks: Vec<StreamTrack> = (1..=20)
+                    .map(|i| {
+                        StreamTrack::new(
+                            format!("deezer:{i}"),
+                            format!("Track {i}"),
+                            "Featured Artist",
+                            "Featured Album",
+                            200.0,
+                            None,
+                            format!("deezer:{i}"),
+                            "deezer",
+                        )
+                    })
+                    .collect();
+                let bundle = ChartBundle {
+                    genre_id: 0,
+                    tracks,
+                    albums: vec![],
+                    artists: (1..=10)
+                        .map(|i| DeezerArtistSummary {
+                            id: i,
+                            name: format!("Artist {i}"),
+                            picture_url: None,
+                            nb_fan: Some(1000),
+                        })
+                        .collect(),
+                    playlists: (1..=6)
+                        .map(|i| DeezerPlaylist {
+                            id: i,
+                            title: format!("Playlist {i}"),
+                            nb_tracks: 15,
+                            picture_url: None,
+                            creator_name: Some("Curator".to_string()),
+                        })
+                        .collect(),
+                    new_releases: (1..=4)
+                        .map(|i| DeezerAlbumSummary {
+                            id: i,
+                            title: format!("Release {i}"),
+                            artist: "Artist".to_string(),
+                            cover_url: None,
+                            track_count: Some(8),
+                        })
+                        .collect(),
+                };
+
+                let hero_start_y = ui.cursor().min.y;
+                render_hero_banner(
+                    ui,
+                    &bundle,
+                    Some("Pop"),
+                    &mut ctrl,
+                    &mut player,
+                    &palette,
+                    &mut state,
+                    &mut art_manager,
+                );
+                let hero_end_y = ui.cursor().min.y;
+                assert!(
+                    hero_end_y >= hero_start_y + 252.0,
+                    "hero banner must advance cursor past full 252px height (start={hero_start_y}, end={hero_end_y})"
+                );
+
+                let left_start_y = ui.cursor().min.y;
+                render_top_tracks_column(
+                    ui,
+                    &bundle,
+                    &mut ctrl,
+                    &mut player,
+                    &Theme::from_name("Eclipse", None),
+                    &palette,
+                    &mut state,
+                    &mut art_manager,
+                    &[],
+                );
+                let left_end_y = ui.cursor().min.y;
+                assert!(
+                    left_end_y > left_start_y + 500.0,
+                    "left column with 12 tracks + playlists + new releases must advance cursor cleanly"
+                );
+
+                let genres: Vec<GenreItem> = (1..=12)
+                    .map(|i| GenreItem {
+                        id: i,
+                        name: format!("Genre {i}"),
+                        picture_url: None,
+                    })
+                    .collect();
+                let genre_start_y = ui.cursor().min.y;
+                render_browse_genres_grid(ui, &genres, &palette, &mut state, &mut ctrl);
+                let genre_end_y = ui.cursor().min.y;
+                assert!(
+                    genre_end_y > genre_start_y + 200.0,
+                    "browse genres (8 cards = 4 rows @ 72px+) must advance cursor cleanly (start={genre_start_y}, end={genre_end_y})"
                 );
             });
         });
