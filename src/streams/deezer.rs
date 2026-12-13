@@ -1,6 +1,6 @@
 use crate::streams::provider::StreamTrack;
 use serde::{Deserialize, Deserializer, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -11,6 +11,8 @@ pub const DETAIL_CACHE_TTL_SECS: u64 = 300; // 5 minutes
 const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(5);
 const RATE_LIMIT_MAX_REQUESTS: usize = 40;
 const SEARCH_LIMIT: usize = 25;
+pub const ARTIST_TOP_LIMIT: usize = 50;
+pub const ARTIST_ALBUMS_LIMIT: usize = 50;
 pub const CHART_TRACK_LIMIT: usize = 20;
 const MAX_CACHE_ENTRIES: usize = 128;
 
@@ -21,16 +23,20 @@ pub struct GenreItem {
     pub picture_url: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DeezerAlbumSummary {
     pub id: u64,
     pub title: String,
     pub artist: String,
     pub cover_url: Option<String>,
     pub track_count: Option<usize>,
+    #[serde(default)]
+    pub release_date: Option<String>,
+    #[serde(default)]
+    pub record_type: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DeezerArtistSummary {
     pub id: u64,
     pub name: String,
@@ -71,10 +77,34 @@ pub struct DeezerAlbumDetail {
     pub tracks: Vec<StreamTrack>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ArtistTopPage {
+    pub tracks: Vec<StreamTrack>,
+    pub total: Option<u32>,
+    pub next_index: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ArtistAlbumsPage {
+    pub albums: Vec<DeezerAlbumSummary>,
+    pub total: Option<u32>,
+    pub next_index: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DeezerArtistDetail {
     pub artist: DeezerArtistSummary,
     pub top_tracks: Vec<StreamTrack>,
+    #[serde(default)]
+    pub tracks_total: Option<u32>,
+    #[serde(default)]
+    pub tracks_next_index: Option<usize>,
+    #[serde(default)]
+    pub albums: Vec<DeezerAlbumSummary>,
+    #[serde(default)]
+    pub albums_total: Option<u32>,
+    #[serde(default)]
+    pub albums_next_index: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -148,11 +178,19 @@ struct RawList<T> {
         deserialize_with = "deserialize_null_default"
     )]
     data: Vec<Option<T>>,
+    #[serde(default)]
+    total: Option<u32>,
+    #[serde(default)]
+    next: Option<String>,
 }
 
 impl<T> Default for RawList<T> {
     fn default() -> Self {
-        Self { data: Vec::new() }
+        Self {
+            data: Vec::new(),
+            total: None,
+            next: None,
+        }
     }
 }
 
@@ -206,6 +244,10 @@ struct RawAlbum {
     cover_xl: Option<String>,
     #[serde(default)]
     nb_tracks: Option<usize>,
+    #[serde(default)]
+    release_date: Option<String>,
+    #[serde(default)]
+    record_type: Option<String>,
     #[serde(default)]
     artist: Option<RawArtist>,
     #[serde(default)]
@@ -377,12 +419,26 @@ fn normalize_album(raw: RawAlbum) -> Option<DeezerAlbumSummary> {
         raw.cover_medium.as_deref(),
         raw.cover.as_deref(),
     ]);
+    let release_date = raw
+        .release_date
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let record_type = raw
+        .record_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase);
     Some(DeezerAlbumSummary {
         id: raw.id,
         title,
         artist,
         cover_url,
         track_count: raw.nb_tracks,
+        release_date,
+        record_type,
     })
 }
 
@@ -588,9 +644,97 @@ pub fn parse_album_detail_json(json: &str) -> Result<DeezerAlbumDetail, DeezerEr
     Ok(DeezerAlbumDetail { album, tracks })
 }
 
-pub fn parse_artist_top_json(json: &str) -> Result<Vec<StreamTrack>, DeezerError> {
+fn compute_next_index(next: Option<&str>, index: usize, page_len: usize) -> Option<usize> {
+    if page_len > 0 && next.map(str::trim).is_some_and(|s| !s.is_empty()) {
+        Some(index + page_len)
+    } else {
+        None
+    }
+}
+
+pub fn sort_albums_newest_first(albums: &mut [DeezerAlbumSummary]) {
+    albums.sort_by(|a, b| b.release_date.as_deref().cmp(&a.release_date.as_deref()));
+}
+
+pub fn merge_dedup_tracks(existing: &mut Vec<StreamTrack>, incoming: Vec<StreamTrack>) {
+    let mut seen: HashSet<String> = existing
+        .iter()
+        .filter_map(|t| {
+            let key = if !t.id.trim().is_empty() {
+                t.id.trim()
+            } else {
+                t.uri.trim()
+            };
+            (!key.is_empty()).then(|| key.to_string())
+        })
+        .collect();
+    for track in incoming {
+        let key = if !track.id.trim().is_empty() {
+            track.id.trim().to_string()
+        } else {
+            track.uri.trim().to_string()
+        };
+        if key.is_empty() || seen.insert(key) {
+            existing.push(track);
+        }
+    }
+}
+
+pub fn merge_dedup_albums(existing: &mut Vec<DeezerAlbumSummary>, incoming: Vec<DeezerAlbumSummary>) {
+    let mut seen_ids: HashSet<u64> = existing
+        .iter()
+        .filter(|a| a.id != 0)
+        .map(|a| a.id)
+        .collect();
+    for alb in incoming {
+        if alb.id != 0 && !seen_ids.insert(alb.id) {
+            continue;
+        }
+        existing.push(alb);
+    }
+    sort_albums_newest_first(existing);
+}
+
+pub fn parse_artist_top_page_json(json: &str, index: usize) -> Result<ArtistTopPage, DeezerError> {
     let raw: RawList<RawTrack> = parse_deezer_payload(json)?;
-    Ok(normalize_track_list(Some(raw)))
+    let total = raw.total;
+    let next = raw.next.clone();
+    let tracks = normalize_track_list(Some(raw));
+    let next_index = compute_next_index(next.as_deref(), index, tracks.len());
+    Ok(ArtistTopPage {
+        tracks,
+        total,
+        next_index,
+    })
+}
+
+pub fn parse_artist_top_json(json: &str) -> Result<Vec<StreamTrack>, DeezerError> {
+    Ok(parse_artist_top_page_json(json, 0)?.tracks)
+}
+
+pub fn parse_artist_albums_page_json(
+    json: &str,
+    index: usize,
+    artist_fallback: Option<&str>,
+) -> Result<ArtistAlbumsPage, DeezerError> {
+    let raw: RawList<RawAlbum> = parse_deezer_payload(json)?;
+    let total = raw.total;
+    let next = raw.next.clone();
+    let mut albums = normalize_album_list(raw);
+    if let Some(fallback) = artist_fallback.map(str::trim).filter(|s| !s.is_empty()) {
+        for alb in &mut albums {
+            if alb.artist.trim().is_empty() {
+                alb.artist = fallback.to_string();
+            }
+        }
+    }
+    let next_index = compute_next_index(next.as_deref(), index, albums.len());
+    sort_albums_newest_first(&mut albums);
+    Ok(ArtistAlbumsPage {
+        albums,
+        total,
+        next_index,
+    })
 }
 
 fn parse_artist_summary_json(json: &str) -> Result<DeezerArtistSummary, DeezerError> {
@@ -687,6 +831,77 @@ impl RollingRateLimiter {
     }
 }
 
+/// Real album title and cover art URL for a track, from a strict Deezer match.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeezerEnrichment {
+    pub album: String,
+    pub cover_url: String,
+}
+
+const VARIANT_MARKERS: [&str; 6] = ["slowed", "remix", "live", "sped up", "reverb", "acoustic"];
+const ENRICH_DURATION_TOLERANCE_SECS: f64 = 15.0;
+const ENRICH_SEARCH_LIMIT: usize = 5;
+
+/// Lowercase title with bracketed parts and " - suffix" removed, alphanumerics only.
+fn base_title_key(raw: &str) -> String {
+    let mut depth = 0usize;
+    let mut out = String::new();
+    for c in raw.split(" - ").next().unwrap_or("").chars() {
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => out.extend(c.to_lowercase().filter(|l| l.is_alphanumeric())),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Pick the first strict match: same base title, overlapping artist, duration within
+/// 15s when both are known, no variant marker (slowed/remix/live...) absent from the source.
+pub fn pick_best_match<'a>(
+    artist: &str,
+    title: &str,
+    duration_secs: f64,
+    candidates: &'a [StreamTrack],
+) -> Option<&'a StreamTrack> {
+    let want_title = base_title_key(title);
+    if want_title.is_empty() {
+        return None;
+    }
+    let want_artists = crate::library::artist_parse::split_and_normalize_artists(artist);
+    let src_lower = title.to_lowercase();
+    candidates.iter().find(|c| {
+        let cand_lower = c.title.to_lowercase();
+        let variant_ok = VARIANT_MARKERS
+            .iter()
+            .all(|m| !cand_lower.contains(m) || src_lower.contains(m));
+        let artist_ok = crate::library::artist_parse::split_and_normalize_artists(&c.artist)
+            .iter()
+            .any(|a| want_artists.contains(a));
+        let duration_ok = duration_secs <= 0.0
+            || c.duration_secs <= 0.0
+            || (c.duration_secs - duration_secs).abs() <= ENRICH_DURATION_TOLERANCE_SECS;
+        base_title_key(&c.title) == want_title
+            && variant_ok
+            && artist_ok
+            && duration_ok
+            && !c.album.trim().is_empty()
+            && c.art_url.as_deref().is_some_and(|u| !u.trim().is_empty())
+    })
+}
+
+/// Blocking Deezer lookup (call off the UI thread). `None` when no confident match.
+pub fn enrich_track_meta(artist: &str, title: &str, duration_secs: f64) -> Option<DeezerEnrichment> {
+    let mut bundle = DeezerClient::new().search(&format!("{artist} {title}")).ok()?;
+    bundle.tracks.truncate(ENRICH_SEARCH_LIMIT);
+    let m = pick_best_match(artist, title, duration_secs, &bundle.tracks)?;
+    Some(DeezerEnrichment {
+        album: m.album.trim().to_string(),
+        cover_url: m.art_url.clone()?,
+    })
+}
+
 pub struct DeezerClient {
     agent: ureq::Agent,
     cache: Mutex<TtlCache>,
@@ -709,7 +924,7 @@ impl DeezerClient {
         let agent = ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_secs(6))
             .timeout_read(Duration::from_secs(10))
-            .user_agent("Eclipse/1.4.0")
+            .user_agent(concat!("Eclipse/", env!("CARGO_PKG_VERSION")))
             .build();
         Self {
             agent,
@@ -947,6 +1162,41 @@ impl DeezerClient {
         Ok(DeezerPlaylistDetail { playlist, tracks })
     }
 
+    pub fn fetch_artist_top_page(
+        &self,
+        artist_id: u64,
+        index: usize,
+        limit: usize,
+    ) -> Result<ArtistTopPage, DeezerError> {
+        let ttl = Duration::from_secs(DETAIL_CACHE_TTL_SECS);
+        let lim = limit.max(1);
+        let top_url = format!("{DEEZER_API_BASE}/artist/{artist_id}/top?limit={lim}&index={index}");
+        self.fetch_and_parse(
+            &format!("artist_top:{artist_id}:idx:{index}:lim:{lim}"),
+            &top_url,
+            ttl,
+            |json| parse_artist_top_page_json(json, index),
+        )
+    }
+
+    pub fn fetch_artist_albums(
+        &self,
+        artist_id: u64,
+        index: usize,
+        limit: usize,
+    ) -> Result<ArtistAlbumsPage, DeezerError> {
+        let ttl = Duration::from_secs(DETAIL_CACHE_TTL_SECS);
+        let lim = limit.max(1);
+        let albums_url =
+            format!("{DEEZER_API_BASE}/artist/{artist_id}/albums?limit={lim}&index={index}");
+        self.fetch_and_parse(
+            &format!("artist_albums:{artist_id}:idx:{index}:lim:{lim}"),
+            &albums_url,
+            ttl,
+            |json| parse_artist_albums_page_json(json, index, None),
+        )
+    }
+
     pub fn fetch_artist_top(&self, artist_id: u64) -> Result<DeezerArtistDetail, DeezerError> {
         let ttl = Duration::from_secs(DETAIL_CACHE_TTL_SECS);
         let artist_url = format!("{DEEZER_API_BASE}/artist/{artist_id}");
@@ -957,15 +1207,27 @@ impl DeezerClient {
             parse_artist_summary_json,
         )?;
 
-        let top_url = format!("{DEEZER_API_BASE}/artist/{artist_id}/top?limit={SEARCH_LIMIT}");
-        let top_tracks = self.fetch_and_parse(
-            &format!("artist_top:{artist_id}"),
-            &top_url,
-            ttl,
-            parse_artist_top_json,
-        )?;
+        let top_page = self.fetch_artist_top_page(artist_id, 0, ARTIST_TOP_LIMIT)?;
+        let mut albums_page = self
+            .fetch_artist_albums(artist_id, 0, ARTIST_ALBUMS_LIMIT)
+            .unwrap_or_default();
+        if !artist.name.trim().is_empty() {
+            for alb in &mut albums_page.albums {
+                if alb.artist.trim().is_empty() {
+                    alb.artist = artist.name.clone();
+                }
+            }
+        }
 
-        Ok(DeezerArtistDetail { artist, top_tracks })
+        Ok(DeezerArtistDetail {
+            artist,
+            top_tracks: top_page.tracks,
+            tracks_total: top_page.total,
+            tracks_next_index: top_page.next_index,
+            albums: albums_page.albums,
+            albums_total: albums_page.total,
+            albums_next_index: albums_page.next_index,
+        })
     }
 }
 
@@ -1437,5 +1699,131 @@ mod tests {
         // Once oldest request ages out (>= 5s), slot opens again
         let unblocked_at = base + Duration::from_secs(5);
         assert!(limiter.try_acquire_at(unblocked_at).is_ok());
+    }
+
+    #[test]
+    fn test_artist_top_pagination_and_dedup_across_pages() {
+        let page1_json = r#"{
+            "data": [
+                {
+                    "id": 1001,
+                    "title": "Track One",
+                    "duration": 210,
+                    "artist": { "id": 27, "name": "Daft Punk" },
+                    "album": { "id": 301, "title": "Discovery" }
+                },
+                {
+                    "id": 1002,
+                    "title": "Track Two",
+                    "duration": 185,
+                    "artist": { "id": 27, "name": "Daft Punk" }
+                }
+            ],
+            "total": 4,
+            "next": "https://api.deezer.com/artist/27/top?limit=50&index=2"
+        }"#;
+        let page1 = parse_artist_top_page_json(page1_json, 0).expect("page 1");
+        assert_eq!(page1.tracks.len(), 2);
+        assert_eq!(page1.total, Some(4));
+        assert_eq!(page1.next_index, Some(2));
+
+        // Page 2 repeats id 1002 to verify deduplication and omits `next` to signal end
+        let page2_json = r#"{
+            "data": [
+                {
+                    "id": 1002,
+                    "title": "Track Two",
+                    "duration": 185,
+                    "artist": { "id": 27, "name": "Daft Punk" }
+                },
+                {
+                    "id": 1003,
+                    "title": "Track Three",
+                    "duration": 240,
+                    "artist": { "id": 27, "name": "Daft Punk" }
+                }
+            ],
+            "total": 4
+        }"#;
+        let page2 = parse_artist_top_page_json(page2_json, 2).expect("page 2");
+        assert_eq!(page2.tracks.len(), 2);
+        assert_eq!(page2.total, Some(4));
+        assert_eq!(page2.next_index, None);
+
+        let mut merged = page1.tracks;
+        merge_dedup_tracks(&mut merged, page2.tracks);
+        let ids: Vec<&str> = merged.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec!["deezer:1001", "deezer:1002", "deezer:1003"]);
+    }
+
+    #[test]
+    fn test_artist_albums_parsing_sorting_and_pagination() {
+        let albums_json = r#"{
+            "data": [
+                {
+                    "id": 501,
+                    "title": "Early Single",
+                    "cover_medium": "https://cdn.example/501.jpg",
+                    "release_date": "2018-04-12",
+                    "record_type": "single"
+                },
+                {
+                    "id": 502,
+                    "title": "Latest Album",
+                    "cover_xl": "https://cdn.example/502_xl.jpg",
+                    "release_date": "2024-11-01",
+                    "record_type": "album"
+                },
+                {
+                    "id": 503,
+                    "title": "Mid EP",
+                    "release_date": null,
+                    "record_type": "EP"
+                }
+            ],
+            "total": 6,
+            "next": "https://api.deezer.com/artist/27/albums?limit=50&index=3"
+        }"#;
+        let page = parse_artist_albums_page_json(albums_json, 0, Some("Yorushika"))
+            .expect("albums page");
+        assert_eq!(page.total, Some(6));
+        assert_eq!(page.next_index, Some(3));
+        assert_eq!(page.albums.len(), 3);
+
+        // Sorted newest release_date first; missing release_date goes last
+        assert_eq!(page.albums[0].id, 502);
+        assert_eq!(page.albums[0].record_type.as_deref(), Some("album"));
+        assert_eq!(page.albums[0].release_date.as_deref(), Some("2024-11-01"));
+        assert_eq!(page.albums[0].artist, "Yorushika");
+
+        assert_eq!(page.albums[1].id, 501);
+        assert_eq!(page.albums[1].record_type.as_deref(), Some("single"));
+
+        assert_eq!(page.albums[2].id, 503);
+        assert_eq!(page.albums[2].release_date, None);
+        assert_eq!(page.albums[2].record_type.as_deref(), Some("ep"));
+    }
+
+    #[test]
+    fn test_pick_best_match_smiths_and_rejects_variants() {
+        let mk = |title: &str, artist: &str, album: &str, dur: f64, art: Option<&str>| {
+            StreamTrack::new("1", title, artist, album, dur, art.map(String::from), "u", "deezer")
+        };
+        let cands = vec![
+            mk("Heaven Knows I'm Miserable Now (Slowed)", "The Smiths", "Slowed EP", 300.0, Some("http://x/slow.jpg")),
+            mk("Heaven Knows I'm Miserable Now - Remix", "The Smiths", "Remixes", 215.0, Some("http://x/remix.jpg")),
+            mk("Heaven Knows I'm Miserable Now", "Some Cover Band", "Covers", 215.0, Some("http://x/cover.jpg")),
+            mk("Heaven Knows I'm Miserable Now", "The Smiths", "Wrong Length", 400.0, Some("http://x/long.jpg")),
+            mk("Heaven Knows I'm Miserable Now (Live)", "The Smiths", "Rank", 215.0, Some("http://x/live.jpg")),
+            mk("Heaven Knows I'm Miserable Now", "The Smiths", "Hatful of Hollow", 215.0, Some("http://x/real.jpg")),
+        ];
+        let m = pick_best_match("The Smiths", "Heaven Knows I'm Miserable Now", 214.0, &cands)
+            .expect("strict match");
+        assert_eq!(m.album, "Hatful of Hollow");
+        assert_eq!(m.art_url.as_deref(), Some("http://x/real.jpg"));
+        assert!(pick_best_match("The Smiths", "Heaven Knows I'm Miserable Now", 214.0, &cands[..5]).is_none());
+        // Variant present in the source title is allowed.
+        let m2 = pick_best_match("The Smiths", "Heaven Knows I'm Miserable Now (Live)", 215.0, &cands).unwrap();
+        assert_eq!(m2.album, "Rank");
     }
 }

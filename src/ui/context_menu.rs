@@ -51,6 +51,7 @@ pub enum TrackContextMenuAction {
     ShowInExplorer(String),
     EditTags(Track),
     EditTrim(Track),
+    FixArtwork(Track),
     RequestDelete(Track),
 }
 
@@ -95,6 +96,7 @@ impl PartialEq for TrackContextMenuAction {
             (Self::ShowInExplorer(a), Self::ShowInExplorer(b)) => a == b,
             (Self::EditTags(a), Self::EditTags(b)) => a.id == b.id,
             (Self::EditTrim(a), Self::EditTrim(b)) => a.id == b.id,
+            (Self::FixArtwork(a), Self::FixArtwork(b)) => a.id == b.id,
             (Self::RequestDelete(a), Self::RequestDelete(b)) => a.id == b.id,
             _ => false,
         }
@@ -412,6 +414,21 @@ pub fn render_track_context_menu(
                         action_to_emit = Some(TrackContextMenuAction::EditTags(current_state.track.clone()));
                     }
                     if edit_resp.hovered() {
+                        current_state.is_submenu_open = false;
+                    }
+
+                    let fix_resp = context_menu_button(
+                        ui,
+                        Icon::Refresh,
+                        "Fix Artwork & Album (Deezer)",
+                        false,
+                        &palette,
+                        false,
+                    );
+                    if fix_resp.clicked() {
+                        action_to_emit = Some(TrackContextMenuAction::FixArtwork(current_state.track.clone()));
+                    }
+                    if fix_resp.hovered() {
                         current_state.is_submenu_open = false;
                     }
 

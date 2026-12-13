@@ -517,7 +517,14 @@ pub fn parse_embed_entity(
                             .to_string()
                     };
 
-                    let item_art = extract_image_url(item).or_else(|| cover_url.clone());
+                    // Album art is valid for album tracks; a playlist cover is not track art.
+                    let item_art = extract_image_url(item).or_else(|| {
+                        if target.resource_type == SpotifyResourceType::Album {
+                            cover_url.clone()
+                        } else {
+                            None
+                        }
+                    });
 
                     tracks.push(StreamTrack::new(
                         track_id,
@@ -1147,6 +1154,31 @@ mod tests {
         assert_eq!(result.tracks[0].album, "Discovery");
         assert_eq!(result.tracks[0].art_url.as_deref(), Some("https://example.com/discovery.jpg"));
         assert_eq!(result.tracks[1].title, "Aerodynamic");
+    }
+
+    #[test]
+    fn test_playlist_tracks_do_not_inherit_playlist_cover() {
+        let json_val = serde_json::json!({
+            "type": "playlist",
+            "title": "My Mix",
+            "subtitle": "someone",
+            "visualIdentity": { "image": [{ "url": "https://example.com/playlist.jpg", "maxWidth": 300, "maxHeight": 300 }] },
+            "trackList": [
+                { "title": "No Art", "subtitle": "The Smiths", "duration": 215000, "uri": "spotify:track:t1" },
+                { "title": "Own Art", "subtitle": "The Smiths", "duration": 200000, "uri": "spotify:track:t2",
+                  "visualIdentity": { "image": [{ "url": "https://example.com/own.jpg", "maxWidth": 300, "maxHeight": 300 }] } }
+            ]
+        });
+        let json_val = serde_json::json!({ "props": { "pageProps": { "state": { "data": { "entity": json_val } } } } });
+        let target = ParsedSpotifyTarget {
+            resource_type: SpotifyResourceType::Playlist,
+            id: "pl_1".to_string(),
+        };
+        let result = parse_embed_entity(&json_val, &target, "https://open.spotify.com/playlist/pl_1")
+            .expect("parse playlist");
+        assert_eq!(result.cover_url.as_deref(), Some("https://example.com/playlist.jpg"));
+        assert_eq!(result.tracks[0].art_url, None);
+        assert_eq!(result.tracks[1].art_url.as_deref(), Some("https://example.com/own.jpg"));
     }
 
     #[test]

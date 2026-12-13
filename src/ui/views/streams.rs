@@ -2,6 +2,7 @@
 //! Editorial dark layout driven by Eclipse's active BentoPalette tokens with zero white card washes.
 
 use crate::audio::PlayerController;
+use crate::library::db::{Database, RecentSearchRecord};
 use crate::library::model::{Playlist, Track};
 use crate::streams::controller::StreamController;
 use crate::streams::deezer::{
@@ -9,7 +10,10 @@ use crate::streams::deezer::{
     DeezerPlaylist, DeezerPlaylistDetail, DeezerSearchBundle, GenreItem,
 };
 use crate::streams::spotify_public::SpotifyImportResult;
-use crate::streams::{DownloadStatus, StreamTrack};
+use crate::streams::{
+    job_matches_stream_track, lookup_track_download_state, partition_batch_download_tracks,
+    DownloadStatus, LibraryDownloadIndex, StreamTrack, StreamTrackStatus,
+};
 use crate::ui::art::{AlbumArtManager, ThumbTier};
 use crate::ui::bento_theme::BentoPalette;
 use crate::ui::components::{dark_pill_button, format_badge, pill_badge};
@@ -30,6 +34,13 @@ pub enum ExploreTab {
     ImportUrl,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ArtistSubTab {
+    #[default]
+    TopTracks,
+    Albums,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExploreDrilldown {
     Album(u64),
@@ -46,6 +57,8 @@ pub struct StreamsViewState {
     pub explore_search_input: String,
     pub active_genre_id: u64,
     pub drilldown: Option<ExploreDrilldown>,
+    pub artist_subtab: ArtistSubTab,
+    pub parent_artist_id: Option<u64>,
     pub genres_requested: bool,
     pub charts_requested: bool,
     pub tracks_expanded: bool,
@@ -54,6 +67,8 @@ pub struct StreamsViewState {
     pub hero_last_advance: Option<Instant>,
     pub albums_scroll_offset: f32,
     pub albums_scroll_target: Option<f32>,
+    pub download_index: LibraryDownloadIndex,
+    pub search: ExploreSearchState,
 }
 
 /// Computes symmetric center-crop UVs so images never stretch inside `target_size`.
@@ -431,7 +446,7 @@ pub fn render_spotify_view(
                     ui.spacing_mut().item_spacing = vec2(0.0, 18.0);
 
                     // 1. Minimal Integrated Top Bar
-                    render_explore_topbar(ui, stream_controller, theme, &palette, state);
+                    render_explore_topbar(ui, stream_controller, theme, &palette, state, art_manager);
 
                     // 2. Active Tab / Drill-Down Content
                     match state.active_tab {
@@ -496,8 +511,24 @@ fn render_explore_topbar(
     theme: &Theme,
     palette: &BentoPalette,
     state: &mut StreamsViewState,
+    art_manager: &mut AlbumArtManager,
 ) {
     let avail_w = ui.available_width();
+    let viewport = ui.clip_rect();
+    let mut search_anchor: Option<Rect> = None;
+    let mut enter_hit = false;
+    let input_id = egui::Id::new(EXPLORE_SEARCH_INPUT_ID);
+    // Take arrow keys before the TextEdit moves its cursor with them.
+    let (nav_down, nav_up) = if state.search.open && ui.ctx().memory(|m| m.has_focus(input_id)) {
+        ui.ctx().input_mut(|i| {
+            (
+                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
+            )
+        })
+    } else {
+        (false, false)
+    };
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing = vec2(0.0, 10.0);
 
@@ -506,7 +537,7 @@ fn render_explore_topbar(
 
             // Left: Slim search input submitting on Enter
             let search_w = (avail_w - 255.0).clamp(180.0, 400.0);
-            egui::Frame::none()
+            let search_frame = egui::Frame::none()
                 .fill(palette.bg_card)
                 .stroke(Stroke::new(1.0_f32, palette.seam))
                 .rounding(Rounding::same(8.0))
@@ -521,6 +552,7 @@ fn render_explore_topbar(
                         let edit_w = (search_w - if has_clear { 46.0 } else { 26.0 }).max(80.0);
                         let edit_resp = ui.add(
                             TextEdit::singleline(&mut state.explore_search_input)
+                                .id(input_id)
                                 .hint_text(
                                     RichText::new("Search tracks, albums, artists...")
                                         .size(12.5)
@@ -531,6 +563,9 @@ fn render_explore_topbar(
                                 .font(FontId::proportional(12.5))
                                 .text_color(palette.text_primary),
                         );
+                        if edit_resp.gained_focus() || edit_resp.clicked() || edit_resp.changed() {
+                            state.search.open = true;
+                        }
 
                         if has_clear {
                             let (clr_r, clr_resp) =
@@ -551,20 +586,16 @@ fn render_explore_topbar(
                             );
                             if clr_resp.clicked() {
                                 state.explore_search_input.clear();
+                                state.search.open = true;
+                                edit_resp.request_focus();
                             }
                         }
 
-                        let enter_hit = (edit_resp.has_focus() || edit_resp.lost_focus())
+                        enter_hit = (edit_resp.has_focus() || edit_resp.lost_focus())
                             && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        if enter_hit && !state.explore_search_input.trim().is_empty() {
-                            let q = state.explore_search_input.trim().to_string();
-                            state.active_tab = ExploreTab::Search;
-                            state.drilldown = None;
-                            state.status_msg = None;
-                            stream_controller.search_deezer(&q);
-                        }
                     });
                 });
+            search_anchor = Some(search_frame.response.rect);
 
             // Right: Minimal underlined text tabs (Explore | Search | Import URL)
             ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
@@ -634,8 +665,602 @@ fn render_explore_topbar(
             render_status_banner(ui, msg, is_err, theme);
         }
     });
+
+    if let Some(anchor) = search_anchor {
+        let keys = ExploreSearchKeys { down: nav_down, up: nav_up, enter: enter_hit };
+        let submit = render_explore_search_popover(
+            ui.ctx(),
+            viewport,
+            anchor,
+            palette,
+            &mut state.search,
+            &state.explore_search_input,
+            keys,
+            stream_controller,
+            art_manager,
+        );
+        if let Some(q) = submit.filter(|q| !q.trim().is_empty()) {
+            state.explore_search_input = q.trim().to_string();
+            state.active_tab = ExploreTab::Search;
+            state.drilldown = None;
+            state.status_msg = None;
+            stream_controller.search_deezer(state.explore_search_input.trim());
+        }
+    }
 }
 
+// ---------------------------------------------------------------------------
+// Explore search dropdown (recent searches + debounced live Deezer suggestions)
+// ---------------------------------------------------------------------------
+
+pub const EXPLORE_SEARCH_INPUT_ID: &str = "eclipse_explore_search_input";
+const EXPLORE_POPOVER_RECT_ID: &str = "eclipse_explore_search_popover_rect";
+const EXPLORE_SUGGEST_DEBOUNCE_MS: u64 = 280;
+
+/// Work the dropdown hands back to `EclipseApp` (database writes and playback live there).
+#[derive(Debug, Clone)]
+pub enum ExploreSearchAction {
+    PlayTrack(StreamTrack),
+    OpenAlbum(DeezerAlbumSummary),
+    OpenArtist(DeezerArtistSummary),
+    Replay(RecentSearchRecord),
+    QueueNext(StreamTrack),
+    RemoveRecent(i64),
+    ClearRecents,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ExploreSearchState {
+    pub open: bool,
+    pub selected_row: Option<usize>,
+    pub recents: Vec<RecentSearchRecord>,
+    pub recents_loaded: bool,
+    pub recents_dirty: bool,
+    pub action: Option<ExploreSearchAction>,
+    last_query: String,
+    last_edit_at: Option<Instant>,
+    last_dispatched: String,
+}
+
+impl ExploreSearchState {
+    /// Load persisted Explore (Deezer) history from SQLite.
+    pub fn reload_recents(&mut self, db: &Database) {
+        let mut list = db.list_recent_searches(40).unwrap_or_default();
+        list.retain(|r| r.source == "deezer");
+        list.truncate(12);
+        self.recents = list;
+        self.recents_loaded = true;
+        self.recents_dirty = false;
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SuggestKind {
+    Artist,
+    Album,
+    Playlist,
+    Song,
+}
+
+#[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
+enum SuggestRow {
+    Completion(String),
+    Hit {
+        kind: SuggestKind,
+        title: String,
+        subtitle: String,
+        cover: Option<String>,
+        action: ExploreSearchAction,
+        queue: Option<StreamTrack>,
+    },
+    Recent(RecentSearchRecord),
+}
+
+/// Split `candidate` into `(typed_prefix, completion_tail)` on UTF-8 scalar boundaries.
+pub fn format_query_completion(query: &str, candidate: &str) -> (String, String) {
+    let q = query.trim();
+    let cand = candidate.trim();
+    if !q.is_empty() && cand.to_lowercase().starts_with(&q.to_lowercase()) {
+        let n = q.chars().count();
+        (cand.chars().take(n).collect(), cand.chars().skip(n).collect())
+    } else {
+        (q.to_string(), String::new())
+    }
+}
+
+/// Live Deezer suggestions for `query`, keeping the query-completion row visible while loading.
+fn explore_suggest_rows(query: &str, bundle: Option<&DeezerSearchBundle>) -> Vec<SuggestRow> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let Some(b) = bundle.filter(|b| b.query.eq_ignore_ascii_case(q)) else {
+        return vec![SuggestRow::Completion(q.to_string())];
+    };
+    let mut hits: Vec<SuggestRow> = Vec::new();
+    for t in b.tracks.iter().take(4) {
+        hits.push(SuggestRow::Hit {
+            kind: SuggestKind::Song,
+            title: t.display_title().to_string(),
+            subtitle: format!("Song · {}", t.display_artist()),
+            cover: t.art_url.clone(),
+            action: ExploreSearchAction::PlayTrack(t.clone()),
+            queue: Some(t.clone()),
+        });
+    }
+    for a in b.albums.iter().take(2) {
+        hits.push(SuggestRow::Hit {
+            kind: SuggestKind::Album,
+            title: a.title.clone(),
+            subtitle: format!("Album · {}", a.artist),
+            cover: a.cover_url.clone(),
+            action: ExploreSearchAction::OpenAlbum(a.clone()),
+            queue: None,
+        });
+    }
+    for a in b.artists.iter().take(2) {
+        hits.push(SuggestRow::Hit {
+            kind: SuggestKind::Artist,
+            title: a.name.clone(),
+            subtitle: "Artist".to_string(),
+            cover: a.picture_url.clone(),
+            action: ExploreSearchAction::OpenArtist(a.clone()),
+            queue: None,
+        });
+    }
+    let q_lower = q.to_lowercase();
+    let completion = hits
+        .iter()
+        .find_map(|r| match r {
+            SuggestRow::Hit { title, .. } if title.to_lowercase().starts_with(&q_lower) => {
+                Some(title.clone())
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| q.to_string());
+    let mut rows = vec![SuggestRow::Completion(completion)];
+    rows.extend(hits);
+    rows
+}
+
+fn paint_suggest_thumb(
+    ui: &mut Ui,
+    rect: Rect,
+    kind: SuggestKind,
+    cover: Option<&str>,
+    hovered: bool,
+    art_manager: &mut AlbumArtManager,
+    palette: &BentoPalette,
+) {
+    let rounding = if kind == SuggestKind::Artist {
+        Rounding::same(rect.width() * 0.5)
+    } else {
+        Rounding::same(6.0)
+    };
+    let icon = match kind {
+        SuggestKind::Artist => Icon::Mic,
+        SuggestKind::Album => Icon::Disc,
+        SuggestKind::Playlist => Icon::Playlist,
+        SuggestKind::Song => Icon::Music,
+    };
+    ui.painter().rect_filled(rect, rounding, palette.bg_card_hover);
+    paint_cover_art_cropped(ui, rect, cover, art_manager, false, icon, rounding, palette);
+    if hovered {
+        ui.painter()
+            .rect_filled(rect, rounding, Color32::from_rgba_unmultiplied(0, 0, 0, 130));
+        let play = Rect::from_center_size(pos2(rect.center().x + 1.0, rect.center().y), vec2(15.0, 15.0));
+        paint_icon(ui.painter(), Icon::Play, play, contrast_text_for(palette.bg_sidebar));
+    }
+}
+
+struct ExploreSearchKeys {
+    down: bool,
+    up: bool,
+    enter: bool,
+}
+
+/// Floating dropdown anchored under the Explore search box. Returns `Some(query)` when the user
+/// asked for the full search (Enter or the completion row).
+#[allow(clippy::too_many_arguments)]
+fn render_explore_search_popover(
+    ctx: &egui::Context,
+    viewport: Rect,
+    anchor: Rect,
+    palette: &BentoPalette,
+    st: &mut ExploreSearchState,
+    query: &str,
+    keys: ExploreSearchKeys,
+    stream_controller: &mut StreamController,
+    art_manager: &mut AlbumArtManager,
+) -> Option<String> {
+    let input_id = egui::Id::new(EXPLORE_SEARCH_INPUT_ID);
+    let rect_id = egui::Id::new(EXPLORE_POPOVER_RECT_ID);
+    let q = query.trim().to_string();
+
+    if query != st.last_query {
+        st.last_query = query.to_string();
+        st.selected_row = None;
+        st.last_edit_at = Some(Instant::now());
+        if q.is_empty() {
+            stream_controller.clear_explore_suggest();
+            st.last_dispatched.clear();
+        }
+    }
+    if !st.open {
+        return (keys.enter && !q.is_empty()).then_some(q);
+    }
+
+    if cfg!(not(test)) && q.chars().count() >= 2 && q != st.last_dispatched {
+        let wait = Duration::from_millis(EXPLORE_SUGGEST_DEBOUNCE_MS);
+        let elapsed = st.last_edit_at.map_or(wait, |t| t.elapsed());
+        if elapsed >= wait {
+            st.last_dispatched = q.clone();
+            stream_controller.suggest_explore_deezer(&q);
+        } else {
+            ctx.request_repaint_after(wait - elapsed);
+        }
+    }
+
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        st.open = false;
+        st.selected_row = None;
+        ctx.memory_mut(|m| m.surrender_focus(input_id));
+        return None;
+    }
+    let last_pop: Option<Rect> = ctx.data(|d| d.get_temp(rect_id));
+    let clicked_outside = ctx.input(|i| {
+        i.pointer.primary_pressed()
+            && i.pointer.interact_pos().is_some_and(|p| {
+                !anchor.expand(2.0).contains(p) && !last_pop.is_some_and(|r| r.contains(p))
+            })
+    });
+    if clicked_outside {
+        st.open = false;
+        st.selected_row = None;
+        return None;
+    }
+
+    let rows: Vec<SuggestRow> = if q.is_empty() {
+        st.recents.iter().cloned().map(SuggestRow::Recent).collect()
+    } else {
+        explore_suggest_rows(&q, stream_controller.deezer.explore_suggest.as_ref())
+    };
+    let n = rows.len();
+    if n == 0 {
+        st.selected_row = None;
+    } else if keys.down {
+        st.selected_row = Some(st.selected_row.map_or(0, |i| (i + 1) % n));
+    } else if keys.up {
+        st.selected_row = match st.selected_row {
+            None | Some(0) => None,
+            Some(i) => Some(i - 1),
+        };
+    }
+
+    if keys.enter {
+        st.open = false;
+        let picked = st.selected_row.take().and_then(|i| rows.get(i).cloned());
+        match picked {
+            Some(SuggestRow::Completion(text)) => return Some(text),
+            Some(SuggestRow::Hit { action, .. }) => st.action = Some(action),
+            Some(SuggestRow::Recent(rec)) => st.action = Some(ExploreSearchAction::Replay(rec)),
+            None if !q.is_empty() => return Some(q),
+            None => {}
+        }
+        return None;
+    }
+
+    let pop_w = anchor
+        .width()
+        .clamp(420.0, 540.0)
+        .min((viewport.width() - 24.0).max(260.0));
+    let pop_x = anchor
+        .min
+        .x
+        .min(viewport.max.x - pop_w - 12.0)
+        .max(viewport.min.x + 12.0);
+    let popup_top_y = anchor.max.y + 6.0;
+    let pos = pos2(pop_x, popup_top_y);
+    let screen_rect = ctx.screen_rect();
+    let max_popup_h = (screen_rect.bottom() - popup_top_y - 16.0).clamp(160.0, 420.0);
+    let header_h = if q.is_empty() { 30.0 } else { 0.0 };
+    let max_list_h = (max_popup_h - 20.0 - header_h).max(110.0);
+    let desired_list_h = rows.iter().fold(0.0_f32, |acc, r| {
+        let h = match r {
+            SuggestRow::Completion(_) => 38.0,
+            SuggestRow::Hit { .. } | SuggestRow::Recent(_) => 52.0,
+        };
+        if acc == 0.0 {
+            h
+        } else {
+            acc + 2.0 + h
+        }
+    });
+    let inner_w = pop_w - 20.0;
+    let completion_pair = rows.first().and_then(|r| match r {
+        SuggestRow::Completion(c) => Some(format_query_completion(&q, c)),
+        _ => None,
+    });
+
+    let mut submit: Option<String> = None;
+    let area = egui::Area::new(egui::Id::new("eclipse_explore_search_popover"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(pos)
+        .constrain_to(screen_rect)
+        .show(ctx, |ui| {
+            egui::Frame::none()
+                .fill(palette.bg_card)
+                .stroke(Stroke::new(1.0_f32, palette.seam))
+                .rounding(Rounding::same(12.0))
+                .inner_margin(egui::Margin::same(10.0))
+                .show(ui, |ui| {
+                    ui.set_width(inner_w);
+                    if q.is_empty() {
+                        ui.horizontal(|ui| {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new("Recent searches")
+                                    .size(12.5)
+                                    .color(palette.text_secondary)
+                                    .strong(),
+                            );
+                            if !rows.is_empty() {
+                                ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                                    let clear = ui.add(
+                                        egui::Button::new(
+                                            RichText::new("Clear").size(11.5).color(palette.text_muted),
+                                        )
+                                        .fill(Color32::TRANSPARENT)
+                                        .stroke(Stroke::NONE),
+                                    );
+                                    if clear.hovered() {
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                    if clear.clicked() {
+                                        st.action = Some(ExploreSearchAction::ClearRecents);
+                                    }
+                                });
+                            }
+                        });
+                        ui.add_space(6.0);
+                        if rows.is_empty() {
+                            ui.label(
+                                RichText::new("Search tracks, albums, or artists.")
+                                    .size(12.0)
+                                    .color(palette.text_muted),
+                            );
+                            return;
+                        }
+                    }
+                    let mut render_rows = |ui: &mut Ui| {
+                        ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+                        for (idx, row) in rows.iter().enumerate() {
+                                let kbd = st.selected_row == Some(idx);
+                                match row {
+                                    SuggestRow::Completion(text) => {
+                                        let (r, resp) =
+                                            ui.allocate_exact_size(vec2(inner_w, 38.0), Sense::click());
+                                        if resp.hovered() {
+                                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        }
+                                        if resp.hovered() || kbd {
+                                            ui.painter().rect_filled(
+                                                r,
+                                                Rounding::same(8.0),
+                                                palette.bg_card_hover,
+                                            );
+                                        }
+                                        let ic = Rect::from_center_size(
+                                            pos2(r.min.x + 20.0, r.center().y),
+                                            vec2(14.0, 14.0),
+                                        );
+                                        paint_icon(ui.painter(), Icon::Search, ic, palette.accent);
+                                        let (pre, tail) = completion_pair
+                                            .clone()
+                                            .unwrap_or_else(|| (text.clone(), String::new()));
+                                        let tr = Rect::from_min_max(
+                                            pos2(r.min.x + 40.0, r.min.y),
+                                            pos2(r.max.x - 10.0, r.max.y),
+                                        );
+                                        overlay_ui(
+                                            ui,
+                                            tr,
+                                            Layout::left_to_right(egui::Align::Center),
+                                            |tui| {
+                                                tui.spacing_mut().item_spacing.x = 0.0;
+                                                tui.label(
+                                                    RichText::new(pre)
+                                                        .size(13.0)
+                                                        .color(palette.text_primary)
+                                                        .strong(),
+                                                );
+                                                if !tail.is_empty() {
+                                                    tui.label(
+                                                        RichText::new(tail)
+                                                            .size(13.0)
+                                                            .color(palette.text_muted),
+                                                    );
+                                                }
+                                            },
+                                        );
+                                        if resp.clicked() {
+                                            st.open = false;
+                                            st.selected_row = None;
+                                            submit = Some(text.clone());
+                                        }
+                                    }
+                                    SuggestRow::Hit { kind, title, subtitle, cover, action, queue } => {
+                                        let (r, resp) =
+                                            ui.allocate_exact_size(vec2(inner_w, 52.0), Sense::click());
+                                        let btn = Rect::from_center_size(
+                                            pos2(r.max.x - 18.0, r.center().y),
+                                            vec2(24.0, 24.0),
+                                        );
+                                        let btn_hover = queue.is_some()
+                                            && ui.input(|i| i.pointer.hover_pos().is_some_and(|p| btn.contains(p)));
+                                        let hot = (resp.hovered() && !btn_hover) || kbd;
+                                        if resp.hovered() {
+                                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        }
+                                        if hot || btn_hover {
+                                            ui.painter().rect_filled(
+                                                r,
+                                                Rounding::same(8.0),
+                                                palette.bg_card_hover,
+                                            );
+                                        }
+                                        let thumb = Rect::from_min_size(
+                                            pos2(r.min.x + 8.0, r.center().y - 20.0),
+                                            egui::Vec2::splat(40.0),
+                                        );
+                                        paint_suggest_thumb(ui, thumb, *kind, cover.as_deref(), hot, art_manager, palette);
+                                        let right = if queue.is_some() { 38.0 } else { 10.0 };
+                                        suggest_text_block(
+                                            ui,
+                                            Rect::from_min_max(
+                                                pos2(thumb.max.x + 10.0, r.min.y + 6.0),
+                                                pos2(r.max.x - right, r.max.y - 6.0),
+                                            ),
+                                            title,
+                                            subtitle,
+                                            palette,
+                                        );
+                                        let mut plus_clicked = false;
+                                        if let Some(trk) = queue {
+                                            let pr = ui.interact(
+                                                btn,
+                                                ui.id().with(("explore_suggest_plus", idx)),
+                                                Sense::click(),
+                                            );
+                                            if pr.hovered() {
+                                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                                ui.painter().circle_filled(btn.center(), 12.0, palette.accent_soft);
+                                            } else if hot {
+                                                ui.painter().circle_filled(btn.center(), 12.0, palette.bg_sidebar);
+                                            }
+                                            let fg = if pr.hovered() {
+                                                readable_accent_fg(palette.accent, palette.bg_card_hover)
+                                            } else {
+                                                palette.text_muted
+                                            };
+                                            paint_icon(
+                                                ui.painter(),
+                                                Icon::Plus,
+                                                Rect::from_center_size(btn.center(), vec2(12.0, 12.0)),
+                                                fg,
+                                            );
+                                            if pr.on_hover_text("Play next in queue").clicked() {
+                                                plus_clicked = true;
+                                                st.action = Some(ExploreSearchAction::QueueNext(trk.clone()));
+                                            }
+                                        }
+                                        if resp.clicked() && !plus_clicked {
+                                            st.action = Some(action.clone());
+                                            st.open = false;
+                                        }
+                                    }
+                                    SuggestRow::Recent(rec) => {
+                                        let kind = match rec.kind.as_str() {
+                                            "artist" => SuggestKind::Artist,
+                                            "album" => SuggestKind::Album,
+                                            "playlist" => SuggestKind::Playlist,
+                                            _ => SuggestKind::Song,
+                                        };
+                                        let (r, resp) =
+                                            ui.allocate_exact_size(vec2(inner_w, 52.0), Sense::click());
+                                        let rm = Rect::from_center_size(
+                                            pos2(r.max.x - 18.0, r.center().y),
+                                            vec2(22.0, 22.0),
+                                        );
+                                        let rm_hover =
+                                            ui.input(|i| i.pointer.hover_pos().is_some_and(|p| rm.contains(p)));
+                                        let hot = (resp.hovered() && !rm_hover) || kbd;
+                                        if resp.hovered() {
+                                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        }
+                                        if hot || rm_hover {
+                                            ui.painter().rect_filled(
+                                                r,
+                                                Rounding::same(8.0),
+                                                palette.bg_card_hover,
+                                            );
+                                        }
+                                        let thumb = Rect::from_min_size(
+                                            pos2(r.min.x + 8.0, r.center().y - 20.0),
+                                            egui::Vec2::splat(40.0),
+                                        );
+                                        paint_suggest_thumb(ui, thumb, kind, rec.cover_ref.as_deref(), hot, art_manager, palette);
+                                        suggest_text_block(
+                                            ui,
+                                            Rect::from_min_max(
+                                                pos2(thumb.max.x + 10.0, r.min.y + 6.0),
+                                                pos2(r.max.x - 36.0, r.max.y - 6.0),
+                                            ),
+                                            &rec.title,
+                                            &rec.subtitle,
+                                            palette,
+                                        );
+                                        let rm_resp =
+                                            ui.interact(rm, ui.id().with(("explore_recent_rm", rec.id)), Sense::click());
+                                        if rm_resp.hovered() {
+                                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        }
+                                        if hot || rm_hover {
+                                            let fg = if rm_hover { palette.text_primary } else { palette.text_muted };
+                                            paint_icon(
+                                                ui.painter(),
+                                                Icon::Close,
+                                                Rect::from_center_size(rm.center(), vec2(11.0, 11.0)),
+                                                fg,
+                                            );
+                                        }
+                                        if rm_resp.clicked() {
+                                            st.action = Some(ExploreSearchAction::RemoveRecent(rec.id));
+                                        } else if resp.clicked() {
+                                            st.action = Some(ExploreSearchAction::Replay(rec.clone()));
+                                            st.open = false;
+                                        }
+                                    }
+                                }
+                            }
+                        };
+                    if desired_list_h > max_list_h {
+                        ScrollArea::vertical()
+                            .id_salt("eclipse_explore_search_scroll")
+                            .max_height(max_list_h)
+                            .min_scrolled_height(max_list_h)
+                            .auto_shrink([false, false])
+                            .show(ui, render_rows);
+                    } else {
+                        render_rows(ui);
+                    }
+                });
+        });
+    ctx.data_mut(|d| d.insert_temp(rect_id, area.response.rect));
+    submit
+}
+
+fn suggest_text_block(ui: &mut Ui, rect: Rect, title: &str, subtitle: &str, palette: &BentoPalette) {
+    overlay_ui(
+        ui,
+        rect,
+        Layout::top_down(egui::Align::Min),
+        |tui| {
+            tui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+            tui.add(
+                egui::Label::new(
+                    RichText::new(title).size(13.0).color(palette.text_primary).strong(),
+                )
+                .truncate(),
+            );
+            tui.add(
+                egui::Label::new(RichText::new(subtitle).size(11.5).color(palette.text_muted))
+                    .truncate(),
+            );
+        },
+    );
+}
 #[allow(clippy::too_many_arguments)]
 fn render_charts_tab(
     ui: &mut Ui,
@@ -1105,10 +1730,76 @@ fn render_top_albums_shelf(
     );
 }
 
+fn format_album_discog_subtitle(alb: &DeezerAlbumSummary) -> String {
+    let year = alb
+        .release_date
+        .as_deref()
+        .and_then(|d| d.split('-').next())
+        .map(str::trim)
+        .filter(|y| y.len() == 4);
+    let kind = alb.record_type.as_deref().and_then(|rt| {
+        let lower = rt.trim().to_lowercase();
+        match lower.as_str() {
+            "" => None,
+            "album" => Some("Album".to_string()),
+            "ep" => Some("EP".to_string()),
+            "single" => Some("Single".to_string()),
+            "compile" | "compilation" => Some("Compilation".to_string()),
+            other => {
+                let mut chars = other.chars();
+                chars.next().map(|c| c.to_uppercase().collect::<String>() + chars.as_str())
+            }
+        }
+    });
+    match (year, kind) {
+        (Some(y), Some(k)) => format!("{y} · {k}"),
+        (Some(y), None) => y.to_string(),
+        (None, Some(k)) => k,
+        (None, None) => {
+            if let Some(n) = alb.track_count {
+                if n == 1 {
+                    "1 track".to_string()
+                } else {
+                    format!("{n} tracks")
+                }
+            } else if !alb.artist.trim().is_empty() {
+                alb.artist.clone()
+            } else {
+                "Release".to_string()
+            }
+        }
+    }
+}
+
 fn render_frameless_album_tile(
     ui: &mut Ui,
     alb: &DeezerAlbumSummary,
     card_size: f32,
+    palette: &BentoPalette,
+    art_manager: &mut AlbumArtManager,
+    state: &mut StreamsViewState,
+    stream_controller: &mut StreamController,
+) {
+    render_frameless_album_tile_with_meta(
+        ui,
+        alb,
+        card_size,
+        None,
+        None,
+        palette,
+        art_manager,
+        state,
+        stream_controller,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_frameless_album_tile_with_meta(
+    ui: &mut Ui,
+    alb: &DeezerAlbumSummary,
+    card_size: f32,
+    subtitle_override: Option<String>,
+    parent_artist_id: Option<u64>,
     palette: &BentoPalette,
     art_manager: &mut AlbumArtManager,
     state: &mut StreamsViewState,
@@ -1119,11 +1810,12 @@ fn render_frameless_album_tile(
     } else {
         &alb.title
     };
-    let artist = if alb.artist.trim().is_empty() {
+    let default_artist = if alb.artist.trim().is_empty() {
         "Unknown Artist"
     } else {
         &alb.artist
     };
+    let subtitle_text = subtitle_override.unwrap_or_else(|| default_artist.to_string());
 
     let tile_h = card_size + 46.0;
     ui.allocate_ui_with_layout(
@@ -1185,7 +1877,9 @@ fn render_frameless_album_tile(
                     );
                     ui.add(
                         egui::Label::new(
-                            RichText::new(artist).size(12.0).color(palette.text_muted),
+                            RichText::new(&subtitle_text)
+                                .size(12.0)
+                                .color(palette.text_muted),
                         )
                         .truncate(),
                     );
@@ -1193,9 +1887,10 @@ fn render_frameless_album_tile(
             );
 
             if resp
-                .on_hover_text(format!("{title} — {artist}"))
+                .on_hover_text(format!("{title} — {subtitle_text}"))
                 .clicked()
             {
+                state.parent_artist_id = parent_artist_id;
                 state.drilldown = Some(ExploreDrilldown::Album(alb.id));
                 stream_controller.load_deezer_album(alb.id);
             }
@@ -1270,6 +1965,14 @@ fn render_top_tracks_column(
                                 0,
                             );
                         }
+                        render_batch_download_action_inner(
+                            ui,
+                            &bundle.tracks,
+                            &state.download_index,
+                            stream_controller,
+                            palette,
+                            true,
+                        );
                     });
                 }
             });
@@ -1900,6 +2603,21 @@ fn render_drilldown_view(
 ) {
     ui.horizontal(|ui| {
         if ghost_pill_button(ui, "Back", Some(Icon::ChevronLeft), palette).clicked() {
+            if matches!(drilldown, ExploreDrilldown::Album(_)) {
+                if let Some(artist_id) = state.parent_artist_id.take() {
+                    state.drilldown = Some(ExploreDrilldown::Artist(artist_id));
+                    if stream_controller
+                        .deezer
+                        .artist_detail
+                        .as_ref()
+                        .is_none_or(|d| d.artist.id != artist_id)
+                    {
+                        stream_controller.load_deezer_artist(artist_id);
+                    }
+                    return;
+                }
+            }
+            state.parent_artist_id = None;
             state.drilldown = None;
         }
     });
@@ -2096,7 +2814,13 @@ fn render_collection_detail_view(
                         stream_controller
                             .save_imported_playlist(title_text.to_string(), tracks.to_vec());
                     }
-                    render_batch_download_action(ui, tracks, stream_controller, palette);
+                    render_batch_download_action(
+                        ui,
+                        tracks,
+                        &state.download_index,
+                        stream_controller,
+                        palette,
+                    );
                 });
             });
         });
@@ -2213,6 +2937,93 @@ fn render_playlist_detail(
     );
 }
 
+fn format_loaded_count_label(loaded: usize, total: Option<u32>, noun: &str) -> String {
+    match total {
+        Some(tot) if (tot as usize) > loaded => format!("{loaded} of {tot} {noun}"),
+        _ => format!("{loaded} {noun}"),
+    }
+}
+
+fn render_pagination_footer_button(
+    ui: &mut Ui,
+    loading: bool,
+    idle_label: &str,
+    palette: &BentoPalette,
+) -> bool {
+    let mut clicked = false;
+    ui.add_space(6.0);
+    ui.vertical_centered(|ui| {
+        if loading {
+            let galley = ui.painter().layout_no_wrap(
+                "Loading...".to_string(),
+                FontId::proportional(12.5),
+                palette.text_muted,
+            );
+            let desired = vec2(galley.size().x + 30.0, 31.0);
+            let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
+            ui.painter()
+                .rect_filled(rect, Rounding::same(15.5), palette.bg_card);
+            ui.painter().rect_stroke(
+                rect,
+                Rounding::same(15.5),
+                Stroke::new(1.0_f32, palette.seam),
+            );
+            ui.painter().galley(
+                pos2(rect.min.x + 15.0, rect.center().y - galley.size().y * 0.5),
+                galley,
+                palette.text_muted,
+            );
+        } else if ghost_pill_button(ui, idle_label, Some(Icon::ChevronDown), palette).clicked() {
+            clicked = true;
+        }
+    });
+    clicked
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_artist_albums_grid(
+    ui: &mut Ui,
+    artist_id: u64,
+    albums: &[DeezerAlbumSummary],
+    palette: &BentoPalette,
+    art_manager: &mut AlbumArtManager,
+    state: &mut StreamsViewState,
+    stream_controller: &mut StreamController,
+) {
+    let clip_avail = if ui.clip_rect().max.x.is_finite() {
+        (ui.clip_rect().max.x - ui.cursor().min.x - 10.0).max(160.0)
+    } else {
+        ui.available_width()
+    };
+    let avail_w = ui.available_width().min(clip_avail).max(160.0);
+    let spacing = 16.0_f32;
+    let card_w = 148.0_f32.min(avail_w);
+    let cols = ((avail_w + spacing) / (card_w + spacing))
+        .floor()
+        .max(1.0) as usize;
+
+    for chunk in albums.chunks(cols) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = vec2(spacing, 16.0);
+            for alb in chunk {
+                let subtitle = format_album_discog_subtitle(alb);
+                render_frameless_album_tile_with_meta(
+                    ui,
+                    alb,
+                    card_w,
+                    Some(subtitle),
+                    Some(artist_id),
+                    palette,
+                    art_manager,
+                    state,
+                    stream_controller,
+                );
+            }
+        });
+        ui.add_space(4.0);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_artist_detail(
     ui: &mut Ui,
@@ -2232,6 +3043,14 @@ fn render_artist_detail(
         &detail.artist.name
     };
 
+    let avail_w = if ui.clip_rect().max.x.is_finite() {
+        ui.available_width()
+            .min((ui.clip_rect().max.x - ui.cursor().min.x - 10.0).max(240.0))
+            .max(240.0)
+    } else {
+        ui.available_width().max(240.0)
+    };
+
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing = vec2(0.0, 14.0);
 
@@ -2249,103 +3068,219 @@ fn render_artist_detail(
             );
             ui.add_space(16.0);
 
-            ui.vertical(|meta| {
-                meta.spacing_mut().item_spacing = vec2(0.0, 4.0);
-                meta.label(
-                    RichText::new("ARTIST · TOP TRACKS")
-                        .size(10.5)
-                        .color(palette.text_muted)
-                        .strong(),
-                );
-                meta.add(
-                    egui::Label::new(
-                        RichText::new(artist_name)
-                            .size(24.0)
-                            .color(palette.text_primary)
+            let meta_w = (avail_w - 112.0 - 16.0).max(160.0);
+            ui.allocate_ui_with_layout(
+                vec2(meta_w, 0.0),
+                Layout::top_down(egui::Align::Min),
+                |meta| {
+                    meta.spacing_mut().item_spacing = vec2(0.0, 4.0);
+                    meta.label(
+                        RichText::new("ARTIST")
+                            .size(10.5)
+                            .color(palette.text_muted)
                             .strong(),
-                    )
-                    .truncate(),
-                )
-                .on_hover_text(artist_name);
-
-                let subtitle = match detail.artist.nb_fan {
-                    Some(fans) => {
-                        format!("{} · {} tracks", format_fan_count(fans), detail.top_tracks.len())
-                    }
-                    None => format!("{} tracks", detail.top_tracks.len()),
-                };
-                meta.label(
-                    RichText::new(subtitle)
-                        .size(13.0)
-                        .color(palette.text_secondary),
-                );
-
-                meta.add_space(8.0);
-                meta.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-                    if accent_pill_button(ui, "Play All", Some(Icon::Play), palette).clicked()
-                        && !detail.top_tracks.is_empty()
-                    {
-                        play_deezer_queue_and_prefetch(
-                            player,
-                            stream_controller,
-                            context.clone(),
-                            &detail.top_tracks,
-                            0,
-                        );
-                    }
-                    if ghost_pill_button(ui, "Shuffle", Some(Icon::Shuffle), palette).clicked()
-                        && !detail.top_tracks.is_empty()
-                    {
-                        player.set_shuffle(true);
-                        play_deezer_queue_and_prefetch(
-                            player,
-                            stream_controller,
-                            context.clone(),
-                            &detail.top_tracks,
-                            0,
-                        );
-                    }
-                    if ghost_pill_button(ui, "Save Playlist", Some(Icon::Playlist), palette)
-                        .clicked()
-                        && !detail.top_tracks.is_empty()
-                    {
-                        stream_controller.save_imported_playlist(
-                            format!("{artist_name} Top Tracks"),
-                            detail.top_tracks.clone(),
-                        );
-                    }
-                    render_batch_download_action(
-                        ui,
-                        &detail.top_tracks,
-                        stream_controller,
-                        palette,
                     );
-                });
-            });
+                    meta.add(
+                        egui::Label::new(
+                            RichText::new(artist_name)
+                                .size(24.0)
+                                .color(palette.text_primary)
+                                .strong(),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(artist_name);
+
+                    let count_label = format_loaded_count_label(
+                        detail.top_tracks.len(),
+                        detail.tracks_total,
+                        "tracks",
+                    );
+                    let subtitle = match detail.artist.nb_fan {
+                        Some(fans) => format!("{} · {count_label}", format_fan_count(fans)),
+                        None => count_label,
+                    };
+                    meta.label(
+                        RichText::new(subtitle)
+                            .size(13.0)
+                            .color(palette.text_secondary),
+                    );
+
+                    meta.add_space(8.0);
+                    meta.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                        if accent_pill_button(ui, "Play All", Some(Icon::Play), palette).clicked()
+                            && !detail.top_tracks.is_empty()
+                        {
+                            play_deezer_queue_and_prefetch(
+                                player,
+                                stream_controller,
+                                context.clone(),
+                                &detail.top_tracks,
+                                0,
+                            );
+                        }
+                        if ghost_pill_button(ui, "Shuffle", Some(Icon::Shuffle), palette).clicked()
+                            && !detail.top_tracks.is_empty()
+                        {
+                            player.set_shuffle(true);
+                            play_deezer_queue_and_prefetch(
+                                player,
+                                stream_controller,
+                                context.clone(),
+                                &detail.top_tracks,
+                                0,
+                            );
+                        }
+                        if ghost_pill_button(ui, "Save Playlist", Some(Icon::Playlist), palette)
+                            .clicked()
+                            && !detail.top_tracks.is_empty()
+                        {
+                            stream_controller.save_imported_playlist(
+                                format!("{artist_name} Top Tracks"),
+                                detail.top_tracks.clone(),
+                            );
+                        }
+                        render_batch_download_action(
+                            ui,
+                            &detail.top_tracks,
+                            &state.download_index,
+                            stream_controller,
+                            palette,
+                        );
+                    });
+                },
+            );
         });
 
-        if detail.top_tracks.is_empty() {
-            render_explore_empty(
-                ui,
-                palette,
-                "No top tracks found for this artist",
-                "Deezer returned an empty top tracklist for this artist.",
-                None,
+        // Segmented sub-bar: Top Tracks | Albums (N)
+        let albums_count = detail
+            .albums_total
+            .map(|t| t.max(detail.albums.len() as u32))
+            .unwrap_or(detail.albums.len() as u32);
+        let albums_label = format!("Albums ({albums_count})");
+        ui.vertical(|sub| {
+            sub.spacing_mut().item_spacing = vec2(0.0, 0.0);
+            sub.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = vec2(20.0, 0.0);
+                for (tab, label) in [
+                    (ArtistSubTab::TopTracks, "Top Tracks"),
+                    (ArtistSubTab::Albums, albums_label.as_str()),
+                ] {
+                    let is_active = state.artist_subtab == tab;
+                    let font = FontId::proportional(13.0);
+                    let probe = ui.painter().layout_no_wrap(
+                        label.to_string(),
+                        font.clone(),
+                        palette.text_primary,
+                    );
+                    let w = probe.size().x + 8.0;
+                    let (rect, resp) = ui.allocate_exact_size(vec2(w, 30.0), Sense::click());
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    let fg = if is_active {
+                        palette.text_primary
+                    } else if resp.hovered() {
+                        palette.text_secondary
+                    } else {
+                        palette.text_muted
+                    };
+                    let g = ui.painter().layout_no_wrap(label.to_string(), font, fg);
+                    ui.painter().galley(
+                        pos2(
+                            rect.center().x - g.size().x * 0.5,
+                            rect.center().y - g.size().y * 0.5 - 1.0,
+                        ),
+                        g,
+                        fg,
+                    );
+                    if is_active {
+                        let line_rect = Rect::from_min_max(
+                            pos2(rect.min.x + 2.0, rect.max.y - 2.0),
+                            pos2(rect.max.x - 2.0, rect.max.y),
+                        );
+                        ui.painter()
+                            .rect_filled(line_rect, Rounding::same(1.0), palette.accent);
+                    }
+                    if resp.clicked() {
+                        state.artist_subtab = tab;
+                    }
+                }
+            });
+            let (line_r, _) = sub.allocate_exact_size(vec2(avail_w, 1.0), Sense::hover());
+            sub.painter().line_segment(
+                [line_r.left_center(), line_r.right_center()],
+                Stroke::new(1.0_f32, palette.seam),
             );
-        } else {
-            render_stream_track_list(
-                ui,
-                &context,
-                &detail.top_tracks,
-                player,
-                stream_controller,
-                state,
-                theme,
-                palette,
-                art_manager,
-                playlists,
-            );
+        });
+
+        match state.artist_subtab {
+            ArtistSubTab::TopTracks => {
+                if detail.top_tracks.is_empty() {
+                    render_explore_empty(
+                        ui,
+                        palette,
+                        "No top tracks found for this artist",
+                        "Deezer returned an empty top tracklist for this artist.",
+                        None,
+                    );
+                } else {
+                    render_stream_track_list(
+                        ui,
+                        &context,
+                        &detail.top_tracks,
+                        player,
+                        stream_controller,
+                        state,
+                        theme,
+                        palette,
+                        art_manager,
+                        playlists,
+                    );
+                    if detail.tracks_next_index.is_some()
+                        && render_pagination_footer_button(
+                            ui,
+                            stream_controller.deezer.artist_loading_more_tracks,
+                            "Load more tracks",
+                            palette,
+                        )
+                    {
+                        stream_controller.load_more_artist_tracks();
+                    }
+                }
+            }
+            ArtistSubTab::Albums => {
+                if detail.albums.is_empty() {
+                    render_explore_empty(
+                        ui,
+                        palette,
+                        "No albums found for this artist",
+                        "Deezer returned an empty discography for this artist.",
+                        None,
+                    );
+                } else {
+                    render_artist_albums_grid(
+                        ui,
+                        detail.artist.id,
+                        &detail.albums,
+                        palette,
+                        art_manager,
+                        state,
+                        stream_controller,
+                    );
+                    if detail.albums_next_index.is_some()
+                        && render_pagination_footer_button(
+                            ui,
+                            stream_controller.deezer.artist_loading_more_albums,
+                            "Load more albums",
+                            palette,
+                        )
+                    {
+                        stream_controller.load_more_artist_albums();
+                    }
+                }
+            }
         }
     });
 }
@@ -2507,6 +3442,8 @@ fn render_artist_cards_section(
                             );
 
                             if resp.on_hover_text(name).clicked() {
+                                state.parent_artist_id = None;
+                                state.artist_subtab = ArtistSubTab::TopTracks;
                                 state.drilldown = Some(ExploreDrilldown::Artist(art.id));
                                 stream_controller.load_deezer_artist(art.id);
                             }
@@ -2532,10 +3469,15 @@ fn render_stream_track_list(
     art_manager: &mut AlbumArtManager,
     playlists: &[Playlist],
 ) {
-    let total_width = ui.available_width().max(240.0);
+    let clip_avail = if ui.clip_rect().max.x.is_finite() {
+        (ui.clip_rect().max.x - ui.cursor().min.x - 10.0).max(240.0)
+    } else {
+        ui.available_width()
+    };
+    let total_width = ui.available_width().min(clip_avail).max(240.0);
     let show_album = total_width >= 520.0;
     let col_num_w = 28.0;
-    let col_actions_w = 64.0;
+    let col_actions_w = 78.0;
     let col_time_w = 46.0;
     let fixed_w = col_num_w + col_actions_w + col_time_w + 18.0;
     let flex_w = (total_width - fixed_w).max(100.0);
@@ -2714,7 +3656,7 @@ fn render_stream_track_list(
         }
 
         // Right: Quiet hover-only Download / + Playlist buttons + tabular Duration
-        let x_time_end = row_rect.max.x - 4.0;
+        let x_time_end = row_rect.max.x - 6.0;
         let x_actions_start = (x_time_end - col_time_w - col_actions_w).max(text_start_x + 36.0);
         let actions_rect = Rect::from_min_max(
             pos2(x_actions_start, row_rect.min.y),
@@ -2759,6 +3701,7 @@ fn render_stream_track_list(
                 if render_track_download_cell(
                     aui,
                     track,
+                    &state.download_index,
                     stream_controller,
                     palette,
                     is_row_hovered,
@@ -2946,140 +3889,212 @@ fn attach_stream_track_context_menu(
                 }
             }
         });
-        if !track.is_available_locally() {
-            let fmt = stream_controller.selected_download_format.label();
-            if ui.button(format!("Download ({fmt})")).clicked() {
-                stream_controller.download_track(track.clone());
-                ui.close_menu();
+        let status = lookup_track_download_state(
+            track,
+            &state.download_index,
+            &stream_controller.download_jobs,
+        );
+        let fmt = stream_controller.selected_download_format.label();
+        match status {
+            StreamTrackStatus::Downloaded { .. } => {
+                if ui.button(format!("Re-download ({fmt})")).clicked() {
+                    stream_controller.download_track(track.clone());
+                    ui.close_menu();
+                }
+            }
+            StreamTrackStatus::InQueue => {
+                ui.add_enabled(false, egui::Button::new("Queued for download"));
+            }
+            StreamTrackStatus::NotDownloaded => {
+                if ui.button(format!("Download ({fmt})")).clicked() {
+                    stream_controller.download_track(track.clone());
+                    ui.close_menu();
+                }
             }
         }
     });
 }
 
+fn render_saved_status_pill(ui: &mut Ui, palette: &BentoPalette, label: &str, tooltip: &str) {
+    let icon_fg = Color32::from_rgb(74, 222, 128);
+    let text_fg = palette.text_secondary;
+    let galley = ui.painter().layout_no_wrap(
+        label.to_string(),
+        FontId::proportional(9.5),
+        text_fg,
+    );
+    let pad = vec2(5.5, 2.5);
+    let icon_w = 11.0;
+    let desired = vec2(
+        galley.size().x + icon_w + pad.x * 2.0 + 3.0,
+        galley.size().y.max(10.0) + pad.y * 2.0,
+    );
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::hover());
+    ui.painter().rect_filled(rect, Rounding::same(6.0), palette.bg_card);
+    ui.painter()
+        .rect_stroke(rect, Rounding::same(6.0), Stroke::new(1.0_f32, palette.seam));
+    let icon_rect = Rect::from_center_size(
+        pos2(rect.min.x + pad.x + icon_w * 0.5, rect.center().y),
+        vec2(9.5, 9.5),
+    );
+    paint_icon(ui.painter(), Icon::Check, icon_rect, icon_fg);
+    ui.painter().galley(
+        pos2(
+            rect.min.x + pad.x + icon_w + 3.0,
+            rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        text_fg,
+    );
+    let _ = resp.on_hover_text(tooltip);
+}
+
 fn render_batch_download_action(
     ui: &mut Ui,
     tracks: &[StreamTrack],
+    download_index: &LibraryDownloadIndex,
     stream_controller: &mut StreamController,
     palette: &BentoPalette,
+) {
+    render_batch_download_action_inner(ui, tracks, download_index, stream_controller, palette, false);
+}
+
+fn render_batch_download_action_inner(
+    ui: &mut Ui,
+    tracks: &[StreamTrack],
+    download_index: &LibraryDownloadIndex,
+    stream_controller: &mut StreamController,
+    palette: &BentoPalette,
+    compact: bool,
 ) {
     if tracks.is_empty() {
         return;
     }
-    let stream_tracks: Vec<StreamTrack> = tracks
-        .iter()
-        .filter(|t| !t.is_available_locally())
-        .cloned()
-        .collect();
 
-    if stream_tracks.is_empty() {
-        pill_badge(
-            ui,
-            "All Downloaded",
-            Color32::from_rgba_unmultiplied(30, 215, 96, 25),
-            Color32::from_rgb(30, 215, 96),
+    let part = partition_batch_download_tracks(tracks, download_index, &stream_controller.download_jobs);
+    let total = tracks.len();
+    let missing_count = part.missing.len();
+
+    if missing_count == 0 && part.in_queue_count == 0 {
+        let fg = palette.text_muted;
+        let galley = ui.painter().layout_no_wrap(
+            "All Saved".to_string(),
+            FontId::proportional(if compact { 11.5 } else { 12.5 }),
+            fg,
         );
-    } else {
-        let active_count = stream_tracks
-            .iter()
-            .filter(|t| {
-                let tid = if !t.id.is_empty() { &t.id } else { &t.uri };
-                stream_controller
-                    .download_jobs
-                    .iter()
-                    .any(|j| j.id == *tid && j.is_active())
-            })
-            .count();
-
-        if active_count > 0 {
-            let total_count = stream_tracks.len();
-            let completed_count = total_count.saturating_sub(active_count);
-            let label = format!("Downloading ({completed_count}/{total_count})...");
-            let _ = ghost_pill_button(ui, &label, Some(Icon::Download), palette);
-        } else {
-            let label = format!("Download All ({})", stream_tracks.len());
-            if ghost_pill_button(ui, &label, Some(Icon::Download), palette).clicked() {
-                stream_controller.download_tracks_batch(stream_tracks);
-            }
+        let height = if compact { 26.0 } else { 31.0 };
+        let width = galley.size().x + 36.0;
+        let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+        ui.painter()
+            .rect_filled(rect, Rounding::same(if compact { 6.0 } else { 15.5 }), palette.bg_card);
+        if !compact {
+            ui.painter().rect_stroke(
+                rect,
+                Rounding::same(15.5),
+                Stroke::new(1.0_f32, palette.seam),
+            );
         }
+        let icon_rect = Rect::from_center_size(
+            pos2(rect.min.x + 14.0, rect.center().y),
+            vec2(12.0, 12.0),
+        );
+        paint_icon(ui.painter(), Icon::Check, icon_rect, Color32::from_rgb(74, 222, 128));
+        ui.painter().galley(
+            pos2(rect.min.x + 24.0, rect.center().y - galley.size().y * 0.5),
+            galley,
+            fg,
+        );
+        let _ = resp.on_hover_text("All tracks in this list are already in your library");
+        return;
+    }
+
+    if missing_count == 0 && part.in_queue_count > 0 {
+        let completed_count = total.saturating_sub(part.in_queue_count);
+        let label = format!("Downloading ({completed_count}/{total})...");
+        if compact {
+            let _ = inline_action_button(ui, &label, Icon::Download, palette);
+        } else {
+            let _ = ghost_pill_button(ui, &label, Some(Icon::Download), palette);
+        }
+        return;
+    }
+
+    let label = if missing_count == total {
+        format!("Download All ({total})")
+    } else {
+        format!("Download Missing ({missing_count})")
+    };
+
+    let resp = if compact {
+        inline_action_button(ui, &label, Icon::Download, palette)
+    } else {
+        ghost_pill_button(ui, &label, Some(Icon::Download), palette)
+    };
+
+    let resp = if missing_count < total && part.already_downloaded_count > 0 {
+        resp.on_hover_text(format!("{} already in your library", part.already_downloaded_count))
+    } else if missing_count < total && part.in_queue_count > 0 {
+        resp.on_hover_text(format!("{} already queued", part.in_queue_count))
+    } else {
+        resp
+    };
+
+    if resp.clicked() {
+        stream_controller.download_tracks_batch(part.missing);
     }
 }
 
 fn render_track_download_cell(
     ui: &mut Ui,
     track: &StreamTrack,
+    download_index: &LibraryDownloadIndex,
     stream_controller: &mut StreamController,
     palette: &BentoPalette,
     is_row_hovered: bool,
 ) -> bool {
     let mut download_clicked = false;
-    let active_job = stream_controller
-        .download_jobs
-        .iter()
-        .find(|j| j.track.id == track.id || (!j.id.is_empty() && j.id == track.id))
-        .cloned();
+    let status = lookup_track_download_state(track, download_index, &stream_controller.download_jobs);
 
-    let is_locally_available = track.is_available_locally()
-        || active_job
-            .as_ref()
-            .map(|j| j.is_completed())
-            .unwrap_or(false);
-    let is_job_active = active_job
-        .as_ref()
-        .map(|j| j.is_active())
-        .unwrap_or(false);
-
-    if is_locally_available {
-        let fg = Color32::from_rgb(34, 197, 94);
-        let (r, _) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
-        paint_icon(
-            ui.painter(),
-            Icon::Download,
-            Rect::from_center_size(r.center(), vec2(12.0, 12.0)),
-            Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 170),
-        );
-    } else if is_job_active {
-        if let Some(ref job) = active_job {
+    match status {
+        StreamTrackStatus::InQueue => {
+            let active_job = stream_controller
+                .download_jobs
+                .iter()
+                .find(|j| j.is_active() && job_matches_stream_track(j, track));
+            let badge_text = match active_job.map(|j| &j.status) {
+                Some(DownloadStatus::Downloading(pct)) => format!("{:.0}%", pct * 100.0),
+                Some(DownloadStatus::Resolving) => "DL".to_string(),
+                Some(DownloadStatus::Tagging) => "TAG".to_string(),
+                _ => "QUEUED".to_string(),
+            };
             let accent_fg = readable_accent_fg(palette.accent, palette.bg_center);
-            match &job.status {
-                DownloadStatus::Downloading(pct) => {
-                    let p_text = format!("{:.0}%", pct * 100.0);
-                    pill_badge(ui, &p_text, palette.accent_soft, accent_fg);
+            pill_badge(ui, &badge_text, palette.accent_soft, accent_fg);
+        }
+        StreamTrackStatus::Downloaded { .. } => {
+            render_saved_status_pill(ui, palette, "SAVED", "Already in your library");
+        }
+        StreamTrackStatus::NotDownloaded => {
+            if is_row_hovered {
+                let (btn_rect, btn_resp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
+                let btn_color = if btn_resp.hovered() {
+                    palette.text_primary
+                } else {
+                    palette.text_muted
+                };
+                let icon_r = Rect::from_center_size(btn_rect.center(), vec2(12.0, 12.0));
+                paint_icon(ui.painter(), Icon::Download, icon_r, btn_color);
+
+                let current_fmt = stream_controller.selected_download_format.label();
+                let btn_resp = btn_resp.on_hover_text(format!("Download as {current_fmt}"));
+
+                if btn_resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
-                DownloadStatus::Resolving => {
-                    pill_badge(ui, job.format.label(), palette.accent_soft, accent_fg);
-                }
-                DownloadStatus::Tagging => {
-                    pill_badge(ui, "TAG", palette.accent_soft, accent_fg);
-                }
-                _ => {
-                    pill_badge(
-                        ui,
-                        job.format.label(),
-                        palette.bg_card,
-                        palette.text_secondary,
-                    );
+                if btn_resp.clicked() {
+                    download_clicked = true;
+                    stream_controller.download_track(track.clone());
                 }
             }
-        }
-    } else if is_row_hovered {
-        let (btn_rect, btn_resp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
-        let btn_color = if btn_resp.hovered() {
-            palette.text_primary
-        } else {
-            palette.text_muted
-        };
-        let icon_r = Rect::from_center_size(btn_rect.center(), vec2(12.0, 12.0));
-        paint_icon(ui.painter(), Icon::Download, icon_r, btn_color);
-
-        let current_fmt = stream_controller.selected_download_format.label();
-        let btn_resp = btn_resp.on_hover_text(format!("Download as {current_fmt}"));
-
-        if btn_resp.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-        if btn_resp.clicked() {
-            download_clicked = true;
-            stream_controller.download_track(track.clone());
         }
     }
 
@@ -3491,7 +4506,13 @@ fn render_imported_header(
                     stream_controller.match_library(import.tracks.clone());
                 }
 
-                render_batch_download_action(ui, &import.tracks, stream_controller, palette);
+                render_batch_download_action(
+                    ui,
+                    &import.tracks,
+                    &state.download_index,
+                    stream_controller,
+                    palette,
+                );
 
                 let current_format = stream_controller.selected_download_format;
                 let fmt_btn_text = format!("Format: {}", current_format.label());
@@ -3583,7 +4604,7 @@ fn render_imported_track_table(
 
     let col_num_w = 40.0;
     let col_added_w = 72.0;
-    let col_plays_w = 60.0;
+    let col_plays_w = 70.0;
     let col_time_w = 68.0;
     let gap = 10.0;
     let total_gaps = gap * 5.0;
@@ -3819,6 +4840,7 @@ fn render_imported_track_table(
                 download_clicked = render_track_download_cell(
                     plays_ui,
                     track,
+                    &state.download_index,
                     stream_controller,
                     palette,
                     is_row_hovered,
@@ -4151,6 +5173,168 @@ mod tests {
         assert!(state.drilldown.is_none());
     }
 
+    fn test_bundle(query: &str) -> DeezerSearchBundle {
+        DeezerSearchBundle {
+            query: query.to_string(),
+            tracks: vec![StreamTrack::new(
+                "1",
+                "Yoru ni Kakeru",
+                "YOASOBI",
+                "",
+                0.0,
+                None,
+                "1",
+                "deezer",
+            )],
+            albums: vec![DeezerAlbumSummary {
+                id: 5,
+                title: "The Book".into(),
+                artist: "YOASOBI".into(),
+                ..Default::default()
+            }],
+            artists: vec![DeezerArtistSummary {
+                id: 9,
+                name: "Yorushika".into(),
+                picture_url: None,
+                nb_fan: None,
+            }],
+        }
+    }
+
+    #[test]
+    fn test_explore_suggest_rows_and_unicode_completion() {
+        let rows = explore_suggest_rows("yoru", Some(&test_bundle("YORU")));
+        assert_eq!(rows.len(), 4);
+        assert!(matches!(&rows[0], SuggestRow::Completion(c) if c == "Yoru ni Kakeru"));
+        // A bundle for another query never leaks into the dropdown, but completion stays visible.
+        let mismatch = explore_suggest_rows("zzz", Some(&test_bundle("yoru")));
+        assert_eq!(mismatch.len(), 1);
+        assert!(matches!(&mismatch[0], SuggestRow::Completion(c) if c == "zzz"));
+
+        let pending = explore_suggest_rows("yoru", None);
+        assert_eq!(pending.len(), 1);
+        assert!(matches!(&pending[0], SuggestRow::Completion(c) if c == "yoru"));
+
+        assert!(explore_suggest_rows("   ", Some(&test_bundle("yoru"))).is_empty());
+
+        let (pre, tail) = format_query_completion("夜の", "夜の高速道路");
+        assert_eq!((pre.as_str(), tail.as_str()), ("夜の", "高速道路"));
+        let (p, t) = format_query_completion("Straße", "STRAßE");
+        assert_eq!(format!("{p}{t}"), "STRAßE");
+        assert_eq!(format_query_completion("xyz", "abc"), ("xyz".to_string(), String::new()));
+    }
+
+    #[test]
+    fn test_explore_recents_load_only_deezer_entries() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let db = Database::open_at(&dir.path().join("library.db")).expect("db");
+        db.upsert_recent_search("artist", "local-a", "Local", "Artist", None, "local").unwrap();
+        db.upsert_recent_search("artist", "9", "Yorushika", "Artist", None, "deezer").unwrap();
+        let mut st = ExploreSearchState::default();
+        st.reload_recents(&db);
+        assert!(st.recents_loaded && !st.recents_dirty);
+        assert_eq!(st.recents.len(), 1);
+        assert_eq!(st.recents[0].title, "Yorushika");
+    }
+
+    #[test]
+    fn test_explore_popover_renders_recents_and_live_rows_offline() {
+        let ctx = egui::Context::default();
+        let theme = Theme::from_name("Eclipse", None);
+        let palette = theme.bento_palette();
+        let mut ctrl = StreamController::new(vec![]);
+        let mut art = AlbumArtManager::new();
+        let mut st = ExploreSearchState {
+            open: true,
+            recents: vec![RecentSearchRecord {
+                id: 1,
+                kind: "artist".into(),
+                item_key: "9".into(),
+                title: "Yorushika".into(),
+                subtitle: "Artist".into(),
+                cover_ref: None,
+                source: "deezer".into(),
+                updated_at: 1,
+            }],
+            ..Default::default()
+        };
+        ctrl.deezer.explore_suggest = Some(test_bundle("yoru"));
+        let viewport = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 700.0));
+        let anchor = Rect::from_min_size(pos2(24.0, 60.0), vec2(400.0, 32.0));
+        let mut heights = Vec::new();
+        for query in ["", "yoru"] {
+            let input = egui::RawInput {
+                screen_rect: Some(viewport),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                let keys = ExploreSearchKeys { down: false, up: false, enter: false };
+                let submit = render_explore_search_popover(
+                    ctx, viewport, anchor, &palette, &mut st, query, keys, &mut ctrl, &mut art,
+                );
+                assert!(submit.is_none());
+            });
+            let pop_rect: Rect = ctx
+                .data(|d| d.get_temp(egui::Id::new(EXPLORE_POPOVER_RECT_ID)))
+                .expect("popover rect recorded");
+            heights.push(pop_rect.height());
+        }
+        assert!(
+            heights[1] >= 200.0 && heights[1] > heights[0],
+            "popover must expand for live results instead of staying stuck at 1-row height: {:?}",
+            heights
+        );
+        // Overflow path: 10 recents activates ScrollArea at full max_list_h without collapsing.
+        st.recents = (1..=10)
+            .map(|id| RecentSearchRecord {
+                id,
+                kind: "artist".into(),
+                item_key: id.to_string(),
+                title: format!("Artist {id}"),
+                subtitle: "Artist".into(),
+                cover_ref: None,
+                source: "deezer".into(),
+                updated_at: id,
+            })
+            .collect();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(viewport),
+                ..Default::default()
+            },
+            |ctx| {
+                let keys = ExploreSearchKeys { down: false, up: false, enter: false };
+                let submit = render_explore_search_popover(
+                    ctx, viewport, anchor, &palette, &mut st, "", keys, &mut ctrl, &mut art,
+                );
+                assert!(submit.is_none());
+            },
+        );
+        let overflow_rect: Rect = ctx
+            .data(|d| d.get_temp(egui::Id::new(EXPLORE_POPOVER_RECT_ID)))
+            .expect("overflow popover rect recorded");
+        assert!(
+            (360.0..=430.0).contains(&overflow_rect.height()),
+            "overflow popover must hold full max height rather than collapsing: {}",
+            overflow_rect.height()
+        );
+        // Enter on the typed query submits the full search and closes the dropdown.
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(viewport),
+                ..Default::default()
+            },
+            |ctx| {
+                let keys = ExploreSearchKeys { down: false, up: false, enter: true };
+                let submit = render_explore_search_popover(
+                    ctx, viewport, anchor, &palette, &mut st, "yoru", keys, &mut ctrl, &mut art,
+                );
+                assert_eq!(submit.as_deref(), Some("yoru"));
+            },
+        );
+        assert!(!st.open);
+    }
+
     #[test]
     fn test_render_spotify_view_smoke() {
         let ctx = egui::Context::default();
@@ -4478,6 +5662,7 @@ mod tests {
                                 artist: long_artist.to_string(),
                                 cover_url: None,
                                 track_count: Some(14),
+                                ..Default::default()
                             }],
                             artists: vec![DeezerArtistSummary {
                                 id: 27,
@@ -4498,6 +5683,7 @@ mod tests {
                                 artist: long_artist.to_string(),
                                 cover_url: None,
                                 track_count: Some(10),
+                                ..Default::default()
                             }],
                         });
 
@@ -4525,6 +5711,7 @@ mod tests {
                                 artist: long_artist.to_string(),
                                 cover_url: None,
                                 track_count: Some(14),
+                                ..Default::default()
                             }],
                             artists: vec![DeezerArtistSummary {
                                 id: 27,
@@ -4552,6 +5739,7 @@ mod tests {
                                 artist: long_artist.to_string(),
                                 cover_url: None,
                                 track_count: Some(1),
+                                ..Default::default()
                             },
                             tracks: vec![trk1.clone()],
                         });
@@ -4576,8 +5764,21 @@ mod tests {
                                 nb_fan: Some(9_450_000),
                             },
                             top_tracks: vec![trk1.clone()],
+                            tracks_total: Some(75),
+                            tracks_next_index: Some(1),
+                            albums: vec![DeezerAlbumSummary {
+                                id: 302127,
+                                title: long_cjk_title.to_string(),
+                                artist: long_artist.to_string(),
+                                release_date: Some("2024-03-15".to_string()),
+                                record_type: Some("album".to_string()),
+                                ..Default::default()
+                            }],
+                            albums_total: Some(2),
+                            albums_next_index: Some(1),
                         });
                         state.drilldown = Some(ExploreDrilldown::Artist(27));
+                        state.artist_subtab = ArtistSubTab::TopTracks;
                         render_spotify_view(
                             ui,
                             &mut ctrl,
@@ -4588,6 +5789,18 @@ mod tests {
                             &playlists,
                             &mut on_navigate,
                         );
+                        state.artist_subtab = ArtistSubTab::Albums;
+                        render_spotify_view(
+                            ui,
+                            &mut ctrl,
+                            &mut player,
+                            &theme,
+                            &mut state,
+                            &mut art_manager,
+                            &playlists,
+                            &mut on_navigate,
+                        );
+                        state.artist_subtab = ArtistSubTab::TopTracks;
 
                         // 5. Playlist drill-down
                         ctrl.deezer.playlist_detail = Some(DeezerPlaylistDetail {
@@ -4676,6 +5889,7 @@ mod tests {
                             artist: "Artist".to_string(),
                             cover_url: None,
                             track_count: Some(8),
+                            ..Default::default()
                         })
                         .collect(),
                 };
@@ -4731,5 +5945,22 @@ mod tests {
                 );
             });
         });
+    }
+
+    #[test]
+    fn test_artist_count_and_discog_meta_formatting() {
+        assert_eq!(format_loaded_count_label(50, Some(120), "tracks"), "50 of 120 tracks");
+        assert_eq!(format_loaded_count_label(50, Some(50), "tracks"), "50 tracks");
+        assert_eq!(format_loaded_count_label(32, None, "tracks"), "32 tracks");
+
+        let alb = DeezerAlbumSummary {
+            id: 1,
+            title: "Test".to_string(),
+            artist: "Artist".to_string(),
+            release_date: Some("2024-09-01".to_string()),
+            record_type: Some("ep".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(format_album_discog_subtitle(&alb), "2024 · EP");
     }
 }

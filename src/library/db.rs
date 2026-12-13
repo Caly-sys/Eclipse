@@ -11,6 +11,13 @@ fn now_unix_secs() -> f64 {
         .unwrap_or(0.0)
 }
 
+fn now_unix_i64() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
 const TRACK_SELECT_COLS: &str = "id, path, COALESCE(title,''), COALESCE(artist,''), COALESCE(albumartist,''),
     COALESCE(album,''), COALESCE(genre,''), COALESCE(year,0), COALESCE(track,0),
     COALESCE(duration,0.0), COALESCE(bitrate,0), COALESCE(samplerate,0),
@@ -213,7 +220,40 @@ impl Database {
                 track_key TEXT PRIMARY KEY,
                 offset_ms INTEGER NOT NULL DEFAULT 0,
                 updated_at REAL NOT NULL
-            );",
+            );
+
+            CREATE TABLE IF NOT EXISTS download_jobs (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                artist TEXT NOT NULL,
+                album TEXT,
+                duration_secs INTEGER,
+                source_url TEXT,
+                provider_key TEXT,
+                cover_url TEXT,
+                format TEXT NOT NULL,
+                status TEXT NOT NULL,
+                output_path TEXT,
+                error_msg TEXT,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS ix_download_jobs_status_updated
+                ON download_jobs(status, updated_at DESC);
+
+            CREATE TABLE IF NOT EXISTS recent_searches (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                kind TEXT NOT NULL,
+                item_key TEXT NOT NULL,
+                title TEXT NOT NULL,
+                subtitle TEXT NOT NULL,
+                cover_ref TEXT,
+                source TEXT NOT NULL,
+                updated_at INTEGER NOT NULL,
+                UNIQUE(kind, item_key)
+            );
+            CREATE INDEX IF NOT EXISTS ix_recent_searches_updated
+                ON recent_searches(updated_at DESC);",
         )?;
 
         // Migrate legacy `history(track_id, ts)` databases so history reads/writes do not fail.
@@ -1763,6 +1803,274 @@ pub struct StreamMatchRecord {
     pub updated_at: f64,
 }
 
+/// Persisted download job row stored in `download_jobs`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DownloadJobRecord {
+    pub id: String,
+    pub title: String,
+    pub artist: String,
+    pub album: Option<String>,
+    pub duration_secs: Option<i64>,
+    pub source_url: Option<String>,
+    pub provider_key: Option<String>,
+    pub cover_url: Option<String>,
+    pub format: String,
+    pub status: String,
+    pub output_path: Option<String>,
+    pub error_msg: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// Persisted global search history item stored in `recent_searches`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecentSearchRecord {
+    pub id: i64,
+    pub kind: String,
+    pub item_key: String,
+    pub title: String,
+    pub subtitle: String,
+    pub cover_ref: Option<String>,
+    pub source: String,
+    pub updated_at: i64,
+}
+
+fn map_download_job_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadJobRecord> {
+    Ok(DownloadJobRecord {
+        id: row.get(0)?,
+        title: row.get(1)?,
+        artist: row.get(2)?,
+        album: row.get(3)?,
+        duration_secs: row.get(4)?,
+        source_url: row.get(5)?,
+        provider_key: row.get(6)?,
+        cover_url: row.get(7)?,
+        format: row.get(8)?,
+        status: row.get(9)?,
+        output_path: row.get(10)?,
+        error_msg: row.get(11)?,
+        created_at: row.get(12)?,
+        updated_at: row.get(13)?,
+    })
+}
+
+impl Database {
+    /// Insert or update a persisted download job row.
+    pub fn upsert_download_job(&self, rec: &DownloadJobRecord) -> Result<()> {
+        let conn = self.lock_conn();
+        conn.execute(
+            "INSERT INTO download_jobs (
+                id, title, artist, album, duration_secs, source_url, provider_key,
+                cover_url, format, status, output_path, error_msg, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+             ON CONFLICT(id) DO UPDATE SET
+                title = excluded.title,
+                artist = excluded.artist,
+                album = excluded.album,
+                duration_secs = excluded.duration_secs,
+                source_url = excluded.source_url,
+                provider_key = excluded.provider_key,
+                cover_url = excluded.cover_url,
+                format = excluded.format,
+                status = excluded.status,
+                output_path = excluded.output_path,
+                error_msg = excluded.error_msg,
+                updated_at = excluded.updated_at",
+            params![
+                rec.id,
+                rec.title,
+                rec.artist,
+                rec.album,
+                rec.duration_secs,
+                rec.source_url,
+                rec.provider_key,
+                rec.cover_url,
+                rec.format,
+                rec.status,
+                rec.output_path,
+                rec.error_msg,
+                rec.created_at,
+                rec.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Persist a lightweight status transition on an existing `download_jobs` row.
+    pub fn update_download_job_status(
+        &self,
+        id: &str,
+        status: &str,
+        output_path: Option<&str>,
+        error_msg: Option<&str>,
+    ) -> Result<()> {
+        let now = now_unix_i64();
+        let conn = self.lock_conn();
+        conn.execute(
+            "UPDATE download_jobs
+             SET status = ?1,
+                 output_path = COALESCE(?2, output_path),
+                 error_msg = ?3,
+                 updated_at = ?4
+             WHERE id = ?5",
+            params![status, output_path, error_msg, now, id],
+        )?;
+        Ok(())
+    }
+
+    /// Startup recovery:
+    /// 1. Reset any interrupted `'downloading'` rows back to `'queued'`.
+    /// 2. Return `(queued_rows, history_rows)` where `queued_rows` omits `'canceled'`
+    ///    and `history_rows` holds up to the latest 200 `'completed'` / `'failed'` rows.
+    pub fn recover_interrupted_download_jobs(
+        &self,
+    ) -> Result<(Vec<DownloadJobRecord>, Vec<DownloadJobRecord>)> {
+        let now = now_unix_i64();
+        let conn = self.lock_conn();
+        conn.execute(
+            "UPDATE download_jobs
+             SET status = 'queued', error_msg = NULL, updated_at = ?1
+             WHERE status = 'downloading'",
+            params![now],
+        )?;
+
+        let mut q_stmt = conn.prepare(
+            "SELECT id, title, artist, album, duration_secs, source_url, provider_key,
+                    cover_url, format, status, output_path, error_msg, created_at, updated_at
+             FROM download_jobs
+             WHERE status = 'queued'
+             ORDER BY created_at ASC, id ASC",
+        )?;
+        let queued = q_stmt
+            .query_map([], map_download_job_row)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        let mut h_stmt = conn.prepare(
+            "SELECT id, title, artist, album, duration_secs, source_url, provider_key,
+                    cover_url, format, status, output_path, error_msg, created_at, updated_at
+             FROM download_jobs
+             WHERE status IN ('completed', 'failed')
+             ORDER BY updated_at DESC, created_at DESC
+             LIMIT 200",
+        )?;
+        let history = h_stmt
+            .query_map([], map_download_job_row)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        Ok((queued, history))
+    }
+
+    /// Clear completed rows from `download_jobs` while keeping active/failed/canceled rows intact.
+    pub fn clear_completed_download_jobs(&self) -> Result<usize> {
+        let conn = self.lock_conn();
+        let count = conn.execute(
+            "DELETE FROM download_jobs WHERE status = 'completed'",
+            [],
+        )?;
+        Ok(count)
+    }
+
+    /// Clear all finished (`completed`, `failed`, `canceled`) rows while preserving active (`queued`, `downloading`) jobs.
+    pub fn clear_finished_download_jobs(&self) -> Result<usize> {
+        let conn = self.lock_conn();
+        let count = conn.execute(
+            "DELETE FROM download_jobs WHERE status IN ('completed', 'failed', 'canceled')",
+            [],
+        )?;
+        Ok(count)
+    }
+
+    /// List `(provider_key, output_path)` for all completed downloads to feed library saved detection.
+    pub fn list_completed_download_provider_keys(&self) -> Result<Vec<(String, Option<String>)>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT provider_key, output_path
+             FROM download_jobs
+             WHERE status = 'completed' AND provider_key IS NOT NULL AND provider_key != ''",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Return the most recent global search selections ordered newest-first.
+    pub fn list_recent_searches(&self, limit: usize) -> Result<Vec<RecentSearchRecord>> {
+        let conn = self.lock_conn();
+        let lim = (limit.max(1)) as i64;
+        let mut stmt = conn.prepare(
+            "SELECT id, kind, item_key, title, subtitle, cover_ref, source, updated_at
+             FROM recent_searches
+             ORDER BY updated_at DESC, id DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![lim], |row| {
+                Ok(RecentSearchRecord {
+                    id: row.get(0)?,
+                    kind: row.get(1)?,
+                    item_key: row.get(2)?,
+                    title: row.get(3)?,
+                    subtitle: row.get(4)?,
+                    cover_ref: row.get(5)?,
+                    source: row.get(6)?,
+                    updated_at: row.get(7)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Insert or bump an entry in `recent_searches` cleanly on `(kind, item_key)` conflict.
+    pub fn upsert_recent_search(
+        &self,
+        kind: &str,
+        item_key: &str,
+        title: &str,
+        subtitle: &str,
+        cover_ref: Option<&str>,
+        source: &str,
+    ) -> Result<()> {
+        let conn = self.lock_conn();
+        let prev_max: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(updated_at), 0) FROM recent_searches",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let ts = now_unix_i64().max(prev_max.saturating_add(1));
+        conn.execute(
+            "INSERT INTO recent_searches (kind, item_key, title, subtitle, cover_ref, source, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(kind, item_key) DO UPDATE SET
+                title = excluded.title,
+                subtitle = excluded.subtitle,
+                cover_ref = excluded.cover_ref,
+                source = excluded.source,
+                updated_at = excluded.updated_at",
+            params![kind, item_key, title, subtitle, cover_ref, source, ts],
+        )?;
+        Ok(())
+    }
+
+    /// Delete a single entry from `recent_searches` by primary key.
+    pub fn remove_recent_search(&self, id: i64) -> Result<()> {
+        let conn = self.lock_conn();
+        conn.execute("DELETE FROM recent_searches WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    /// Remove all entries from `recent_searches`.
+    pub fn clear_recent_searches(&self) -> Result<()> {
+        let conn = self.lock_conn();
+        conn.execute("DELETE FROM recent_searches", [])?;
+        Ok(())
+    }
+}
+
 pub fn playlist_covers_dir() -> std::path::PathBuf {
     crate::config::app_data_dir().join("playlist_covers")
 }
@@ -3108,6 +3416,85 @@ mod tests {
             validate_trim_bounds(Some(10_000), Some(190_000), 200_000),
             Ok((Some(10_000), Some(190_000)))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_download_jobs_migration_recovery_and_cancel_isolation() -> Result<()> {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let db = Database::open_at(&dir.path().join("library.db"))?;
+
+        let make_rec = |id: &str, status: &str, created: i64, err: Option<&str>| DownloadJobRecord {
+            id: id.to_string(),
+            title: format!("Title {id}"),
+            artist: "Artist".to_string(),
+            album: Some("Album".to_string()),
+            duration_secs: Some(210),
+            source_url: None,
+            provider_key: Some(format!("deezer:{id}")),
+            cover_url: Some("https://cdn.example/c.jpg".to_string()),
+            format: "M4A".to_string(),
+            status: status.to_string(),
+            output_path: None,
+            error_msg: err.map(str::to_string),
+            created_at: created,
+            updated_at: created,
+        };
+
+        db.upsert_download_job(&make_rec("dl_active", "downloading", 10, None))?;
+        db.upsert_download_job(&make_rec("dl_queued", "queued", 20, None))?;
+        db.upsert_download_job(&make_rec("dl_done", "completed", 30, None))?;
+        db.upsert_download_job(&make_rec("dl_fail", "failed", 40, Some("network timeout")))?;
+        db.upsert_download_job(&make_rec("dl_cancel", "canceled", 50, Some("Download cancelled")))?;
+
+        let (queued, history) = db.recover_interrupted_download_jobs()?;
+        assert_eq!(queued.len(), 2);
+        assert_eq!(queued[0].id, "dl_active");
+        assert_eq!(queued[0].status, "queued");
+        assert_eq!(queued[1].id, "dl_queued");
+
+        // Canceled jobs must NEVER resurrect into queued OR history
+        assert!(!queued.iter().any(|r| r.id == "dl_cancel"));
+        assert!(!history.iter().any(|r| r.id == "dl_cancel"));
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].id, "dl_fail");
+        assert_eq!(history[1].id, "dl_done");
+
+        // Clear finished keeps queued jobs intact
+        db.clear_finished_download_jobs()?;
+        let (queued_after, history_after) = db.recover_interrupted_download_jobs()?;
+        assert_eq!(queued_after.len(), 2);
+        assert!(history_after.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn test_recent_searches_dedup_ordering_remove_and_clear() -> Result<()> {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let db = Database::open_at(&dir.path().join("library.db"))?;
+
+        db.upsert_recent_search("artist", "yorushika", "Yorushika", "Artist", None, "local")?;
+        db.upsert_recent_search("song", "trk:1", "Haru", "Song · Yorushika", Some("C:\\music\\haru.flac"), "local")?;
+        db.upsert_recent_search("album", "alb:1", "Magic", "Album · Ado", None, "deezer")?;
+
+        // Re-selecting Yorushika must bump it to the top without creating a duplicate
+        db.upsert_recent_search("artist", "yorushika", "Yorushika", "Artist", None, "local")?;
+
+        let list = db.list_recent_searches(12)?;
+        assert_eq!(list.len(), 3);
+        assert_eq!(list[0].title, "Yorushika");
+        assert_eq!(list[1].title, "Magic");
+        assert_eq!(list[2].title, "Haru");
+
+        // Single-item removal
+        db.remove_recent_search(list[1].id)?;
+        let after_rm = db.list_recent_searches(12)?;
+        assert_eq!(after_rm.len(), 2);
+        assert!(!after_rm.iter().any(|r| r.title == "Magic"));
+
+        // Clear all
+        db.clear_recent_searches()?;
+        assert!(db.list_recent_searches(12)?.is_empty());
         Ok(())
     }
 }

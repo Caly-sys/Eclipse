@@ -2,6 +2,18 @@
 
 All notable changes to Eclipse are documented in this file.
 
+## [v1.4.1] - 2026-12-13
+
+### Added
+- **Titlebar Search Popover**: Clicking or focusing the top search bar opens a floating dropdown with persisted Recent Searches, instant local matches, debounced online Deezer results, keyboard navigation, and quick `+` queueing.
+- **Saved Track Detection**: Explore, Search, Album, Artist, Playlist, and Spotify Import views now detect already-downloaded local tracks (`SAVED` badge, `Download Missing (M)` / `All Saved` smart batch buttons, duplicate-download guards, and explicit `Re-download` in the context menu).
+- **Artist Discography & Top Track Pagination**: Removed the 25-track cap on Explore Artist pages (`limit=50` with `Load more tracks`) and added a paginated **Albums** tab sorted newest-first with release year/type metadata and `< Back` navigation.
+- **Persistent Download Queue**: Active and historical `download_jobs` now persist in SQLite and resume automatically after closing or restarting Eclipse.
+
+### Fixed
+- Eliminated UI-thread freezes (`Not Responding`) during large batch downloads via non-blocking snapshots and debounced library refreshes, and replaced bright white download badges with dark theme tokens.
+- Prevented right-aligned track durations on Explore and Artist rows from clipping past the viewport edge.
+
 ## [v1.4.0] - 2026-12-09
 
 ### Added

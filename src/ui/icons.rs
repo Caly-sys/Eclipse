@@ -60,6 +60,7 @@ pub enum Icon {
     Download,
     Sliders,
     Edit,
+    Check,
 }
 
 /// Paint an icon onto any egui `Painter` within the target `Rect`.
@@ -673,6 +674,12 @@ pub fn paint_icon_with_stroke(
             ));
             painter.line_segment([p(14.0, 6.0), p(18.0, 10.0)], stroke);
         }
+
+        Icon::Check => {
+            // Crisp two-segment checkmark
+            painter.line_segment([p(4.5, 12.5), p(9.5, 17.5)], stroke);
+            painter.line_segment([p(9.5, 17.5), p(19.5, 6.5)], stroke);
+        }
     }
 }
 
@@ -792,6 +799,7 @@ mod tests {
             Icon::Download,
             Icon::Sliders,
             Icon::Edit,
+            Icon::Check,
         ];
 
         let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(24.0, 24.0));

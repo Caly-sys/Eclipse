@@ -575,7 +575,7 @@ pub fn fetch_artist_profile_photo(artist: &str) -> ArtistPhotoLookup {
     }
 }
 
-fn download_image_bytes(url: &str) -> Option<Vec<u8>> {
+pub fn download_image_bytes(url: &str) -> Option<Vec<u8>> {
     let resp = ureq::get(url)
         .set(
             "User-Agent",

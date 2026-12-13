@@ -3,7 +3,7 @@ use crate::streams::controller::StreamController;
 use crate::streams::{DownloadFormat, DownloadJob, DownloadStatus};
 use crate::ui::components::{dark_pill_button, pill_badge};
 use crate::ui::icons::{icon_button, render_icon, Icon};
-use crate::ui::theme::Theme;
+use crate::ui::theme::{contrast_text_for, readable_accent_fg, Theme};
 use egui::{
     pos2, vec2, Color32, Layout, RichText, Rounding, ScrollArea, Stroke, Ui,
 };
@@ -26,6 +26,7 @@ pub fn render_downloads_popover(
         return;
     }
 
+    let palette = theme.bento_palette();
     let screen_rect = ctx.screen_rect();
     let popover_w = 380.0_f32.min((screen_rect.width() - 24.0).max(240.0));
     let popover_h = (screen_rect.height() - 90.0).clamp(240.0, 540.0);
@@ -39,8 +40,8 @@ pub fn render_downloads_popover(
         .fixed_pos(popover_pos)
         .show(ctx, |ui| {
             let popover_frame = egui::Frame::none()
-                .fill(Color32::from_rgb(18, 18, 22))
-                .stroke(Stroke::new(1.0_f32, Color32::from_rgba_premultiplied(124, 77, 255, 80)))
+                .fill(palette.bg_card)
+                .stroke(Stroke::new(1.0_f32, palette.seam))
                 .rounding(Rounding::same(12.0))
                 .inner_margin(egui::Margin::symmetric(14.0, 12.0));
 
@@ -79,13 +80,13 @@ pub fn render_downloads_popover(
                                 pill_badge(
                                     ui,
                                     &format!("{} ACTIVE", active_count),
-                                    Color32::from_rgba_premultiplied(124, 77, 255, 35),
-                                    theme.accent,
+                                    palette.accent_soft,
+                                    readable_accent_fg(palette.accent, palette.bg_card),
                                 );
                             }
 
                             ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-                                if icon_button(ui, Icon::Close, 12.0, theme.text_muted).clicked() {
+                                if icon_button(ui, Icon::Close, 12.0, palette.text_muted).clicked() {
                                     *show_downloads = false;
                                 }
                             });
@@ -98,7 +99,7 @@ pub fn render_downloads_popover(
                             ui.label(
                                 RichText::new("FORMAT")
                                     .size(10.5)
-                                    .color(theme.text_muted)
+                                    .color(palette.text_muted)
                                     .strong(),
                             );
                             ui.add_space(2.0);
@@ -107,15 +108,15 @@ pub fn render_downloads_popover(
                                 let is_selected = stream_controller.selected_download_format == fmt;
                                 let (bg, stroke, text_color) = if is_selected {
                                     (
-                                        Color32::from_rgb(124, 77, 255),
-                                        Stroke::new(1.0_f32, Color32::from_rgba_premultiplied(179, 136, 255, 180)),
-                                        Color32::WHITE,
+                                        palette.accent,
+                                        Stroke::new(1.0_f32, palette.accent),
+                                        contrast_text_for(palette.accent),
                                     )
                                 } else {
                                     (
-                                        Color32::from_rgba_premultiplied(255, 255, 255, 10),
-                                        Stroke::new(1.0_f32, Color32::from_rgba_premultiplied(255, 255, 255, 20)),
-                                        theme.text_secondary,
+                                        palette.bg_sidebar,
+                                        Stroke::new(1.0_f32, palette.seam),
+                                        palette.text_secondary,
                                     )
                                 };
 
@@ -179,17 +180,18 @@ pub fn render_downloads_popover(
 }
 
 fn tab_button(ui: &mut Ui, label: &str, is_selected: bool, theme: &Theme) -> egui::Response {
+    let palette = theme.bento_palette();
     let (bg, stroke, text_color) = if is_selected {
         (
-            Color32::from_rgba_premultiplied(124, 77, 255, 35),
-            Stroke::new(1.0_f32, Color32::from_rgba_premultiplied(124, 77, 255, 120)),
-            Color32::WHITE,
+            palette.accent_soft,
+            Stroke::new(1.0_f32, palette.accent),
+            readable_accent_fg(palette.accent, palette.bg_card),
         )
     } else {
         (
-            theme.surface,
-            Stroke::new(1.0_f32, theme.border),
-            theme.text_secondary,
+            palette.bg_sidebar,
+            Stroke::new(1.0_f32, palette.seam),
+            palette.text_secondary,
         )
     };
 
@@ -256,24 +258,25 @@ fn render_queue_tab(
 
     ui.add_space(4.0);
 
+    let palette = theme.bento_palette();
     let scroll_max_h = (max_height - 36.0).max(60.0);
     ScrollArea::vertical()
         .id_salt("downloads_queue_scroll")
         .max_height(scroll_max_h)
         .auto_shrink([false, false])
-        .show(ui, |ui| {
+        .show_rows(ui, 78.0, active_jobs.len(), |ui, row_range| {
             ui.spacing_mut().item_spacing = vec2(0.0, 8.0);
 
-            for job in active_jobs {
+            for job in &active_jobs[row_range] {
                 let card_frame = egui::Frame::none()
-                    .fill(Color32::from_rgb(24, 24, 28))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgba_premultiplied(255, 255, 255, 12)))
+                    .fill(palette.bg_sidebar)
+                    .stroke(Stroke::new(1.0_f32, palette.seam))
                     .rounding(Rounding::same(8.0))
                     .inner_margin(egui::Margin::symmetric(10.0, 8.0));
 
                 card_frame.show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        render_icon(ui, Icon::Music, 16.0, theme.accent);
+                        render_icon(ui, Icon::Music, 16.0, palette.accent);
                         ui.add_space(4.0);
 
                         let info_w = (ui.available_width() - 26.0).max(80.0);
@@ -293,7 +296,7 @@ fn render_queue_tab(
                                                 egui::Label::new(
                                                     RichText::new(job.track.display_title())
                                                         .size(12.5)
-                                                        .color(Color32::WHITE)
+                                                        .color(palette.text_primary)
                                                         .strong(),
                                                 )
                                                 .truncate(),
@@ -303,18 +306,15 @@ fn render_queue_tab(
                                     pill_badge(
                                         ui,
                                         job.format.label(),
-                                        Color32::from_rgba_premultiplied(124, 77, 255, 30),
-                                        crate::ui::theme::readable_accent_fg(
-                                            theme.accent,
-                                            theme.surface,
-                                        ),
+                                        palette.accent_soft,
+                                        readable_accent_fg(palette.accent, palette.bg_sidebar),
                                     );
                                 });
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(job.track.display_artist())
                                             .size(11.0)
-                                            .color(theme.text_muted),
+                                            .color(palette.text_muted),
                                     )
                                     .truncate(),
                                 );
@@ -322,7 +322,7 @@ fn render_queue_tab(
                         );
 
                         ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-                            if icon_button(ui, Icon::Close, 11.0, theme.text_muted).clicked() {
+                            if icon_button(ui, Icon::Close, 11.0, palette.text_muted).clicked() {
                                 stream_controller.cancel_download(&job.id);
                             }
                         });
@@ -336,16 +336,16 @@ fn render_queue_tab(
                             pill_badge(
                                 ui,
                                 "QUEUED",
-                                Color32::from_rgba_premultiplied(255, 255, 255, 12),
-                                theme.text_secondary,
+                                palette.bg_card_hover,
+                                palette.text_secondary,
                             );
                         }
                         DownloadStatus::Resolving => {
                             pill_badge(
                                 ui,
                                 "RESOLVING AUDIO",
-                                Color32::from_rgba_premultiplied(124, 77, 255, 30),
-                                theme.accent,
+                                palette.accent_soft,
+                                readable_accent_fg(palette.accent, palette.bg_sidebar),
                             );
                         }
                         DownloadStatus::Downloading(pct) => {
@@ -354,15 +354,15 @@ fn render_queue_tab(
                                 egui::ProgressBar::new(p)
                                     .show_percentage()
                                     .animate(true)
-                                    .fill(theme.accent),
+                                    .fill(palette.accent),
                             );
                         }
                         DownloadStatus::Tagging => {
                             pill_badge(
                                 ui,
                                 "TAGGING ID3 METADATA",
-                                Color32::from_rgba_premultiplied(124, 77, 255, 30),
-                                theme.accent,
+                                palette.accent_soft,
+                                readable_accent_fg(palette.accent, palette.bg_sidebar),
                             );
                         }
                         _ => {}
@@ -386,20 +386,20 @@ fn render_history_tab(
         .cloned()
         .collect();
 
-    // Top action row: Clear Completed and Retry Failed buttons
-    let has_completed = history_jobs.iter().any(|j| j.is_completed());
+    // Top action row: Clear History and Retry Failed buttons
+    let palette = theme.bento_palette();
     let has_failed = history_jobs.iter().any(|j| matches!(j.status, DownloadStatus::Failed(_)));
 
     ui.horizontal(|ui| {
         ui.label(
             RichText::new(format!("{} items", history_jobs.len()))
                 .size(11.5)
-                .color(theme.text_muted),
+                .color(palette.text_muted),
         );
 
         ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-            if has_completed && dark_pill_button(ui, "Clear Completed", Some(Icon::Trash)).clicked() {
-                stream_controller.clear_completed_downloads();
+            if !history_jobs.is_empty() && dark_pill_button(ui, "Clear History", Some(Icon::Trash)).clicked() {
+                stream_controller.clear_download_history();
             }
             if has_failed {
                 ui.add_space(4.0);
@@ -415,19 +415,19 @@ fn render_history_tab(
     if history_jobs.is_empty() {
         ui.vertical_centered(|ui| {
             ui.add_space(36.0);
-            render_icon(ui, Icon::Hourglass, 30.0, theme.text_muted);
+            render_icon(ui, Icon::Hourglass, 30.0, palette.text_muted);
             ui.add_space(8.0);
             ui.label(
                 RichText::new("No download history")
                     .size(13.5)
-                    .color(theme.text_primary)
+                    .color(palette.text_primary)
                     .strong(),
             );
             ui.add_space(4.0);
             ui.label(
                 RichText::new("Completed and failed downloads will appear here.")
                     .size(11.5)
-                    .color(theme.text_muted),
+                    .color(palette.text_muted),
             );
             ui.add_space(36.0);
         });
@@ -439,19 +439,19 @@ fn render_history_tab(
         .id_salt("downloads_history_scroll")
         .max_height(scroll_max_h)
         .auto_shrink([false, false])
-        .show(ui, |ui| {
+        .show_rows(ui, 86.0, history_jobs.len(), |ui, row_range| {
             ui.spacing_mut().item_spacing = vec2(0.0, 8.0);
 
-            for job in history_jobs {
+            for job in &history_jobs[row_range] {
                 let is_completed = job.is_completed();
                 let border_color = if is_completed {
-                    Color32::from_rgba_premultiplied(34, 197, 94, 40)
+                    Color32::from_rgba_unmultiplied(34, 197, 94, 70)
                 } else {
-                    Color32::from_rgba_premultiplied(239, 68, 68, 50)
+                    Color32::from_rgba_unmultiplied(239, 68, 68, 80)
                 };
 
                 let card_frame = egui::Frame::none()
-                    .fill(Color32::from_rgb(24, 24, 28))
+                    .fill(palette.bg_sidebar)
                     .stroke(Stroke::new(1.0_f32, border_color))
                     .rounding(Rounding::same(8.0))
                     .inner_margin(egui::Margin::symmetric(10.0, 8.0));
@@ -484,7 +484,7 @@ fn render_history_tab(
                                                 egui::Label::new(
                                                     RichText::new(job.track.display_title())
                                                         .size(12.5)
-                                                        .color(Color32::WHITE)
+                                                        .color(palette.text_primary)
                                                         .strong(),
                                                 )
                                                 .truncate(),
@@ -494,18 +494,15 @@ fn render_history_tab(
                                     pill_badge(
                                         ui,
                                         job.format.label(),
-                                        Color32::from_rgba_premultiplied(124, 77, 255, 30),
-                                        crate::ui::theme::readable_accent_fg(
-                                            theme.accent,
-                                            theme.surface,
-                                        ),
+                                        palette.accent_soft,
+                                        readable_accent_fg(palette.accent, palette.bg_sidebar),
                                     );
                                 });
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(job.track.display_artist())
                                             .size(11.0)
-                                            .color(theme.text_muted),
+                                            .color(palette.text_muted),
                                     )
                                     .truncate(),
                                 );

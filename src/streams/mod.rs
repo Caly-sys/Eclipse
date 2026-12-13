@@ -17,12 +17,16 @@ pub use credentials::{
     USER_CLIENT_ID, USER_REFRESH_TOKEN,
 };
 pub use deezer::{
-    ChartBundle, DeezerAlbumDetail, DeezerAlbumSummary, DeezerArtistDetail, DeezerArtistSummary,
-    DeezerClient, DeezerError, DeezerPlaylist, DeezerPlaylistDetail, DeezerSearchBundle, GenreItem,
+    merge_dedup_albums, merge_dedup_tracks, ArtistAlbumsPage, ArtistTopPage, ChartBundle,
+    DeezerAlbumDetail, DeezerAlbumSummary, DeezerArtistDetail, DeezerArtistSummary, DeezerClient,
+    DeezerError, DeezerPlaylist, DeezerPlaylistDetail, DeezerSearchBundle, GenreItem,
+    ARTIST_ALBUMS_LIMIT, ARTIST_TOP_LIMIT,
 };
 pub use downloader::{
-    cache_stream_track, get_stream_cache_dir, index_downloaded_track, probe_track_audio_specs,
-    silent_command, DownloadJob, DownloadManager, DownloadStatus,
+    cache_stream_track, get_stream_cache_dir, index_downloaded_track, job_matches_stream_track,
+    lookup_track_download_state, normalize_match_title, partition_batch_download_tracks,
+    probe_track_audio_specs, silent_command, BatchDownloadPartition, DownloadJob, DownloadManager,
+    DownloadStatus, IndexedLocalTrack, LibraryDownloadIndex, StreamTrackStatus,
 };
 pub use matcher::*;
 pub use playback::*;

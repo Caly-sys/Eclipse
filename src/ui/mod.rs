@@ -1,4 +1,4 @@
-﻿pub mod ambient_blur;
+pub mod ambient_blur;
 pub mod art;
 pub mod bento_player_bar;
 pub mod bento_sidebar;
@@ -53,6 +53,9 @@ use rand::seq::SliceRandom;
 use std::time::Duration;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::thread;
+
+type ArtFixResult = (Track, Result<Option<String>, String>);
+static ART_FIX_RESULTS: std::sync::Mutex<Vec<ArtFixResult>> = std::sync::Mutex::new(Vec::new());
 use std::time::Instant;
 
 pub struct EclipseApp {
@@ -115,6 +118,7 @@ pub struct EclipseApp {
     pub overlay_art: cli_mode::OverlayArtState,
     pub cli_wallpaper: cli_mode::WallpaperState,
     pub tab_tracks_cache: TabTracksCache,
+    pending_library_refresh_at: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -467,6 +471,7 @@ impl EclipseApp {
             trim_editor_modal: None,
             cli_wallpaper: cli_mode::WallpaperState::default(),
             tab_tracks_cache: TabTracksCache::default(),
+            pending_library_refresh_at: None,
         };
 
         app.reload_data();
@@ -636,6 +641,31 @@ impl EclipseApp {
         arc
     }
 
+    /// Rebuild `streams_state.download_index` only when local tracks or completed downloads change.
+    pub fn sync_streams_download_index(&mut self) {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for job in &self.stream_controller.download_jobs {
+            if job.is_completed() {
+                job.id.hash(&mut hasher);
+                job.track.id.hash(&mut hasher);
+            }
+        }
+        let sig = (
+            self.tab_tracks_cache.rev(),
+            self.tracks.len(),
+            hasher.finish(),
+        );
+        if self.streams_state.download_index.needs_rebuild(sig) {
+            let completed = self
+                .db
+                .list_completed_download_provider_keys()
+                .unwrap_or_default();
+            self.streams_state.download_index =
+                crate::streams::LibraryDownloadIndex::build(&self.tracks, &completed, sig);
+        }
+    }
+
     pub fn sync_watcher_and_downloader_folders(&mut self) {
         self.cfg.library.music_folders = self.cfg.music_folders.clone();
         self.stream_controller.set_music_folders(self.cfg.music_folders.clone());
@@ -690,6 +720,30 @@ impl EclipseApp {
             let res = crate::library::scanner::scan_directories_with_options(&folders, &db, opts);
             let _ = tx.send(res);
         });
+    }
+
+    /// Apply finished "Fix Artwork & Album" jobs: refresh in-memory rows and texture, show a toast.
+    fn drain_art_fix_results(&mut self, ctx: &egui::Context) {
+        let done = match ART_FIX_RESULTS.lock() {
+            Ok(mut q) if !q.is_empty() => std::mem::take(&mut *q),
+            _ => return,
+        };
+        for (track, res) in done {
+            match res {
+                Ok(Some(album)) => {
+                    if let Some(t) = self.tracks.iter_mut().find(|t| t.id == track.id) {
+                        t.album = album;
+                        t.has_art = true;
+                    }
+                    self.tab_tracks_cache.invalidate();
+                    self.art_manager.invalidate_path(&track.path);
+                    self.set_status("Updated artwork and album for 1 track(s)");
+                }
+                Ok(None) => self.set_status("No confident match found"),
+                Err(e) => self.set_status(&format!("Fix artwork failed: {e}")),
+            }
+        }
+        ctx.request_repaint();
     }
 
     pub fn set_status(&mut self, msg: &str) {
@@ -3806,6 +3860,104 @@ pub fn handle_frameless_resize(
     state
 }
 
+impl EclipseApp {
+    fn handle_explore_search_action(&mut self, action: crate::ui::views::streams::ExploreSearchAction) {
+        use crate::ui::views::streams::{ArtistSubTab, ExploreDrilldown, ExploreSearchAction as A, ExploreTab};
+        let bump = |app: &Self, kind: &str, key: &str, title: &str, sub: &str, cover: Option<&str>| {
+            let _ = app.db.upsert_recent_search(kind, key, title, sub, cover, "deezer");
+        };
+        match action {
+            A::ClearRecents => {
+                let _ = self.db.clear_recent_searches();
+                self.streams_state.search.recents.clear();
+            }
+            A::RemoveRecent(id) => {
+                let _ = self.db.remove_recent_search(id);
+                self.streams_state.search.recents.retain(|r| r.id != id);
+            }
+            A::QueueNext(trk) => {
+                let track = trk.to_track();
+                let title = track.display_title().to_string();
+                self.player.enqueue_track(track, true);
+                self.set_status(&format!("Playing next: {title}"));
+            }
+            A::PlayTrack(trk) => {
+                bump(self, "song", &trk.id, trk.display_title(), &format!("Song · {}", trk.display_artist()), trk.art_url.as_deref());
+                self.streams_state.search.recents_dirty = true;
+                self.play_explore_search_track(trk);
+            }
+            A::OpenAlbum(alb) => {
+                let sub = if alb.artist.trim().is_empty() { "Album".to_string() } else { format!("Album · {}", alb.artist) };
+                bump(self, "album", &alb.id.to_string(), &alb.title, &sub, alb.cover_url.as_deref());
+                self.streams_state.search.recents_dirty = true;
+                self.streams_state.parent_artist_id = None;
+                self.streams_state.drilldown = Some(ExploreDrilldown::Album(alb.id));
+                self.stream_controller.load_deezer_album(alb.id);
+            }
+            A::OpenArtist(art) => {
+                bump(self, "artist", &art.id.to_string(), &art.name, "Artist", art.picture_url.as_deref());
+                self.streams_state.search.recents_dirty = true;
+                self.streams_state.parent_artist_id = None;
+                self.streams_state.artist_subtab = ArtistSubTab::TopTracks;
+                self.streams_state.drilldown = Some(ExploreDrilldown::Artist(art.id));
+                self.stream_controller.load_deezer_artist(art.id);
+            }
+            A::Replay(rec) => {
+                bump(self, &rec.kind, &rec.item_key, &rec.title, &rec.subtitle, rec.cover_ref.as_deref());
+                self.streams_state.search.recents_dirty = true;
+                let id = rec.item_key.parse::<u64>().ok();
+                match (rec.kind.as_str(), id) {
+                    ("album", Some(id)) => {
+                        self.streams_state.parent_artist_id = None;
+                        self.streams_state.drilldown = Some(ExploreDrilldown::Album(id));
+                        self.stream_controller.load_deezer_album(id);
+                    }
+                    ("artist", Some(id)) => {
+                        self.streams_state.parent_artist_id = None;
+                        self.streams_state.artist_subtab = ArtistSubTab::TopTracks;
+                        self.streams_state.drilldown = Some(ExploreDrilldown::Artist(id));
+                        self.stream_controller.load_deezer_artist(id);
+                    }
+                    ("playlist", Some(id)) => {
+                        self.streams_state.parent_artist_id = None;
+                        self.streams_state.drilldown = Some(ExploreDrilldown::Playlist(id));
+                        self.stream_controller.load_deezer_playlist(id, None);
+                    }
+                    ("song", _) => {
+                        let artist = rec.subtitle.strip_prefix("Song · ").unwrap_or("").to_string();
+                        let trk = crate::streams::StreamTrack::new(
+                            rec.item_key.clone(),
+                            rec.title,
+                            artist,
+                            String::new(),
+                            0.0,
+                            rec.cover_ref,
+                            rec.item_key,
+                            "deezer",
+                        );
+                        self.play_explore_search_track(trk);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if matches!(
+            self.streams_state.drilldown,
+            Some(ExploreDrilldown::Album(_) | ExploreDrilldown::Artist(_) | ExploreDrilldown::Playlist(_))
+        ) && self.streams_state.active_tab == ExploreTab::ImportUrl
+        {
+            self.streams_state.active_tab = ExploreTab::Charts;
+        }
+    }
+
+    fn play_explore_search_track(&mut self, trk: crate::streams::StreamTrack) {
+        self.consecutive_stream_failures = 0;
+        let req_id = self.player.switch_to_stream("deezer", Some(trk.clone()));
+        self.player.is_buffering_stream = true;
+        self.stream_controller.play_stream_track_with_id(req_id, trk);
+    }
+}
+
 impl App for EclipseApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let palette = self.theme.bento_palette();
@@ -3921,6 +4073,7 @@ impl App for EclipseApp {
             self.stream_controller.play_stream_track_with_id(req_id, stream_track);
         }
         self.art_manager.update(ctx);
+        self.drain_art_fix_results(ctx);
 
         self.stream_controller.set_repaint_ctx(ctx.clone());
         let stream_events = self.stream_controller.update();
@@ -3971,7 +4124,7 @@ impl App for EclipseApp {
                 crate::streams::controller::StreamEvent::DownloadCompleted {
                     job_id: _,
                     path,
-                    local_track_id: _,
+                    local_track_id,
                     sample_rate,
                     bit_depth,
                 } => {
@@ -3984,8 +4137,17 @@ impl App for EclipseApp {
                         String::new()
                     };
                     self.set_status(&format!("Downloaded '{}'{}", path_name, spec_str));
-                    self.reload_data();
-                    ctx.request_repaint();
+                    // Insert/update ONLY the finished track immediately and debounce full library reload by 2s
+                    if let Ok(Some(trk)) = self.db.get_track_by_id(local_track_id) {
+                        if let Some(existing) = self.tracks.iter_mut().find(|t| t.id == trk.id) {
+                            *existing = trk;
+                        } else {
+                            self.tracks.insert(0, trk);
+                        }
+                        self.tab_tracks_cache.invalidate();
+                    }
+                    self.pending_library_refresh_at = Some(Instant::now() + Duration::from_secs(2));
+                    ctx.request_repaint_after(Duration::from_secs(2));
                 }
                 crate::streams::controller::StreamEvent::TrackStarted { provider_id, track } => {
                     self.consecutive_stream_failures = 0;
@@ -4941,6 +5103,10 @@ impl App for EclipseApp {
                                     }
                                 }
                                 NavTab::Spotify => {
+                                    self.sync_streams_download_index();
+                                    if !self.streams_state.search.recents_loaded || self.streams_state.search.recents_dirty {
+                                        self.streams_state.search.reload_recents(&self.db);
+                                    }
                                     render_spotify_view(
                                         ui,
                                         &mut self.stream_controller,
@@ -4951,6 +5117,9 @@ impl App for EclipseApp {
                                         &self.playlists,
                                         &mut on_navigate,
                                     );
+                                    if let Some(action) = self.streams_state.search.action.take() {
+                                        self.handle_explore_search_action(action);
+                                    }
                                 }
                                 NavTab::About => {
                                     render_about(ui, &self.theme);
@@ -5285,6 +5454,19 @@ impl App for EclipseApp {
                     self.track_context_menu = None;
                     self.open_tag_editor(ctx, track);
                 }
+                TrackContextMenuAction::FixArtwork(track) => {
+                    self.track_context_menu = None;
+                    self.set_status("Fixing artwork and album...");
+                    let db = self.db.clone();
+                    let ctx = ctx.clone();
+                    thread::spawn(move || {
+                        let res = crate::library::tag_editor::fix_artwork_and_album(&db, &track);
+                        if let Ok(mut q) = ART_FIX_RESULTS.lock() {
+                            q.push((track, res));
+                        }
+                        ctx.request_repaint();
+                    });
+                }
                 TrackContextMenuAction::EditTrim(track) => {
                     self.track_context_menu = None;
                     self.open_trim_editor(ctx, track);
@@ -5321,6 +5503,16 @@ impl App for EclipseApp {
         // Render Software Update Modal (Order::Foreground)
         if self.updater.show_modal {
             self.render_update_modal(ctx);
+        }
+
+        // Debounced post-download full library reload (~2s after last finished download)
+        if let Some(refresh_at) = self.pending_library_refresh_at {
+            if Instant::now() >= refresh_at {
+                self.pending_library_refresh_at = None;
+                self.reload_data();
+            } else {
+                ctx.request_repaint_after(refresh_at.saturating_duration_since(Instant::now()));
+            }
         }
 
         // Render Top-Right Floating Downloads Queue / History Popover
@@ -5389,6 +5581,7 @@ impl App for EclipseApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.stream_controller.shutdown();
         if let Some(track) = self.player.current_track() {
             self.cfg.last_played_track_id = Some(track.id);
             self.cfg.last_played_position_secs = self.player.engine.position().as_secs_f64();
@@ -5548,6 +5741,7 @@ mod tests {
             trim_editor_modal: None,
             cli_wallpaper: cli_mode::WallpaperState::default(),
             tab_tracks_cache: TabTracksCache::default(),
+            pending_library_refresh_at: None,
         };
 
         // Create a temporary valid WAV file so engine.play() successfully initializes playback
@@ -5674,6 +5868,7 @@ mod tests {
             trim_editor_modal: None,
             cli_wallpaper: cli_mode::WallpaperState::default(),
             tab_tracks_cache: TabTracksCache::default(),
+            pending_library_refresh_at: None,
         };
 
         // 1. Initial state: window visible, not hidden in background, allow_exit false
@@ -5776,6 +5971,7 @@ mod tests {
             trim_editor_modal: None,
             cli_wallpaper: cli_mode::WallpaperState::default(),
             tab_tracks_cache: TabTracksCache::default(),
+            pending_library_refresh_at: None,
         };
 
         assert!(!app.is_cinematic_fullscreen);
@@ -5847,6 +6043,7 @@ mod tests {
             trim_editor_modal: None,
             cli_wallpaper: cli_mode::WallpaperState::default(),
             tab_tracks_cache: TabTracksCache::default(),
+            pending_library_refresh_at: None,
         };
 
         // 1. Initial state is non-fullscreen
@@ -5962,6 +6159,7 @@ mod tests {
             trim_editor_modal: None,
             cli_wallpaper: cli_mode::WallpaperState::default(),
             tab_tracks_cache: TabTracksCache::default(),
+            pending_library_refresh_at: None,
         };
 
         // 1. Initial state is None
@@ -6264,6 +6462,7 @@ mod tests {
             trim_editor_modal: None,
             cli_wallpaper: cli_mode::WallpaperState::default(),
             tab_tracks_cache: TabTracksCache::default(),
+            pending_library_refresh_at: None,
         };
         app.player.queue = vec![track.clone()];
 
@@ -6347,6 +6546,7 @@ mod tests {
             trim_editor_modal: None,
             cli_wallpaper: cli_mode::WallpaperState::default(),
             tab_tracks_cache: TabTracksCache::default(),
+            pending_library_refresh_at: None,
         };
 
         let ctx = egui::Context::default();
@@ -6437,6 +6637,7 @@ mod tests {
             trim_editor_modal: None,
             cli_wallpaper: cli_mode::WallpaperState::default(),
             tab_tracks_cache: TabTracksCache::default(),
+            pending_library_refresh_at: None,
         };
 
         let ctx = egui::Context::default();
@@ -6545,6 +6746,7 @@ mod tests {
             trim_editor_modal: None,
             cli_wallpaper: cli_mode::WallpaperState::default(),
             tab_tracks_cache: TabTracksCache::default(),
+            pending_library_refresh_at: None,
         };
 
         let ctx = egui::Context::default();
@@ -6716,6 +6918,7 @@ mod tests {
             trim_editor_modal: None,
             cli_wallpaper: cli_mode::WallpaperState::default(),
             tab_tracks_cache: TabTracksCache::default(),
+            pending_library_refresh_at: None,
         };
         app.reload_data();
         app.player.queue = app.tracks.clone();

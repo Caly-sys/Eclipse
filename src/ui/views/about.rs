@@ -457,7 +457,11 @@ mod tests {
         let state_after_overview: AboutViewState =
             ctx.data(|d| d.get_temp(state_id)).expect("state initialized");
         assert!(state_after_overview.tab == AboutTab::Overview);
-        assert!(state_after_overview.expanded_versions.contains("v1.4.0"));
+        let latest_ver = crate::ui::changelog::embedded_changelog()
+            .first()
+            .map(|r| r.version.as_str())
+            .expect("embedded changelog has at least one release");
+        assert!(state_after_overview.expanded_versions.contains(latest_ver));
 
         // 2. Switch to Changelog tab and render cleanly
         ctx.data_mut(|d| {

@@ -280,6 +280,53 @@ pub fn write_track_tags(path: &Path, edit: &TrackTagEdit) -> Result<(), String> 
     Ok(())
 }
 
+/// Write `album` and replace the embedded cover in the file, then sync the `tracks` row.
+/// Title and artist are kept as they are in the file.
+pub fn apply_album_and_cover(
+    db: &crate::library::db::Database,
+    track_id: i64,
+    path: &Path,
+    album: &str,
+    cover: Vec<u8>,
+) -> Result<(), String> {
+    let cur = read_editable_tags(path)?;
+    let mime = if cover.starts_with(&[0x89, 0x50, 0x4E, 0x47]) { "image/png" } else { "image/jpeg" };
+    write_track_tags(
+        path,
+        &TrackTagEdit {
+            title: cur.title.clone(),
+            artist: cur.artist.clone(),
+            album: album.to_string(),
+            cover: CoverEdit::Replace { bytes: cover, mime: mime.to_string() },
+        },
+    )?;
+    let meta = fs::metadata(path).map_err(|e| e.to_string())?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
+    db.update_track_metadata(track_id, &cur.title, &cur.artist, album, true, meta.len(), mtime)
+        .map_err(|e| format!("Tags saved to file, but DB update failed: {e}"))
+}
+
+/// Blocking: Deezer lookup, download cover, repair file and DB. `Ok(None)` = no confident match.
+pub fn fix_artwork_and_album(
+    db: &crate::library::db::Database,
+    track: &crate::library::model::Track,
+) -> Result<Option<String>, String> {
+    let Some(e) = crate::streams::deezer::enrich_track_meta(&track.artist, &track.title, track.duration_secs)
+    else {
+        return Ok(None);
+    };
+    let Some(cover) = crate::library::art_fetcher::download_image_bytes(&e.cover_url) else {
+        return Ok(None);
+    };
+    apply_album_and_cover(db, track.id, Path::new(&track.path), &e.album, cover)?;
+    Ok(Some(e.album))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -393,6 +440,46 @@ mod tests {
         let read3 = read_editable_tags(&wav_path).unwrap();
         assert_eq!(read3.album, "Fixed Album");
         assert!(read3.cover_bytes.is_none());
+    }
+
+    #[test]
+    fn test_apply_album_and_cover_replaces_cover_and_updates_db() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let wav = dir.path().join("song.wav");
+        write_test_wav(&wav, 2);
+        let playlist_cover = make_png_bytes(200, 0, 0, 16);
+        let real_cover = make_png_bytes(0, 0, 200, 24);
+        write_track_tags(
+            &wav,
+            &TrackTagEdit {
+                title: "Heaven Knows I'm Miserable Now".into(),
+                artist: "The Smiths".into(),
+                album: "My Playlist".into(),
+                cover: CoverEdit::Replace { bytes: playlist_cover, mime: "image/png".into() },
+            },
+        )
+        .unwrap();
+
+        let db = Database::open_at(&dir.path().join("lib.db")).unwrap();
+        let id = db
+            .upsert_track(&Track {
+                path: wav.to_string_lossy().to_string(),
+                title: "Heaven Knows I'm Miserable Now".into(),
+                artist: "The Smiths".into(),
+                album: "My Playlist".into(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        apply_album_and_cover(&db, id, &wav, "Hatful of Hollow", real_cover.clone()).unwrap();
+
+        let tags = read_editable_tags(&wav).unwrap();
+        assert_eq!(tags.album, "Hatful of Hollow");
+        assert_eq!(tags.title, "Heaven Knows I'm Miserable Now");
+        assert_eq!(tags.cover_bytes.as_deref(), Some(real_cover.as_slice()));
+        let row = db.get_track_by_id(id).unwrap().unwrap();
+        assert_eq!(row.album, "Hatful of Hollow");
+        assert!(row.has_art);
     }
 
     #[test]
