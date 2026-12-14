@@ -25,7 +25,7 @@ pub fn get_main_hwnd() -> isize {
     unsafe extern "system" fn enum_proc(hwnd: HWND, target_pid_param: LPARAM) -> BOOL {
         let mut pid = 0;
         GetWindowThreadProcessId(hwnd, &mut pid);
-        if pid == target_pid_param as u32 {
+        if pid == target_pid_param as u32 && GetParent(hwnd) == 0 && IsWindowVisible(hwnd) != 0 {
             let mut title = [0u16; 256];
             let len = GetWindowTextW(hwnd, title.as_mut_ptr(), 256);
             if len > 0 {

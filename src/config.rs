@@ -1,5 +1,6 @@
 ﻿use cpal::traits::{DeviceTrait, HostTrait};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -678,6 +679,191 @@ pub struct AppConfig {
     #[serde(default)]
     pub keybindings: KeybindingsConfig,
     pub pip: PipSettings,
+    #[serde(default)]
+    pub plugins: PluginSettings,
+    #[serde(default)]
+    pub fullscreen: FullscreenConfig,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FullscreenBackground {
+    #[default]
+    BlurredCover,
+    AmbientGradient,
+    SolidDark,
+}
+
+impl FullscreenBackground {
+    pub const ALL: [Self; 3] = [Self::BlurredCover, Self::AmbientGradient, Self::SolidDark];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::BlurredCover => "Blurred Cover",
+            Self::AmbientGradient => "Ambient Gradient",
+            Self::SolidDark => "Solid Dark",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FullscreenAccentMode {
+    #[default]
+    AdaptiveCover,
+    ThemeAccent,
+    FrostedSlate,
+}
+
+impl FullscreenAccentMode {
+    pub const ALL: [Self; 3] = [Self::AdaptiveCover, Self::ThemeAccent, Self::FrostedSlate];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::AdaptiveCover => "Adaptive (Cover)",
+            Self::ThemeAccent => "Theme Accent",
+            Self::FrostedSlate => "Frosted Slate",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FullscreenClockPosition {
+    Off,
+    #[default]
+    AboveCover,
+    BottomRight,
+}
+
+impl FullscreenClockPosition {
+    pub const ALL: [Self; 3] = [Self::Off, Self::AboveCover, Self::BottomRight];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::AboveCover => "Above Cover",
+            Self::BottomRight => "Bottom Right",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FullscreenLyricsAlign {
+    #[default]
+    Left,
+    Center,
+}
+
+impl FullscreenLyricsAlign {
+    pub const ALL: [Self; 2] = [Self::Left, Self::Center];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Left => "Left",
+            Self::Center => "Center",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FullscreenVolumeMode {
+    Off,
+    #[default]
+    Always,
+    Hover,
+}
+
+impl FullscreenVolumeMode {
+    pub const ALL: [Self; 3] = [Self::Off, Self::Always, Self::Hover];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Always => "Always",
+            Self::Hover => "Hover",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FullscreenBlurIntensity {
+    Soft,
+    #[default]
+    Medium,
+    Deep,
+}
+
+impl FullscreenBlurIntensity {
+    pub const ALL: [Self; 3] = [Self::Soft, Self::Medium, Self::Deep];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Soft => "Soft",
+            Self::Medium => "Medium",
+            Self::Deep => "Deep",
+        }
+    }
+
+    pub fn sigma(self) -> f32 {
+        match self {
+            Self::Soft => 3.2,
+            Self::Medium => 6.0,
+            Self::Deep => 11.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct FullscreenConfig {
+    pub background: FullscreenBackground,
+    pub blur_intensity: FullscreenBlurIntensity,
+    pub accent_mode: FullscreenAccentMode,
+    pub show_lyrics: bool,
+    pub show_next_song: bool,
+    pub fade_animation: bool,
+    pub auto_hide_top_controls: bool,
+    pub clock_position: FullscreenClockPosition,
+    pub lyrics_align: FullscreenLyricsAlign,
+    pub enable_progress_bar: bool,
+    pub enable_controller: bool,
+    pub use_advanced_controller: bool,
+    pub volume_controller: FullscreenVolumeMode,
+}
+
+impl Default for FullscreenConfig {
+    fn default() -> Self {
+        Self {
+            background: FullscreenBackground::BlurredCover,
+            blur_intensity: FullscreenBlurIntensity::Medium,
+            accent_mode: FullscreenAccentMode::AdaptiveCover,
+            show_lyrics: true,
+            show_next_song: true,
+            fade_animation: true,
+            auto_hide_top_controls: true,
+            clock_position: FullscreenClockPosition::AboveCover,
+            lyrics_align: FullscreenLyricsAlign::Left,
+            enable_progress_bar: true,
+            enable_controller: true,
+            use_advanced_controller: true,
+            volume_controller: FullscreenVolumeMode::Always,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct PluginSettings {
+    pub disabled_plugin_ids: Vec<String>,
+    pub active_theme_plugin_id: Option<String>,
+    pub active_visualizer_plugin_id: Option<String>,
+    pub active_dsp_plugin_ids: Vec<String>,
+    pub trusted_native_plugin_ids: HashMap<String, String>,
+    pub dsp_bypass_all: bool,
 }
 
 #[derive(
@@ -1149,6 +1335,8 @@ impl Default for AppConfig {
             shortcuts: ShortcutsSettings::default(),
             keybindings: KeybindingsConfig::default(),
             pip: PipSettings::default(),
+            plugins: PluginSettings::default(),
+            fullscreen: FullscreenConfig::default(),
         }
     }
 }
@@ -1459,6 +1647,104 @@ impl AppConfig {
         let t = theme.into();
         self.theme = t.clone();
         self.appearance.theme = t;
+        self.plugins.active_theme_plugin_id = None;
+    }
+
+    pub fn set_theme_plugin(&mut self, plugin_id: impl Into<String>) {
+        self.plugins.active_theme_plugin_id = Some(plugin_id.into());
+    }
+
+    pub fn set_visualizer_plugin(&mut self, plugin_id: Option<String>) {
+        self.plugins.active_visualizer_plugin_id = plugin_id;
+    }
+
+    pub fn is_dsp_plugin_active(&self, id: &str) -> bool {
+        self.plugins
+            .active_dsp_plugin_ids
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case(id))
+    }
+
+    pub fn set_dsp_plugin_active(&mut self, id: &str, active: bool) {
+        if active {
+            if !self.is_dsp_plugin_active(id) {
+                self.plugins.active_dsp_plugin_ids.push(id.to_string());
+            }
+        } else {
+            self.plugins
+                .active_dsp_plugin_ids
+                .retain(|a| !a.eq_ignore_ascii_case(id));
+        }
+    }
+
+    pub fn is_native_plugin_trusted(&self, id: &str, sha256_hex: &str) -> bool {
+        let key = id.to_ascii_lowercase();
+        self.plugins
+            .trusted_native_plugin_ids
+            .iter()
+            .find(|(k, _)| k.to_ascii_lowercase() == key)
+            .is_some_and(|(_, saved)| saved.eq_ignore_ascii_case(sha256_hex.trim()))
+    }
+
+    pub fn trust_native_plugin(&mut self, id: &str, sha256_hex: impl Into<String>) {
+        let key = id.to_ascii_lowercase();
+        self.plugins
+            .trusted_native_plugin_ids
+            .retain(|k, _| k.to_ascii_lowercase() != key);
+        self.plugins
+            .trusted_native_plugin_ids
+            .insert(key, sha256_hex.into().to_ascii_lowercase());
+    }
+
+    pub fn revoke_native_plugin_trust(&mut self, id: &str) {
+        let key = id.to_ascii_lowercase();
+        self.plugins
+            .trusted_native_plugin_ids
+            .retain(|k, _| k.to_ascii_lowercase() != key);
+    }
+
+    pub fn is_plugin_enabled(&self, id: &str) -> bool {
+        !self
+            .plugins
+            .disabled_plugin_ids
+            .iter()
+            .any(|d| d.eq_ignore_ascii_case(id))
+    }
+
+    pub fn set_plugin_enabled(&mut self, id: &str, enabled: bool) {
+        if enabled {
+            self.plugins
+                .disabled_plugin_ids
+                .retain(|d| !d.eq_ignore_ascii_case(id));
+        } else {
+            if !self
+                .plugins
+                .disabled_plugin_ids
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case(id))
+            {
+                self.plugins.disabled_plugin_ids.push(id.to_string());
+            }
+            if self
+                .plugins
+                .active_theme_plugin_id
+                .as_deref()
+                .is_some_and(|active| active.eq_ignore_ascii_case(id))
+            {
+                self.plugins.active_theme_plugin_id = None;
+            }
+            if self
+                .plugins
+                .active_visualizer_plugin_id
+                .as_deref()
+                .is_some_and(|active| active.eq_ignore_ascii_case(id))
+            {
+                self.plugins.active_visualizer_plugin_id = None;
+            }
+            self.plugins
+                .active_dsp_plugin_ids
+                .retain(|active| !active.eq_ignore_ascii_case(id));
+        }
     }
 
     pub fn set_accent_color(&mut self, rgb: [u8; 3]) {
@@ -2070,5 +2356,51 @@ mod tests {
         let reloaded = AppConfig::load_or_recover_from_path(&path);
         assert_eq!(reloaded.library.artists_filter, ArtistsFilter::MultiTrack);
         assert_eq!(reloaded.library.artists_sort, ArtistSort::NameAz);
+    }
+
+    #[test]
+    fn test_fullscreen_config_backward_compatible_toml_and_defaults() {
+        let empty: FullscreenConfig = toml::from_str("").expect("empty fullscreen toml");
+        assert_eq!(empty, FullscreenConfig::default());
+        assert_eq!(empty.background, FullscreenBackground::BlurredCover);
+        assert_eq!(empty.blur_intensity, FullscreenBlurIntensity::Medium);
+        assert_eq!(empty.accent_mode, FullscreenAccentMode::AdaptiveCover);
+        assert!(empty.show_lyrics);
+        assert!(empty.show_next_song);
+        assert!(empty.fade_animation);
+        assert!(empty.auto_hide_top_controls);
+        assert_eq!(empty.clock_position, FullscreenClockPosition::AboveCover);
+        assert_eq!(empty.lyrics_align, FullscreenLyricsAlign::Left);
+        assert!(empty.enable_progress_bar);
+        assert!(empty.enable_controller);
+        assert!(empty.use_advanced_controller);
+        assert_eq!(empty.volume_controller, FullscreenVolumeMode::Always);
+
+        let partial: FullscreenConfig = toml::from_str(
+            r#"
+background = "ambient_gradient"
+blur_intensity = "soft"
+accent_mode = "frosted_slate"
+show_lyrics = false
+clock_position = "bottom_right"
+lyrics_align = "center"
+volume_controller = "hover"
+"#,
+        )
+        .expect("partial fullscreen toml");
+        assert_eq!(partial.background, FullscreenBackground::AmbientGradient);
+        assert_eq!(partial.blur_intensity, FullscreenBlurIntensity::Soft);
+        assert_eq!(partial.accent_mode, FullscreenAccentMode::FrostedSlate);
+        assert!(!partial.show_lyrics);
+        assert!(partial.show_next_song);
+        assert!(partial.auto_hide_top_controls);
+        assert_eq!(partial.clock_position, FullscreenClockPosition::BottomRight);
+        assert_eq!(partial.lyrics_align, FullscreenLyricsAlign::Center);
+        assert_eq!(partial.volume_controller, FullscreenVolumeMode::Hover);
+
+        let disabled: FullscreenConfig = toml::from_str("auto_hide_top_controls = false")
+            .expect("auto_hide_top_controls override");
+        assert!(!disabled.auto_hide_top_controls);
+        assert_eq!(disabled.background, FullscreenBackground::BlurredCover);
     }
 }

@@ -7,7 +7,7 @@ use crate::library::model::{Playlist, Track};
 use crate::streams::controller::StreamController;
 use crate::ui::icons::{paint_icon, Icon};
 use crate::ui::lyrics_view::{render_player_lyrics, LyricsViewAction, LyricsViewConfig};
-use crate::ui::playerbar::current_playback_time;
+use crate::ui::bento_player_bar::current_playback_time;
 use crate::ui::theme::{contrast_text_for, Theme};
 use crate::ui::views::settings::pill_toggle_switch;
 use egui::{
@@ -1056,6 +1056,7 @@ pub struct CliModeState {
     pub command_input: String,
     pub output_message: Option<String>,
     pub output_rows: Vec<CliOutputRow>,
+    pub output_generation: u64,
     pub show_lyrics: bool,
     pub show_quick_settings: bool,
     pub quick_style_tab: QuickStyleTab,
@@ -1083,6 +1084,7 @@ impl Default for CliModeState {
             command_input: String::new(),
             output_message: None,
             output_rows: Vec::new(),
+            output_generation: 0,
             show_lyrics: true,
             show_quick_settings: false,
             quick_style_tab: QuickStyleTab::default(),
@@ -1110,16 +1112,19 @@ impl CliModeState {
     pub fn clear_output(&mut self) {
         self.output_message = None;
         self.output_rows.clear();
+        self.output_generation = self.output_generation.wrapping_add(1);
     }
 
     pub fn set_output_text(&mut self, msg: impl Into<String>) {
         self.output_message = Some(msg.into());
         self.output_rows.clear();
+        self.output_generation = self.output_generation.wrapping_add(1);
     }
 
     pub fn set_output_panel(&mut self, header: impl Into<String>, rows: Vec<CliOutputRow>) {
         self.output_message = Some(header.into());
         self.output_rows = rows;
+        self.output_generation = self.output_generation.wrapping_add(1);
     }
 
     /// Refresh in-memory track/album/artist/playlist name caches only when track revision or playlist count changes.
@@ -2169,17 +2174,31 @@ pub fn render_cli_mode(
         && !state.active_suggestions.is_empty()
         && !state.command_input.trim().is_empty();
     let suggest_h = if has_suggestions { 30.0 } else { 0.0 };
+    let header_h = if appearance.cli_show_header_title { 54.0 } else { 8.0 };
+    let body_top = full_rect.min.y + header_h;
+    let cmd_bottom = (full_rect.max.y - 7.0).max(body_top + 34.0);
+    let cmd_top = (cmd_bottom - 30.0).max(body_top);
+    let prompt_line_y = (full_rect.max.y - 44.0).max(body_top + 4.0);
+    let suggest_top = cmd_top - suggest_h;
+    let out_bottom = if has_suggestions {
+        (suggest_top - 8.0).max(body_top + 48.0)
+    } else {
+        (prompt_line_y - 6.0).max(body_top + 48.0)
+    };
+    let max_output_panel_h = (out_bottom - body_top).max(48.0);
     let output_panel_h = if !state.output_rows.is_empty() {
-        (state.output_rows.len() as f32 * 24.0 + 44.0).clamp(96.0, 210.0)
+        (state.output_rows.len() as f32 * 24.0 + 48.0).clamp(96.0, max_output_panel_h)
     } else if state.output_message.is_some() {
-        42.0
+        42.0_f32.min(max_output_panel_h)
     } else {
         0.0
     };
-    let bottom_strip_h = 46.0 + suggest_h + output_panel_h;
-    let header_h = if appearance.cli_show_header_title { 54.0 } else { 8.0 };
-    let body_top = full_rect.min.y + header_h;
-    let body_bottom = (full_rect.max.y - bottom_strip_h).max(body_top + 60.0);
+    let out_top = (out_bottom - output_panel_h).max(body_top);
+    let body_bottom = if has_output {
+        out_top
+    } else {
+        (prompt_line_y - 4.0).max(body_top)
+    };
 
     // Optional Top Center Header: Song Title + Artist only (hidden by default for clean canvas)
     if appearance.cli_show_header_title {
@@ -2237,22 +2256,24 @@ pub fn render_cli_mode(
     }
 
     // Center Lyrics / Track Fallback spanning 100% viewport width so 50% center aligns under song title.
-    let center_rect = Rect::from_min_max(
-        pos2(full_rect.min.x, body_top + 4.0),
-        pos2(full_rect.max.x, body_bottom - 6.0),
-    );
-    ui.allocate_new_ui(UiBuilder::new().max_rect(center_rect), |ui| {
-        ui.set_clip_rect(center_rect);
-        render_cli_center(
-            ui,
-            player,
-            stream_controller,
-            theme,
-            state.show_lyrics,
-            center_rect,
-            &mut action,
+    if body_bottom - (body_top + 4.0) >= 32.0 {
+        let center_rect = Rect::from_min_max(
+            pos2(full_rect.min.x, body_top + 4.0),
+            pos2(full_rect.max.x, body_bottom - 6.0),
         );
-    });
+        ui.allocate_new_ui(UiBuilder::new().max_rect(center_rect), |ui| {
+            ui.set_clip_rect(center_rect);
+            render_cli_center(
+                ui,
+                player,
+                stream_controller,
+                theme,
+                state.show_lyrics,
+                center_rect,
+                &mut action,
+            );
+        });
+    }
 
     if state.show_quick_settings
         && state.quick_style_tab == QuickStyleTab::Backdrop
@@ -2262,7 +2283,6 @@ pub fn render_cli_mode(
     }
 
     // Subtle low-opacity 1px hairline above bottom command prompt strip
-    let prompt_line_y = (full_rect.max.y - 44.0).max(body_top + 4.0);
     let prompt_sep = Color32::from_rgba_unmultiplied(
         theme.border_frame.r(),
         theme.border_frame.g(),
@@ -2278,8 +2298,6 @@ pub fn render_cli_mode(
     );
 
     // Bottom command prompt strip (fixed 30px height inside full_rect so dock sits flush with zero gap)
-    let cmd_bottom = (full_rect.max.y - 7.0).max(body_top + 34.0);
-    let cmd_top = (cmd_bottom - 30.0).max(body_top);
     let cmd_rect = Rect::from_min_max(
         pos2(full_rect.min.x + 16.0, cmd_top),
         pos2(full_rect.max.x - 16.0, cmd_bottom),
@@ -2469,7 +2487,6 @@ pub fn render_cli_mode(
     );
 
     // Sleek 5-item autocomplete pill strip directly above the command hairline (never overflows cmd_rect)
-    let suggest_top = cmd_top - suggest_h;
     if has_suggestions {
         let strip_rect = Rect::from_min_max(
             pos2(full_rect.min.x + 16.0, suggest_top.max(body_bottom)),
@@ -2542,15 +2559,14 @@ pub fn render_cli_mode(
 
     // Scrollable dismissible command output / playlist / queue panel above the command & suggestion strip
     if has_output {
-        let out_bottom = (suggest_top - 8.0).max(body_bottom + 24.0);
         let out_rect = Rect::from_min_max(
-            pos2(full_rect.min.x + 16.0, body_bottom),
+            pos2(full_rect.min.x + 16.0, out_top),
             pos2(full_rect.max.x - 16.0, out_bottom),
         );
         ui.allocate_new_ui(
             UiBuilder::new()
                 .max_rect(out_rect)
-                .layout(Layout::bottom_up(Align::Min)),
+                .layout(Layout::top_down(Align::Min)),
             |ui| {
                 ui.set_clip_rect(out_rect);
                 render_cli_output_panel(ui, theme, state, &mut action);
@@ -3869,13 +3885,15 @@ fn render_cli_output_panel(
 
                 if !state.output_rows.is_empty() {
                     ui.add_space(4.0);
+                    let scroll_max_h = (ui.available_height() - 4.0).max(48.0);
                     ScrollArea::vertical()
-                        .id_salt("cli_output_panel_scroll")
-                        .max_height(145.0)
+                        .id_salt(("cli_output_panel_scroll", state.output_generation))
+                        .max_height(scroll_max_h)
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
                             ui.set_clip_rect(ui.clip_rect().intersect(ui.max_rect()));
                             ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+                            ui.spacing_mut().button_padding = vec2(4.0, 2.0);
                             for row in &state.output_rows {
                                 match &row.kind {
                                     CliOutputRowKind::Text => {
@@ -5150,5 +5168,111 @@ mod tests {
         state.history_down();
         assert_eq!(state.command_input, "find night");
         assert_eq!(state.history_cursor, None);
+    }
+
+    #[test]
+    fn test_cli_queue_output_fills_viewport_without_slicing_rows() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1150.0, 610.0));
+        let theme = Theme::crimson_terminal();
+        let mut cfg = crate::config::AppConfig::default();
+        let mut player = PlayerController::new(&cfg);
+        let wallpaper = WallpaperState::default();
+        let overlay = OverlayArtState::default();
+
+        let mut rows = vec![CliOutputRow {
+            label: "NOW: Current Song - Artist".to_string(),
+            kind: CliOutputRowKind::QueueTrack {
+                upcoming_1_based: None,
+            },
+        }];
+        for idx in 1..=10 {
+            rows.push(CliOutputRow {
+                label: format!("{idx}. Track {idx} - Artist {idx}"),
+                kind: CliOutputRowKind::QueueTrack {
+                    upcoming_1_based: Some(idx),
+                },
+            });
+        }
+
+        let mut state = CliModeState::default();
+        let gen_before = state.output_generation;
+        state.set_output_panel("Queue (click or type 'q <num>' / 'q rm <num>')", rows);
+        assert_eq!(state.output_generation, gen_before.wrapping_add(1));
+
+        let raw_input = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        let out = ctx.run(raw_input, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::none())
+                .show(ctx, |ui| {
+                    ui.allocate_ui_with_layout(
+                        vec2(1150.0, 610.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            render_cli_mode(
+                                ui,
+                                &mut player,
+                                None,
+                                &theme,
+                                &mut cfg.appearance,
+                                &mut cfg.lyrics,
+                                &wallpaper,
+                                &overlay,
+                                &mut state,
+                            );
+                        },
+                    );
+                });
+        });
+
+        fn find_text_y_and_bounds(
+            shapes: &[egui::epaint::ClippedShape],
+            needle: &str,
+        ) -> Option<(f32, f32, f32, f32, f32)> {
+            fn walk(
+                shape: &egui::epaint::Shape,
+                clip: Rect,
+                needle: &str,
+            ) -> Option<(f32, f32, f32, f32, f32)> {
+                match shape {
+                    egui::epaint::Shape::Text(t) if t.galley.text().contains(needle) => {
+                        let min_y = t.pos.y;
+                        let max_y = t.pos.y + t.galley.rect.height();
+                        Some((min_y, max_y, clip.min.y, clip.max.y, t.pos.x))
+                    }
+                    egui::epaint::Shape::Vec(v) => v.iter().find_map(|s| walk(s, clip, needle)),
+                    _ => None,
+                }
+            }
+            shapes
+                .iter()
+                .find_map(|cs| walk(&cs.shape, cs.clip_rect, needle))
+        }
+
+        let (hdr_min, _, _, _, _) =
+            find_text_y_and_bounds(&out.shapes, "Queue (click or type").expect("header rendered");
+        let (now_min, now_max, now_cmin, now_cmax, _) =
+            find_text_y_and_bounds(&out.shapes, "NOW: Current Song").expect("NOW row rendered");
+        assert!(hdr_min < now_min);
+        assert!(now_min >= now_cmin - 0.5 && now_max <= now_cmax + 0.5);
+
+        let mut prev_y = now_min;
+        for idx in 1..=10 {
+            let needle = format!("{idx}. Track {idx}");
+            let (min_y, max_y, cmin, cmax, _) = find_text_y_and_bounds(&out.shapes, &needle)
+                .unwrap_or_else(|| panic!("row {needle} must be rendered without clipping"));
+            assert!(
+                min_y > prev_y,
+                "row {idx} out of vertical order: prev={prev_y}, min_y={min_y}"
+            );
+            assert!(
+                min_y >= cmin - 0.5 && max_y <= cmax + 0.5,
+                "row {idx} sliced vertically: text=[{min_y}, {max_y}] vs clip=[{cmin}, {cmax}]"
+            );
+            prev_y = min_y;
+        }
     }
 }

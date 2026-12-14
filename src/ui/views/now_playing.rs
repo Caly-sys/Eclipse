@@ -1,6 +1,9 @@
 ﻿use crate::audio::PlayerController;
-use crate::config::VisualizerStyle;
+use crate::config::{AppConfig, VisualizerStyle};
 use crate::library::format_time_secs;
+use crate::plugins::{
+    compute_visualizer_uniforms, paint_custom_visualizer, PluginManager,
+};
 use crate::streams::controller::StreamController;
 use crate::streams::provider::StreamTrack;
 use crate::ui::art::AlbumArtManager;
@@ -8,7 +11,7 @@ use crate::ui::bento_theme::{segmented_tab_button, BentoPalette};
 use crate::ui::components::render_spectrum;
 use crate::ui::icons::{icon_button as vector_icon_button, paint_icon, render_icon, Icon};
 use crate::ui::lyrics_view::{render_player_lyrics, LyricsViewAction, LyricsViewConfig};
-use crate::ui::playerbar::seek_to;
+use crate::ui::bento_player_bar::seek_to;
 use crate::ui::theme::Theme;
 use egui::{pos2, vec2, Color32, Layout, Rect, RichText, Rounding, ScrollArea, Stroke, Ui};
 
@@ -29,6 +32,19 @@ pub fn render_now_playing(
     theme: &Theme,
     art_manager: &mut AlbumArtManager,
     stream_controller: Option<&StreamController>,
+) {
+    render_now_playing_with_plugins(ui, player, theme, art_manager, stream_controller, None, None);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_now_playing_with_plugins(
+    ui: &mut Ui,
+    player: &mut PlayerController,
+    theme: &Theme,
+    art_manager: &mut AlbumArtManager,
+    stream_controller: Option<&StreamController>,
+    cfg: Option<&mut AppConfig>,
+    plugin_manager: Option<&mut PluginManager>,
 ) {
     let palette = theme.bento_palette();
 
@@ -85,7 +101,15 @@ pub fn render_now_playing(
                             // Bottom row: full-width AUDIO ANALYZER
                             ui.vertical(|ui| {
                                 ui.set_clip_rect(ui.clip_rect().intersect(ui.max_rect()));
-                                render_audio_analyzer_card(ui, player, &track, theme, &palette);
+                                render_audio_analyzer_card(
+                                    ui,
+                                    player,
+                                    &track,
+                                    theme,
+                                    &palette,
+                                    cfg,
+                                    plugin_manager,
+                                );
                             });
                         });
                 } else {
@@ -100,7 +124,15 @@ pub fn render_now_playing(
                         col_rects[1] = render_synced_lyrics_card(&mut cols[1], player, &track, pos_ms, theme, &palette);
 
                         cols[2].set_clip_rect(cols[2].clip_rect().intersect(cols[2].max_rect()));
-                        col_rects[2] = render_audio_analyzer_card(&mut cols[2], player, &track, theme, &palette);
+                        col_rects[2] = render_audio_analyzer_card(
+                            &mut cols[2],
+                            player,
+                            &track,
+                            theme,
+                            &palette,
+                            cfg,
+                            plugin_manager,
+                        );
                     });
 
                     // Subtle 1px vertical dark seam dividers between the 3 panels
@@ -529,6 +561,58 @@ fn render_synced_lyrics_card(
     Some(resp.response.rect)
 }
 
+fn render_visualizer_mode_buttons(
+    ui: &mut Ui,
+    player: &mut PlayerController,
+    palette: &BentoPalette,
+    mut cfg: Option<&mut AppConfig>,
+    mut plugin_manager: Option<&mut PluginManager>,
+) {
+    let active_vis_id = cfg
+        .as_deref()
+        .and_then(|c| c.plugins.active_visualizer_plugin_id.clone());
+
+    let custom_visualizers = plugin_manager
+        .as_deref()
+        .map(|pm| pm.enabled_visualizer_plugins())
+        .unwrap_or_default();
+
+    for (vis_id, vis_name) in custom_visualizers {
+        let is_selected = active_vis_id
+            .as_deref()
+            .is_some_and(|a| a.eq_ignore_ascii_case(&vis_id));
+        if segmented_tab_button(ui, &vis_name, is_selected, palette).clicked() {
+            if let Some(c) = cfg.as_deref_mut() {
+                c.set_visualizer_plugin(Some(vis_id.clone()));
+                let _ = c.save();
+            }
+            if let Some(pm) = plugin_manager.as_deref_mut() {
+                pm.sync_active_visualizer_watcher(Some(&vis_id), Some(ui.ctx().clone()));
+            }
+        }
+    }
+
+    for (label, style) in [
+        ("Scope", VisualizerStyle::Scope),
+        ("Mirror", VisualizerStyle::Mirror),
+        ("Bars", VisualizerStyle::Bars),
+    ] {
+        let is_selected = active_vis_id.is_none() && player.visualizer.style == style;
+        if segmented_tab_button(ui, label, is_selected, palette).clicked() {
+            player.visualizer.style = style;
+            if let Some(c) = cfg.as_deref_mut() {
+                if c.plugins.active_visualizer_plugin_id.is_some() {
+                    c.set_visualizer_plugin(None);
+                    let _ = c.save();
+                }
+            }
+            if let Some(pm) = plugin_manager.as_deref_mut() {
+                pm.sync_active_visualizer_watcher(None, None);
+            }
+        }
+    }
+}
+
 /// Column 3: Audio Analyzer Card (Stats, Metrics, Meters, Spectrum Visualizer)
 fn render_audio_analyzer_card(
     ui: &mut Ui,
@@ -536,6 +620,8 @@ fn render_audio_analyzer_card(
     track: &crate::library::Track,
     theme: &Theme,
     palette: &BentoPalette,
+    mut cfg: Option<&mut AppConfig>,
+    mut plugin_manager: Option<&mut PluginManager>,
 ) -> Option<Rect> {
     ui.spacing_mut().item_spacing = vec2(0.0, 10.0);
 
@@ -723,48 +809,84 @@ fn render_audio_analyzer_card(
                 if spec_w < 290.0 {
                     ui.label(RichText::new("SPECTRUM").size(10.0).color(palette.text_muted).strong());
                     ui.add_space(3.0);
-                    ui.horizontal(|ui| {
-                        if segmented_tab_button(ui, "Bars", player.visualizer.style == VisualizerStyle::Bars, palette).clicked() {
-                            player.visualizer.style = VisualizerStyle::Bars;
-                        }
-                        if segmented_tab_button(ui, "Mirror", player.visualizer.style == VisualizerStyle::Mirror, palette).clicked() {
-                            player.visualizer.style = VisualizerStyle::Mirror;
-                        }
-                        if segmented_tab_button(ui, "Scope", player.visualizer.style == VisualizerStyle::Scope, palette).clicked() {
-                            player.visualizer.style = VisualizerStyle::Scope;
-                        }
+                    ui.horizontal_wrapped(|ui| {
+                        render_visualizer_mode_buttons(
+                            ui,
+                            player,
+                            palette,
+                            cfg.as_deref_mut(),
+                            plugin_manager.as_deref_mut(),
+                        );
                     });
                 } else {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("SPECTRUM").size(10.0).color(palette.text_muted).strong());
                         ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-                            if segmented_tab_button(ui, "Bars", player.visualizer.style == VisualizerStyle::Bars, palette).clicked() {
-                                player.visualizer.style = VisualizerStyle::Bars;
-                            }
-                            if segmented_tab_button(ui, "Mirror", player.visualizer.style == VisualizerStyle::Mirror, palette).clicked() {
-                                player.visualizer.style = VisualizerStyle::Mirror;
-                            }
-                            if segmented_tab_button(ui, "Scope", player.visualizer.style == VisualizerStyle::Scope, palette).clicked() {
-                                player.visualizer.style = VisualizerStyle::Scope;
-                            }
+                            render_visualizer_mode_buttons(
+                                ui,
+                                player,
+                                palette,
+                                cfg.as_deref_mut(),
+                                plugin_manager.as_deref_mut(),
+                            );
                         });
                     });
                 }
 
                 ui.add_space(4.0);
 
-                // Responsive Spectrum Visualizer Canvas using palette.accent
+                // Responsive Spectrum Visualizer Canvas using palette.accent (custom GLSL or built-in)
                 let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 76.0), egui::Sense::hover());
-                render_spectrum(
-                    ui.painter(),
-                    rect,
-                    &player.visualizer.band_values,
-                    &player.visualizer.peak_values,
-                    &player.visualizer.wave_buffer,
-                    player.visualizer.style,
-                    palette.accent,
-                    theme,
-                );
+                let active_custom_vis = match (cfg.as_deref(), plugin_manager.as_deref()) {
+                    (Some(c), Some(pm)) => {
+                        pm.active_visualizer_for(c.plugins.active_visualizer_plugin_id.as_deref())
+                            .map(|(id, rev, src)| (id.to_string(), rev, src.to_string(), pm.visualizer_renderer()))
+                    }
+                    _ => None,
+                };
+                let mut rendered_custom = false;
+                if let Some((vis_id, vis_rev, vis_src, renderer)) = active_custom_vis {
+                    let failed = renderer
+                        .lock()
+                        .map(|r| r.has_failed_without_fallback(&vis_id))
+                        .unwrap_or(false);
+                    if !failed {
+                        let is_playing = player.engine.is_playing();
+                        let time_secs = ui.input(|i| i.time) as f32;
+                        let uniforms = compute_visualizer_uniforms(
+                            &player.visualizer.band_values,
+                            palette.accent,
+                            time_secs,
+                            [rect.width(), rect.height()],
+                            is_playing,
+                        );
+                        paint_custom_visualizer(
+                            ui,
+                            rect,
+                            vis_id,
+                            vis_rev,
+                            vis_src,
+                            uniforms,
+                            renderer,
+                        );
+                        if is_playing && ui.is_rect_visible(rect) {
+                            ui.ctx().request_repaint();
+                        }
+                        rendered_custom = true;
+                    }
+                }
+                if !rendered_custom {
+                    render_spectrum(
+                        ui.painter(),
+                        rect,
+                        &player.visualizer.band_values,
+                        &player.visualizer.peak_values,
+                        &player.visualizer.wave_buffer,
+                        player.visualizer.style,
+                        palette.accent,
+                        theme,
+                    );
+                }
 
                 ui.add_space(4.0);
 

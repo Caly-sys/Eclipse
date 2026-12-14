@@ -291,6 +291,7 @@ pub struct AudioEngine {
 
     // Seek status and error diagnostics
     last_seek_error: Option<String>,
+    dsp_bridge: Arc<crate::plugins::PluginDspBridge>,
 }
 
 impl AudioEngine {
@@ -368,7 +369,12 @@ impl AudioEngine {
             normalization_factor: 1.0,
             normalization_bits: Arc::new(AtomicU32::new(1.0f32.to_bits())),
             last_seek_error: None,
+            dsp_bridge: Arc::new(crate::plugins::PluginDspBridge::new()),
         }
+    }
+
+    pub fn dsp_bridge(&self) -> Arc<crate::plugins::PluginDspBridge> {
+        self.dsp_bridge.clone()
     }
 
     fn create_output_stream(
@@ -541,30 +547,40 @@ impl AudioEngine {
 
             let mixer_pull = self.mixer.clone();
             let finished_flag = self.exclusive_finished.clone();
+            let dsp_pull = self.dsp_bridge.clone();
             let pull_fn = Box::new(move |out: &mut [f32]| -> bool {
-                let mut guard = match mixer_pull.lock() {
-                    Ok(g) => g,
-                    Err(_) => {
-                        out.fill(0.0);
-                        return false;
+                let (i, reached_end, sr) = {
+                    let mut guard = match mixer_pull.lock() {
+                        Ok(g) => g,
+                        Err(_) => {
+                            out.fill(0.0);
+                            return false;
+                        }
+                    };
+                    let sr = guard.target_sample_rate;
+                    let mut i = 0;
+                    let mut reached_end = false;
+                    while i + 1 < out.len() {
+                        if let Some(frame) = guard.next_stereo_frame() {
+                            out[i] = frame[0];
+                            out[i + 1] = frame[1];
+                        } else {
+                            out[i..].fill(0.0);
+                            finished_flag.store(true, Ordering::Release);
+                            reached_end = true;
+                            break;
+                        }
+                        i += 2;
                     }
+                    if !reached_end && i < out.len() {
+                        out[i] = 0.0;
+                    }
+                    (i, reached_end, sr)
                 };
-                let mut i = 0;
-                while i + 1 < out.len() {
-                    if let Some(frame) = guard.next_stereo_frame() {
-                        out[i] = frame[0];
-                        out[i + 1] = frame[1];
-                    } else {
-                        out[i..].fill(0.0);
-                        finished_flag.store(true, Ordering::Release);
-                        return false;
-                    }
-                    i += 2;
+                if dsp_pull.should_process() && i >= 2 {
+                    dsp_pull.process_interleaved_rt(&mut out[..i], i / 2, 2, sr);
                 }
-                if i < out.len() {
-                    out[i] = 0.0;
-                }
-                true
+                !reached_end
             });
 
             let dev_opt = if self.output_device_name.eq_ignore_ascii_case("System default")
@@ -779,7 +795,8 @@ impl AudioEngine {
             let effective_vol = if self.muted { 0.0 } else { self.volume };
             new_sink.set_volume(effective_vol);
 
-            let mixer_src = ContinuousMixerSource::new(self.mixer.clone());
+            let mixer_src =
+                ContinuousMixerSource::new_with_dsp(self.mixer.clone(), Some(self.dsp_bridge.clone()));
             let tapped = TapSource::new_with_normalization(
                 mixer_src,
                 self.tap_buffer.clone(),
@@ -1356,7 +1373,8 @@ impl AudioEngine {
                 let new_sink = Sink::try_new(handle)
                     .map_err(|e| format!("Failed to create audio sink: {}", e))?;
                 new_sink.set_volume(effective_vol);
-                let mixer_src = ContinuousMixerSource::new(self.mixer.clone());
+                let mixer_src =
+                ContinuousMixerSource::new_with_dsp(self.mixer.clone(), Some(self.dsp_bridge.clone()));
                 let tapped = TapSource::new_with_normalization(
                     mixer_src,
                     self.tap_buffer.clone(),

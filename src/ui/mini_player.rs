@@ -8,7 +8,7 @@ use crate::streams::controller::StreamController;
 use crate::ui::art::AlbumArtManager;
 use crate::ui::fullscreen_lyrics::FullscreenLyrics;
 use crate::ui::icons::{paint_icon, Icon};
-use crate::ui::playerbar::{current_playback_time, seek_to, SeekbarDragState};
+use crate::ui::bento_player_bar::{current_playback_time, seek_to, SeekbarDragState};
 use crate::ui::theme::Theme;
 use egui::{pos2, vec2, Color32, Rect, Rounding, Stroke, Ui};
 use std::time::{Duration, Instant};

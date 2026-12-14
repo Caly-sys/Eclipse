@@ -1,0 +1,29 @@
+id = "eclipse.example.native-tilt-dsp"
+name = "Native Tilt Gain DSP (SDK)"
+version = "1.0.0"
+api_version = "1"
+kind = "dsp"
+entry = "eclipse_tilt_dsp.dll"
+author = "Eclipse"
+description = "Minimal C-ABI (eclipse_dsp_v1) reference plugin — compile lib.rs as cdylib before enabling"
+
+[permissions]
+native_code = true
+
+[settings.gain_db]
+label = "Output Trim (dB)"
+type = "number"
+default = 0.0
+min = -12.0
+max = 6.0
+step = 0.5
+description = "Linear output trim mapped to param index 0"
+
+[settings.tilt]
+label = "Warmth Tilt"
+type = "number"
+default = 0.0
+min = -1.0
+max = 1.0
+step = 0.05
+description = "1-pole high-frequency gentle tilt mapped to param index 1"

@@ -10,6 +10,7 @@ pub enum LyricsSource {
     Embedded,
     DatabaseCache,
     Lrclib,
+    Plugin,
     Custom,
 }
 
@@ -21,6 +22,7 @@ impl LyricsSource {
             Self::Embedded => "Embedded",
             Self::DatabaseCache => "Cached",
             Self::Lrclib => "LRCLIB",
+            Self::Plugin => "Plugin",
             Self::Custom => "Custom",
         }
     }
@@ -94,6 +96,8 @@ impl SyncedLyrics {
             LyricsSource::DatabaseCache
         } else if src_lower.contains("custom") {
             LyricsSource::Custom
+        } else if src_lower.contains("plugin") {
+            LyricsSource::Plugin
         } else {
             LyricsSource::Lrclib
         };

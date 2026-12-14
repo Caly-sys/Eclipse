@@ -1,0 +1,30 @@
+id = "eclipse.example.discord-rpc"
+name = "Discord Rich Presence"
+version = "1.0.0"
+api_version = "1"
+kind = "lua"
+entry = "main.lua"
+author = "Eclipse"
+description = "Publishes live playback status to Discord via permission-gated IPC"
+capabilities = ["presence"]
+
+[permissions]
+discord_rpc = true
+
+[settings.client_id]
+label = "Discord Application Client ID"
+type = "string"
+default = ""
+description = "Application ID from discord.com/developers/applications"
+
+[settings.show_timestamps]
+label = "Show Track Timestamps"
+type = "bool"
+default = true
+description = "Display remaining/elapsed time in Discord when playing"
+
+[settings.clear_on_pause]
+label = "Clear Presence When Paused"
+type = "bool"
+default = false
+description = "Hide activity instead of showing a paused indicator"

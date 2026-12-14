@@ -1,0 +1,18 @@
+id = "org.eclipse.musicbrainz-tagger"
+name = "MusicBrainz Metadata Tagger"
+version = "1.0.0"
+api_version = "1"
+kind = "lua"
+entry = "main.lua"
+author = "Eclipse"
+description = "Identifies local track metadata and album art via MusicBrainz WS/2"
+capabilities = ["metadata"]
+
+[permissions]
+http_hosts = ["musicbrainz.org", "coverartarchive.org"]
+
+[settings.fetch_cover]
+label = "Fetch Cover Art"
+type = "bool"
+default = true
+description = "Download release front artwork from Cover Art Archive"

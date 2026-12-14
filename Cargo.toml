@@ -1,6 +1,6 @@
 [package]
 name = "eclipse"
-version = "1.4.1"
+version = "1.5.0"
 edition = "2021"
 description = "Eclipse — music, in the dark. A local-first lossless music player rewritten in Rust."
 authors = ["sadult", "Hype AMD"]
@@ -34,6 +34,8 @@ wry = "0.47"
 tao = "0.30"
 tray-icon = "0.26.1"
 lindera = { version = "6.2", features = ["embed-ipadic"] }
+mlua = { version = "0.10", features = ["lua54", "vendored", "serialize"] }
+libloading = "0.8"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.52", features = ["Win32_UI_WindowsAndMessaging", "Win32_Foundation"] }

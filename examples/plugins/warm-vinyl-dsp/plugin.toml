@@ -1,0 +1,35 @@
+id = "eclipse.example.warm-vinyl-dsp"
+name = "Warm Vinyl DSP"
+version = "1.0.0"
+api_version = "1"
+kind = "dsp"
+entry = "dsp.toml"
+author = "Eclipse"
+description = "Declarative analog warmth filter, soft tape saturation, and stereo width matrix"
+
+[settings.warmth_db]
+label = "Low-End Warmth (dB)"
+type = "number"
+default = 2.5
+min = -3.0
+max = 6.0
+step = 0.25
+description = "Gentle low-shelf boost centered at 120 Hz"
+
+[settings.drive]
+label = "Tape Drive"
+type = "number"
+default = 0.8
+min = 0.0
+max = 4.0
+step = 0.1
+description = "Smooth tanh harmonic saturation amount"
+
+[settings.width]
+label = "Stereo Width"
+type = "number"
+default = 1.1
+min = 0.0
+max = 2.0
+step = 0.05
+description = "0.0 = Mono, 1.0 = Natural, 2.0 = Wide"

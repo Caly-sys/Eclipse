@@ -1,0 +1,27 @@
+# Declarative Warm Vinyl DSP Chain
+
+[[stage]]
+stage = "biquad"
+type = "lowshelf"
+freq = 120.0
+q = 0.707
+gain_db = 2.5
+param = "warmth_db"
+
+[[stage]]
+stage = "biquad"
+type = "highshelf"
+freq = 11500.0
+q = 0.707
+gain_db = -1.2
+
+[[stage]]
+stage = "saturator"
+drive = 0.8
+mix = 0.45
+param = "drive"
+
+[[stage]]
+stage = "stereo_width"
+width = 1.1
+param = "width"

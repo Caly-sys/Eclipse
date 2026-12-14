@@ -17,7 +17,8 @@ pub use credentials::{
     USER_CLIENT_ID, USER_REFRESH_TOKEN,
 };
 pub use deezer::{
-    merge_dedup_albums, merge_dedup_tracks, ArtistAlbumsPage, ArtistTopPage, ChartBundle,
+    merge_dedup_albums, merge_dedup_artist_tracks, merge_dedup_tracks,
+    parse_artist_all_tracks_page_json, ArtistAlbumsPage, ArtistTopPage, ChartBundle,
     DeezerAlbumDetail, DeezerAlbumSummary, DeezerArtistDetail, DeezerArtistSummary, DeezerClient,
     DeezerError, DeezerPlaylist, DeezerPlaylistDetail, DeezerSearchBundle, GenreItem,
     ARTIST_ALBUMS_LIMIT, ARTIST_TOP_LIMIT,

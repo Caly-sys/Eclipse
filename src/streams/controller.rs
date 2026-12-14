@@ -1,8 +1,9 @@
 use crate::streams::credentials::CredentialStore;
 use crate::streams::deezer::{
-    merge_dedup_albums, merge_dedup_tracks, ArtistAlbumsPage, ArtistTopPage, ChartBundle,
-    DeezerAlbumDetail, DeezerArtistDetail, DeezerClient, DeezerPlaylist, DeezerPlaylistDetail,
-    DeezerSearchBundle, GenreItem, ARTIST_ALBUMS_LIMIT, ARTIST_TOP_LIMIT,
+    merge_dedup_albums, merge_dedup_artist_tracks, merge_dedup_tracks, ArtistAlbumsPage,
+    ArtistTopPage, ChartBundle, DeezerAlbumDetail, DeezerArtistDetail, DeezerClient,
+    DeezerPlaylist, DeezerPlaylistDetail, DeezerSearchBundle, GenreItem, ARTIST_ALBUMS_LIMIT,
+    ARTIST_TOP_LIMIT,
 };
 use crate::streams::playback::{
     prefetch_next_track_match, search_youtube_alternatives, select_alternative_match,
@@ -82,6 +83,7 @@ pub enum StreamCommand {
     LoadDeezerArtist { req_id: u64, artist_id: u64 },
     LoadMoreArtistTracks { req_id: u64, artist_id: u64, index: usize },
     LoadMoreArtistAlbums { req_id: u64, artist_id: u64, index: usize },
+    LoadArtistAllTracks { req_id: u64, artist_id: u64, artist_name: String, index: usize },
     LoadDeezerPlaylist {
         req_id: u64,
         playlist_id: u64,
@@ -200,6 +202,11 @@ pub enum StreamEvent {
         artist_id: u64,
         result: Result<ArtistAlbumsPage, String>,
     },
+    DeezerArtistAllTracksLoaded {
+        req_id: u64,
+        artist_id: u64,
+        result: Result<ArtistTopPage, String>,
+    },
     DeezerPlaylistLoaded {
         req_id: u64,
         playlist_id: u64,
@@ -240,6 +247,8 @@ pub struct DeezerHubState {
     pub drilldown_req_id: u64,
     pub artist_loading_more_tracks: bool,
     pub artist_loading_more_albums: bool,
+    pub artist_loading_all_tracks: bool,
+    pub artist_all_tracks_error: Option<String>,
 }
 
 fn apply_artist_more_tracks_event(
@@ -292,6 +301,36 @@ fn apply_artist_more_albums_event(
                     detail.albums_total = page.total;
                 }
             }
+        }
+    }
+}
+
+fn apply_artist_all_tracks_event(
+    deezer: &mut DeezerHubState,
+    req_id: u64,
+    artist_id: u64,
+    result: &Result<ArtistTopPage, String>,
+) {
+    if req_id != 0 && deezer.drilldown_req_id != 0 && req_id != deezer.drilldown_req_id {
+        return;
+    }
+    deezer.artist_loading_all_tracks = false;
+    match result {
+        Ok(page) => {
+            deezer.artist_all_tracks_error = None;
+            if let Some(ref mut detail) = deezer.artist_detail {
+                if detail.artist.id == artist_id {
+                    detail.all_tracks_loaded = true;
+                    merge_dedup_artist_tracks(&mut detail.all_tracks, page.tracks.clone());
+                    detail.all_tracks_next_index = page.next_index;
+                    if page.total.is_some() {
+                        detail.all_tracks_total = page.total;
+                    }
+                }
+            }
+        }
+        Err(err) => {
+            deezer.artist_all_tracks_error = Some(err.clone());
         }
     }
 }
@@ -793,6 +832,8 @@ impl StreamController {
         self.deezer.playlist_detail = None;
         self.deezer.artist_loading_more_tracks = false;
         self.deezer.artist_loading_more_albums = false;
+        self.deezer.artist_loading_all_tracks = false;
+        self.deezer.artist_all_tracks_error = None;
         self.deezer.drilldown_loading = true;
         self.deezer.drilldown_error = None;
         let _ = self.send(StreamCommand::LoadDeezerAlbum { req_id, album_id });
@@ -807,9 +848,49 @@ impl StreamController {
         self.deezer.playlist_detail = None;
         self.deezer.artist_loading_more_tracks = false;
         self.deezer.artist_loading_more_albums = false;
+        self.deezer.artist_loading_all_tracks = false;
+        self.deezer.artist_all_tracks_error = None;
         self.deezer.drilldown_loading = true;
         self.deezer.drilldown_error = None;
         let _ = self.send(StreamCommand::LoadDeezerArtist { req_id, artist_id });
+    }
+
+    fn dispatch_artist_all_tracks_page(&mut self, index: usize) {
+        if self.deezer.artist_loading_all_tracks {
+            return;
+        }
+        let Some(ref detail) = self.deezer.artist_detail else {
+            return;
+        };
+        let artist_id = detail.artist.id;
+        let artist_name = detail.artist.name.clone();
+        let req_id = self.deezer.drilldown_req_id;
+        self.deezer.artist_loading_all_tracks = true;
+        self.deezer.artist_all_tracks_error = None;
+        let _ = self.send(StreamCommand::LoadArtistAllTracks {
+            req_id,
+            artist_id,
+            artist_name,
+            index,
+        });
+    }
+
+    /// Fetch the first page of full catalog tracks (`All Songs`) for the active Deezer artist.
+    pub fn load_artist_all_tracks(&mut self) {
+        self.dispatch_artist_all_tracks_page(0);
+    }
+
+    /// Fetch the next page of full catalog tracks (`All Songs`) for the active Deezer artist.
+    pub fn load_more_artist_all_tracks(&mut self) {
+        let Some(index) = self
+            .deezer
+            .artist_detail
+            .as_ref()
+            .and_then(|d| d.all_tracks_next_index)
+        else {
+            return;
+        };
+        self.dispatch_artist_all_tracks_page(index);
     }
 
     /// Fetch the next page of top tracks for the active Deezer artist off the UI thread.
@@ -867,6 +948,8 @@ impl StreamController {
         self.deezer.playlist_detail = None;
         self.deezer.artist_loading_more_tracks = false;
         self.deezer.artist_loading_more_albums = false;
+        self.deezer.artist_loading_all_tracks = false;
+        self.deezer.artist_all_tracks_error = None;
         self.deezer.drilldown_loading = true;
         self.deezer.drilldown_error = None;
         let _ = self.send(StreamCommand::LoadDeezerPlaylist {
@@ -1343,6 +1426,8 @@ impl StreamController {
                     self.deezer.drilldown_loading = false;
                     self.deezer.artist_loading_more_tracks = false;
                     self.deezer.artist_loading_more_albums = false;
+                    self.deezer.artist_loading_all_tracks = false;
+                    self.deezer.artist_all_tracks_error = None;
                     match result {
                         Ok(detail) => {
                             self.deezer.artist_detail = Some(detail.clone());
@@ -1373,6 +1458,18 @@ impl StreamController {
                     ref result,
                 } => {
                     apply_artist_more_albums_event(
+                        &mut self.deezer,
+                        *req_id,
+                        *artist_id,
+                        result,
+                    );
+                }
+                StreamEvent::DeezerArtistAllTracksLoaded {
+                    req_id,
+                    artist_id,
+                    ref result,
+                } => {
+                    apply_artist_all_tracks_event(
                         &mut self.deezer,
                         *req_id,
                         *artist_id,
@@ -2586,6 +2683,30 @@ fn run_stream_worker(
                             &tx,
                             &rc,
                             StreamEvent::DeezerArtistMoreAlbumsLoaded {
+                                req_id,
+                                artist_id,
+                                result: res,
+                            },
+                        );
+                    });
+                }
+                StreamCommand::LoadArtistAllTracks {
+                    req_id,
+                    artist_id,
+                    artist_name,
+                    index,
+                } => {
+                    let client = deezer_client.clone();
+                    let tx = event_tx.clone();
+                    let rc = repaint_ctx.clone();
+                    thread::spawn(move || {
+                        let res = client
+                            .fetch_artist_all_tracks(artist_id, &artist_name, index, ARTIST_TOP_LIMIT)
+                            .map_err(|e| e.to_string());
+                        emit_event(
+                            &tx,
+                            &rc,
+                            StreamEvent::DeezerArtistAllTracksLoaded {
                                 req_id,
                                 artist_id,
                                 result: res,
@@ -4018,6 +4139,7 @@ mod tests {
                 }],
                 albums_total: Some(2),
                 albums_next_index: Some(1),
+                ..Default::default()
             }),
             ..Default::default()
         };
@@ -4076,5 +4198,28 @@ mod tests {
         assert_eq!(det.albums[0].id, 200);
         assert_eq!(det.albums[0].artist, "Daft Punk");
         assert_eq!(det.albums_next_index, None);
+
+        // Stale req_id = 4 for All Songs must be discarded
+        hub.artist_loading_all_tracks = true;
+        apply_artist_all_tracks_event(&mut hub, 4, 27, &stale_tracks);
+        assert!(hub.artist_loading_all_tracks);
+        assert!(!hub.artist_detail.as_ref().unwrap().all_tracks_loaded);
+
+        // Matching req_id populates all_tracks, deduplicating identical title+duration across pages
+        let all_page = Ok(ArtistTopPage {
+            tracks: vec![
+                StreamTrack::new("deezer:10", "Fresh Song", "Daft Punk", "Human", 195.0, None, "", "deezer"),
+                StreamTrack::new("deezer:11", "Fresh Song", "Daft Punk", "Human Single", 195.0, None, "", "deezer"),
+            ],
+            total: Some(4),
+            next_index: Some(2),
+        });
+        apply_artist_all_tracks_event(&mut hub, 5, 27, &all_page);
+        let det = hub.artist_detail.as_ref().unwrap();
+        assert!(!hub.artist_loading_all_tracks);
+        assert!(det.all_tracks_loaded);
+        assert_eq!(det.all_tracks.len(), 1);
+        assert_eq!(det.all_tracks_total, Some(4));
+        assert_eq!(det.all_tracks_next_index, Some(2));
     }
 }

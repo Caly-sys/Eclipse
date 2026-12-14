@@ -3,7 +3,7 @@ use crate::library::model::Track;
 use crate::ui::art::{AlbumArtManager, ThumbTier};
 use crate::ui::bento_theme::BentoPalette;
 use crate::ui::icons::{paint_icon, Icon};
-use crate::ui::sidebar::NavTab;
+use crate::ui::bento_sidebar::NavTab;
 use crate::ui::theme::Theme;
 use egui::{pos2, vec2, Color32, Layout, Rect, RichText, Rounding, ScrollArea, Sense, Stroke, Ui};
 use std::collections::HashSet;

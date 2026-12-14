@@ -1,0 +1,12 @@
+id = "dev.eclipse.lyrics-template"
+name = "Lyrics Template (lyrics.ovh)"
+version = "1.0.0"
+api_version = "1"
+kind = "lua"
+entry = "main.lua"
+author = "Eclipse"
+description = "Reference lyrics provider template using lyrics.ovh"
+capabilities = ["lyrics"]
+
+[permissions]
+http_hosts = ["api.lyrics.ovh"]

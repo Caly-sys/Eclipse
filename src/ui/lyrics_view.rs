@@ -459,19 +459,41 @@ pub fn render_lyrics_view(
                     ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                 }
 
-                // Pure typographic rendering: optional hairline active indicator only, zero background boxes.
+                // Pure typographic rendering: optional hairline active indicator (left bar or subtle center glow pill).
                 if edge_alpha > 0.01 {
-                    if is_current && cfg.show_active_bar && !is_centered {
-                        let bar_h = (row_h - 14.0).max(16.0);
-                        let bar_rect = Rect::from_min_size(
-                            pos2(draw_rect.min.x + 2.0, full_rect.center().y - bar_h * 0.5),
-                            vec2(3.0, bar_h),
-                        );
-                        ui.painter().rect_filled(
-                            bar_rect,
-                            Rounding::same(1.5),
-                            with_alpha_factor(theme.accent, edge_alpha),
-                        );
+                    if is_current && cfg.show_active_bar {
+                        if is_centered {
+                            let pill_w = (galley.size().x + 28.0).min(avail_w - 16.0).max(80.0);
+                            let pill_h = (row_h - 6.0).max(24.0);
+                            let pill_rect = Rect::from_center_size(
+                                full_rect.center(),
+                                vec2(pill_w, pill_h),
+                            );
+                            ui.painter().rect_filled(
+                                pill_rect,
+                                Rounding::same(10.0),
+                                with_alpha_factor(theme.accent, 0.16 * edge_alpha),
+                            );
+                            ui.painter().rect_stroke(
+                                pill_rect,
+                                Rounding::same(10.0),
+                                Stroke::new(
+                                    1.0_f32,
+                                    with_alpha_factor(theme.border_accent, 0.36 * edge_alpha),
+                                ),
+                            );
+                        } else {
+                            let bar_h = (row_h - 14.0).max(16.0);
+                            let bar_rect = Rect::from_min_size(
+                                pos2(draw_rect.min.x + 2.0, full_rect.center().y - bar_h * 0.5),
+                                vec2(3.0, bar_h),
+                            );
+                            ui.painter().rect_filled(
+                                bar_rect,
+                                Rounding::same(1.5),
+                                with_alpha_factor(theme.accent, edge_alpha),
+                            );
+                        }
                     }
                     let text_pos = if is_centered {
                         // LayoutJob with halign = Align::Center already centers the galley around x = 0.
@@ -842,7 +864,7 @@ fn build_line_layout_job(
             } else {
                 theme.text_muted
             },
-            if is_current { 0.72 } else { line_alpha * 0.58 },
+            if is_current { 0.86 } else { line_alpha * 0.62 },
         );
         job.append(
             &format!("\n{rom}"),

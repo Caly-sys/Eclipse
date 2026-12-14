@@ -2,7 +2,7 @@
 
 Music, in the dark. Eclipse is a local-first music player for Windows, written in Rust, with a dark purple interface built on [egui](https://github.com/emilk/egui). Point it at your music folder and it stays out of the way.
 
-[![Release](https://img.shields.io/badge/release-v1.4.1-7c3aed?style=flat-square)](https://github.com/Caly-sys/Eclipse/releases/tag/v1.4.1)
+[![Release](https://img.shields.io/badge/release-v1.5.0-7c3aed?style=flat-square)](https://github.com/Caly-sys/Eclipse/releases/tag/v1.5.0)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-3b82f6?style=flat-square)](https://github.com/Caly-sys/Eclipse/releases)
 [![Rust](https://img.shields.io/badge/rust-1.88%2B-ea580c?style=flat-square)](https://www.rust-lang.org)
 [![License](https://img.shields.io/badge/license-MIT-10b981?style=flat-square)](LICENSE)
@@ -31,13 +31,29 @@ You can edit local tags and embedded cover art (`Edit tags...`) and give playlis
 
 ### Lyrics, visuals and CLI Mode
 
-Lyrics come from `.lrc` or Enhanced LRC files, embedded tags, or [LRCLIB](https://lrclib.net), and sync word by word with a smooth 60 FPS sweep. They appear in **Now Playing**, **Fullscreen** (`F11`) and **CLI Mode**. Click a line to jump to it, nudge the sync with a global or per-track offset, and recolor the lyrics. Japanese lyrics can show offline Hepburn Romaji underneath (`lindera` IPADIC).
+Lyrics come from `.lrc` or Enhanced LRC files, embedded tags, enabled plugins, or [LRCLIB](https://lrclib.net), and sync word by word with a smooth 60 FPS sweep. They appear in **Now Playing**, **Fullscreen** (`F11`) and **CLI Mode**. Click a line to jump to it, nudge the sync with a global or per-track offset, and recolor the lyrics. Japanese lyrics can show offline Hepburn Romaji underneath (`lindera` IPADIC).
+
+**Fullscreen (`F11`)** features a blurred album-cover background (`Soft`/`Medium`/`Deep`), adaptive accent colors extracted from your track artwork, translucent Liquid Glass controls with top-right corner auto-hide, an in-view **`Config`** drawer (`C`), a `Romaji` toggle (`R`), and a smooth end-of-track **`Up next`** preview.
 
 Local files get a spectrum analyzer, a scope and stereo meters. There is also a floating mini-player, a system tray icon and a changelog viewer under **About > Changelog**.
 
-Themes are token-driven. Six come built in (Eclipse Dark, Crimson Terminal, Slate Blue Terminal, Obsidian Mono, Gruvbox Warm and Nord Frost), and you can add your own `.toml` themes in `%APPDATA%\Eclipse\themes\`.
+Themes are token-driven. Six come built in (Eclipse Dark, Crimson Terminal, Slate Blue Terminal, Obsidian Mono, Gruvbox Warm and Nord Frost), and you can add your own `.toml` themes in `%APPDATA%\Eclipse\themes\` or install community themes via plugins.
 
 CLI Mode is a fullscreen terminal view, available on the terminal themes and via `Ctrl + Shift + T`. It has `Tab` autocomplete that handles CJK and quotes names with spaces for you, and `Up`/`Down` history that keeps your half-typed draft. Lists are numbered, so you can follow up with `pick <N>`, `play <N>` or `q next <N>`. Commands cover your library, output devices, seeking, DSP and lyrics. You can set a wallpaper and drag or resize a PNG overlay anywhere on screen.
+
+### Plugin System
+
+Eclipse includes a fault-isolated plugin system managed under **Settings > Plugins** (stored in `%APPDATA%\Eclipse\plugins\`), supporting 7 plugin types:
+
+1. **Custom TOML Themes** (`kind = "theme"`) — hot-reloadable dark palette overrides inheriting missing tokens safely.
+2. **Lyrics Providers** (`kind = "lua"`, `capabilities = ["lyrics"]`) — sandboxed Lua 5.4 script hooks with strict HTTPS host allowlists.
+3. **Last.fm Scrobbling** (`kind = "lua"`, `capabilities = ["scrobble"]`) — Now Playing updates and threshold-accurate track scrobbling.
+4. **MusicBrainz Metadata Tagger** (`kind = "lua"`, `capabilities = ["metadata"]`) — context-menu metadata & cover lookup writing tags cleanly via `lofty`.
+5. **Custom GLSL Shader Visualizers** (`kind = "visualizer"`) — live hot-reloading OpenGL (`glow`) shaders driven by FFT spectrum bands and theme accent colors.
+6. **Discord Rich Presence** (`kind = "lua"`, `capabilities = ["presence"]`) — native Discord IPC integration requiring explicit `[permissions] discord_rpc = true`.
+7. **Lock-Free Audio DSP** (`kind = "dsp"`) — allocation-free audio-thread processing via hot-reloadable `dsp.toml` filter/FX chains or SHA-256 trust-gated `eclipse_dsp_v1` C-ABI native libraries.
+
+See [`examples/plugins/README.md`](examples/plugins/README.md) for starter templates and manifest schemas.
 
 ### Explore and streaming
 
@@ -97,11 +113,12 @@ Every global shortcut can be rebound, unbound or reset in **Settings > Shortcuts
 | `↑` / `↓` | Volume up or down 5% |
 | `M` | Mute |
 | `S` | Shuffle |
-| `R` | Repeat: off, all, one |
+| `R` | Repeat: off, all, one (or toggle Romaji in Fullscreen lyrics) |
 | `Ctrl + K` | Search |
 | `F11` | Fullscreen on or off |
+| `C` | Toggle Fullscreen `Config` drawer (when in Fullscreen) |
 | `Ctrl + Shift + T` | Toggle CLI Mode in Crimson Terminal |
-| `Esc` | Leave fullscreen |
+| `Esc` | Close Fullscreen `Config` drawer or leave fullscreen |
 | `Ctrl + Q` | Quit |
 
 ## Streaming and downloads
@@ -130,6 +147,7 @@ Downloads go to the `Downloads` subfolder of the first music folder in **Setting
 |---|---|
 | `%APPDATA%\Eclipse\settings.json` | Settings and saved queue state |
 | `%APPDATA%\Eclipse\themes\` | Custom `.toml` themes |
+| `%APPDATA%\Eclipse\plugins\` | Installed plugins (`plugin.toml`, Lua scripts, GLSL shaders, DSP chains) |
 | `%APPDATA%\Eclipse\library.db` | Tracks, playlists and play history |
 | `%APPDATA%\Eclipse\playlist_covers\` | Custom playlist cover images |
 | `%APPDATA%\Eclipse\lyrics_cache\` | Downloaded lyrics |
@@ -173,6 +191,7 @@ src/
 ├── audio/       Playback engine, queue, decoder, visualizer
 ├── library/     SQLite database, scanner, folder watcher, metadata lookup
 ├── lyrics/      LRC parser and LRCLIB client
+├── plugins/     Fault-isolated plugin manager, Lua 5.4 runtime, Discord IPC, DSP/shader loaders
 ├── streams/     Deezer catalog, Spotify import, track matching, downloads
 ├── updater.rs   Dual-mode auto-updater (Velopack + standalone)
 └── ui/          egui views, CLI Mode, changelog, themes, mini-player, tray

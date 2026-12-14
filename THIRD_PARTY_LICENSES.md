@@ -15,7 +15,9 @@ Eclipse is developed using open-source Rust libraries. This document contains at
 | **[egui_extras](https://github.com/emilk/egui)** | `0.29.1` | `MIT OR Apache-2.0` | Extra functionality and widgets for the egui GUI library | [Repository](https://github.com/emilk/egui) |
 | **[image](https://github.com/image-rs/image)** | `0.25.10` | `MIT OR Apache-2.0` | Imaging library. Provides basic image processing and enco... | [Repository](https://github.com/image-rs/image) |
 | **[keyring](https://github.com/hwchen/keyring-rs.git)** | `3.6.3` | `MIT OR Apache-2.0` | Cross-platform library for managing passwords/credentials | [Repository](https://github.com/hwchen/keyring-rs.git) |
+| **[libloading](https://github.com/nagisa/rust_libloading/)** | `0.8.9` | `ISC` | Bindings around the platform's dynamic library loading primitives | [Repository](https://github.com/nagisa/rust_libloading/) |
 | **[lofty](https://github.com/Serial-ATA/lofty-rs)** | `0.21.1` | `MIT OR Apache-2.0` | Audio metadata library | [Repository](https://github.com/Serial-ATA/lofty-rs) |
+| **[mlua](https://github.com/mlua-rs/mlua)** | `0.10.5` | `MIT` | High-level Lua 5.4 bindings for Rust (includes vendored Lua 5.4 via `lua-src`, MIT) | [Repository](https://github.com/mlua-rs/mlua) |
 | **[rand](https://github.com/rust-random/rand)** | `0.8.8` | `MIT OR Apache-2.0` | Random number generators and other randomness functionality. | [Repository](https://github.com/rust-random/rand) |
 | **[rfd](https://github.com/PolyMeilex/rfd)** | `0.15.4` | `MIT` | Rusty File Dialog | [Repository](https://github.com/PolyMeilex/rfd) |
 | **[rodio](https://github.com/RustAudio/rodio)** | `0.19.0` | `MIT OR Apache-2.0` | Audio playback library | [Repository](https://github.com/RustAudio/rodio) |
@@ -329,6 +331,7 @@ Eclipse is developed using open-source Rust libraries. This document contains at
 | `lofty` | `0.21.1` | `MIT OR Apache-2.0` | [https://github.com/Serial-ATA/lofty-rs](https://github.com/Serial-ATA/lofty-rs) |
 | `lofty_attr` | `0.11.1` | `MIT OR Apache-2.0` | [https://github.com/Serial-ATA/lofty-rs](https://github.com/Serial-ATA/lofty-rs) |
 | `log` | `0.4.35` | `MIT OR Apache-2.0` | [https://github.com/rust-lang/log](https://github.com/rust-lang/log) |
+| `lua-src` | `547.0.0` | `MIT` | [https://github.com/mlua-rs/lua-src-rs](https://github.com/mlua-rs/lua-src-rs) |
 | `mac` | `0.1.1` | `MIT/Apache-2.0` | [https://github.com/reem/rust-mac.git](https://github.com/reem/rust-mac.git) |
 | `mach2` | `0.4.3` | `BSD-2-Clause OR MIT OR Apache-2.0` | [https://github.com/JohnTitor/mach2](https://github.com/JohnTitor/mach2) |
 | `malloc_buf` | `0.0.6` | `MIT` | [https://github.com/SSheldon/malloc_buf](https://github.com/SSheldon/malloc_buf) |
@@ -342,6 +345,8 @@ Eclipse is developed using open-source Rust libraries. This document contains at
 | `minimal-lexical` | `0.2.1` | `MIT/Apache-2.0` | [https://github.com/Alexhuszagh/minimal-lexical](https://github.com/Alexhuszagh/minimal-lexical) |
 | `miniz_oxide` | `0.8.9` | `MIT OR Zlib OR Apache-2.0` | [https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide](https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide) |
 | `miniz_oxide` | `0.9.1` | `MIT OR Zlib OR Apache-2.0` | [https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide](https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide) |
+| `mlua` | `0.10.5` | `MIT` | [https://github.com/mlua-rs/mlua](https://github.com/mlua-rs/mlua) |
+| `mlua-sys` | `0.6.8` | `MIT` | [https://github.com/mlua-rs/mlua](https://github.com/mlua-rs/mlua) |
 | `moxcms` | `0.8.1` | `BSD-3-Clause OR Apache-2.0` | [https://github.com/awxkee/moxcms.git](https://github.com/awxkee/moxcms.git) |
 | `muda` | `0.21.2` | `Apache-2.0 OR MIT` | [https://github.com/tauri-apps/muda](https://github.com/tauri-apps/muda) |
 | `multiversion_no_op` | `1.0.0` | `Apache-2.0 OR MIT` | [https://github.com/hsivonen/multiversion_no_op](https://github.com/hsivonen/multiversion_no_op) |

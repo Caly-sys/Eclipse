@@ -1,0 +1,27 @@
+id = "org.eclipse.lastfm-scrobbler"
+name = "Last.fm Scrobbler"
+version = "1.0.0"
+api_version = "1"
+kind = "lua"
+entry = "main.lua"
+author = "Eclipse"
+description = "Sends Now Playing updates and scrobbles to Last.fm"
+capabilities = ["scrobble"]
+
+[permissions]
+http_hosts = ["ws.audioscrobbler.com"]
+
+[settings.api_key]
+label = "API Key"
+type = "secret"
+description = "Last.fm API key"
+
+[settings.api_secret]
+label = "API Secret"
+type = "secret"
+description = "Last.fm shared secret for api_sig"
+
+[settings.session_key]
+label = "Session Key"
+type = "secret"
+description = "Authenticated Last.fm session key (sk)"

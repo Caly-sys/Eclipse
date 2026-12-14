@@ -2,6 +2,19 @@
 
 All notable changes to Eclipse are documented in this file.
 
+## [v1.5.0] - 2026-12-14
+
+### Added
+- **Plugin System (Waves 1-4)**: Fault-isolated `plugin.toml` Plugin Manager (`Settings -> Plugins`), hot-reloadable `theme.toml` community themes, sandboxed Lua 5.4 runtime (`mlua`) with SSRF-guarded HTTP allowlists and SQLite per-plugin settings (Lyrics providers, Last.fm scrobbling, MusicBrainz metadata tagger), hot-reloadable GLSL (`glow`) GPU shader visualizers, permission-gated Discord Rich Presence IPC, and lock-free Audio DSP plugins supporting both declarative `dsp.toml` chains and SHA-256 trust-gated `eclipse_dsp_v1` C-ABI native libraries.
+- **Fullscreen Redesign & Liquid Glass UI**: Full-bleed blurred album cover background with adjustable blur intensity (`Soft`, `Medium`, `Deep`) and crossfade, cover-derived adaptive accent palette, translucent Liquid Glass controls with top-right corner hover auto-hide (`Esc`, `C`, `R` shortcuts), in-view `Config` popover with lyric sync offset controls, and smooth end-of-track `Up next` preview.
+
+### Improved
+- **Explore, Library & UI Polish**: Expanded Explore Artist pagination (`Top Tracks`, `All Songs`, `Albums`), unified top titlebar search bar, Spotify-inspired Playlist detail view, playlist cover-art isolation and Deezer metadata repair, and cleaned up legacy UI modules.
+
+### Fixed
+- Fixed borderless Windows window resizing and edge/corner cursor hit-testing across all edges and corners.
+- Fixed CLI Mode `q` queue rendering so rows fill the available viewport from `1.` downward without horizontal slicing or clipping.
+
 ## [v1.4.1] - 2026-12-13
 
 ### Added

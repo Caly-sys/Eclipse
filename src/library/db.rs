@@ -253,7 +253,14 @@ impl Database {
                 UNIQUE(kind, item_key)
             );
             CREATE INDEX IF NOT EXISTS ix_recent_searches_updated
-                ON recent_searches(updated_at DESC);",
+                ON recent_searches(updated_at DESC);
+
+            CREATE TABLE IF NOT EXISTS plugin_settings (
+                plugin_id TEXT NOT NULL,
+                key TEXT NOT NULL,
+                value TEXT NOT NULL,
+                PRIMARY KEY(plugin_id, key)
+            );",
         )?;
 
         // Migrate legacy `history(track_id, ts)` databases so history reads/writes do not fail.
@@ -575,6 +582,92 @@ impl Database {
             "UPDATE tracks SET title = ?1, artist = ?2, album = ?3, has_art = ?4, filesize = ?5, mtime = ?6 WHERE id = ?7",
             params![title, artist, album, has_art as i32, file_size, mtime, track_id],
         )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_track_plugin_metadata(
+        &self,
+        track_id: i64,
+        title: &str,
+        artist: &str,
+        album: &str,
+        year: Option<u32>,
+        track_number: Option<u32>,
+        has_art: bool,
+        file_size: u64,
+        mtime: f64,
+    ) -> Result<()> {
+        let conn = self.lock_conn();
+        conn.execute(
+            "UPDATE tracks
+             SET title = ?1,
+                 artist = ?2,
+                 album = ?3,
+                 year = COALESCE(?4, year),
+                 track = COALESCE(?5, track),
+                 has_art = ?6,
+                 filesize = ?7,
+                 mtime = ?8
+             WHERE id = ?9",
+            params![
+                title,
+                artist,
+                album,
+                year.map(|y| y as i32),
+                track_number.map(|n| n as i32),
+                has_art as i32,
+                file_size,
+                mtime,
+                track_id
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_plugin_settings(
+        &self,
+        plugin_id: &str,
+    ) -> Result<std::collections::HashMap<String, String>> {
+        let conn = self.lock_conn();
+        let mut stmt =
+            conn.prepare("SELECT key, value FROM plugin_settings WHERE plugin_id = ?1")?;
+        let rows = stmt.query_map(params![plugin_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut map = std::collections::HashMap::new();
+        for (k, v) in rows.flatten() {
+            map.insert(k, v);
+        }
+        Ok(map)
+    }
+
+    pub fn get_plugin_setting(&self, plugin_id: &str, key: &str) -> Result<Option<String>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn
+            .prepare("SELECT value FROM plugin_settings WHERE plugin_id = ?1 AND key = ?2")?;
+        let mut rows = stmt.query(params![plugin_id, key])?;
+        if let Some(row) = rows.next()? {
+            Ok(Some(row.get(0)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn set_plugin_settings(&self, plugin_id: &str, entries: &[(String, String)]) -> Result<()> {
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO plugin_settings (plugin_id, key, value)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(plugin_id, key) DO UPDATE SET value = excluded.value",
+            )?;
+            for (k, v) in entries {
+                stmt.execute(params![plugin_id, k, v])?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -3495,6 +3588,35 @@ mod tests {
         // Clear all
         db.clear_recent_searches()?;
         assert!(db.list_recent_searches(12)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn test_plugin_settings_persistence_roundtrip() -> Result<()> {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let db = Database::open_at(&dir.path().join("library.db"))?;
+
+        assert_eq!(db.get_plugin_setting("com.test.lastfm", "api_key")?, None);
+        db.set_plugin_settings(
+            "com.test.lastfm",
+            &[
+                ("api_key".to_string(), "k123".to_string()),
+                ("enabled_flag".to_string(), "true".to_string()),
+            ],
+        )?;
+        assert_eq!(
+            db.get_plugin_setting("com.test.lastfm", "api_key")?,
+            Some("k123".to_string())
+        );
+
+        // Overwrite existing key via UPSERT
+        db.set_plugin_settings(
+            "com.test.lastfm",
+            &[("api_key".to_string(), "k456".to_string())],
+        )?;
+        let map = db.get_plugin_settings("com.test.lastfm")?;
+        assert_eq!(map.get("api_key").map(String::as_str), Some("k456"));
+        assert_eq!(map.get("enabled_flag").map(String::as_str), Some("true"));
         Ok(())
     }
 }

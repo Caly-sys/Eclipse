@@ -105,6 +105,14 @@ pub struct DeezerArtistDetail {
     pub albums_total: Option<u32>,
     #[serde(default)]
     pub albums_next_index: Option<usize>,
+    #[serde(default)]
+    pub all_tracks: Vec<StreamTrack>,
+    #[serde(default)]
+    pub all_tracks_loaded: bool,
+    #[serde(default)]
+    pub all_tracks_total: Option<u32>,
+    #[serde(default)]
+    pub all_tracks_next_index: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -656,6 +664,13 @@ pub fn sort_albums_newest_first(albums: &mut [DeezerAlbumSummary]) {
     albums.sort_by(|a, b| b.release_date.as_deref().cmp(&a.release_date.as_deref()));
 }
 
+fn normalize_cmp_str(raw: &str) -> String {
+    raw.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
 pub fn merge_dedup_tracks(existing: &mut Vec<StreamTrack>, incoming: Vec<StreamTrack>) {
     let mut seen: HashSet<String> = existing
         .iter()
@@ -677,6 +692,49 @@ pub fn merge_dedup_tracks(existing: &mut Vec<StreamTrack>, incoming: Vec<StreamT
         if key.is_empty() || seen.insert(key) {
             existing.push(track);
         }
+    }
+}
+
+/// Merge tracks while also collapsing album/single duplicates with matching `(normalized_title, rounded_duration)`.
+pub fn merge_dedup_artist_tracks(existing: &mut Vec<StreamTrack>, incoming: Vec<StreamTrack>) {
+    let mut seen_keys: HashSet<String> = HashSet::new();
+    let mut seen_sigs: HashSet<(String, i64)> = HashSet::new();
+    let track_key = |t: &StreamTrack| -> String {
+        if !t.id.trim().is_empty() {
+            t.id.trim().to_string()
+        } else {
+            t.uri.trim().to_string()
+        }
+    };
+    let track_sig = |t: &StreamTrack| -> Option<(String, i64)> {
+        let title = normalize_cmp_str(t.display_title());
+        if title.is_empty() {
+            return None;
+        }
+        Some((title, t.duration_secs.round() as i64))
+    };
+
+    for t in existing.iter() {
+        let k = track_key(t);
+        if !k.is_empty() {
+            seen_keys.insert(k);
+        }
+        if let Some(sig) = track_sig(t) {
+            seen_sigs.insert(sig);
+        }
+    }
+
+    for track in incoming {
+        let k = track_key(&track);
+        if !k.is_empty() && !seen_keys.insert(k) {
+            continue;
+        }
+        if let Some(sig) = track_sig(&track) {
+            if !seen_sigs.insert(sig) {
+                continue;
+            }
+        }
+        existing.push(track);
     }
 }
 
@@ -710,6 +768,40 @@ pub fn parse_artist_top_page_json(json: &str, index: usize) -> Result<ArtistTopP
 
 pub fn parse_artist_top_json(json: &str) -> Result<Vec<StreamTrack>, DeezerError> {
     Ok(parse_artist_top_page_json(json, 0)?.tracks)
+}
+
+pub fn parse_artist_all_tracks_page_json(
+    json: &str,
+    artist_id: u64,
+    artist_name: &str,
+    index: usize,
+) -> Result<ArtistTopPage, DeezerError> {
+    let raw: RawList<RawTrack> = parse_deezer_payload(json)?;
+    let raw_count = raw.data.len();
+    let next = raw.next.clone();
+    let next_index = compute_next_index(next.as_deref(), index, raw_count);
+    let target_artist_norm = normalize_cmp_str(artist_name);
+
+    let matched: Vec<StreamTrack> = raw
+        .data
+        .into_iter()
+        .flatten()
+        .filter(|t| match &t.artist {
+            Some(a) if artist_id != 0 && a.id != 0 => a.id == artist_id,
+            Some(a) => !target_artist_norm.is_empty() && normalize_cmp_str(&a.name) == target_artist_norm,
+            None => false,
+        })
+        .filter_map(|t| normalize_track(t, None, None, None))
+        .collect();
+
+    let mut tracks = Vec::with_capacity(matched.len());
+    merge_dedup_artist_tracks(&mut tracks, matched);
+
+    Ok(ArtistTopPage {
+        tracks,
+        total: None,
+        next_index,
+    })
 }
 
 pub fn parse_artist_albums_page_json(
@@ -1197,6 +1289,31 @@ impl DeezerClient {
         )
     }
 
+    pub fn fetch_artist_all_tracks(
+        &self,
+        artist_id: u64,
+        artist_name: &str,
+        index: usize,
+        limit: usize,
+    ) -> Result<ArtistTopPage, DeezerError> {
+        let trimmed = artist_name.trim();
+        if trimmed.is_empty() {
+            return Ok(ArtistTopPage::default());
+        }
+        let ttl = Duration::from_secs(DETAIL_CACHE_TTL_SECS);
+        let lim = limit.max(1);
+        let encoded: String = url::form_urlencoded::byte_serialize(trimmed.as_bytes()).collect();
+        let search_url = format!(
+            "{DEEZER_API_BASE}/search/track?q={encoded}&limit={lim}&index={index}"
+        );
+        self.fetch_and_parse(
+            &format!("artist_all:{artist_id}:idx:{index}:lim:{lim}"),
+            &search_url,
+            ttl,
+            |json| parse_artist_all_tracks_page_json(json, artist_id, trimmed, index),
+        )
+    }
+
     pub fn fetch_artist_top(&self, artist_id: u64) -> Result<DeezerArtistDetail, DeezerError> {
         let ttl = Duration::from_secs(DETAIL_CACHE_TTL_SECS);
         let artist_url = format!("{DEEZER_API_BASE}/artist/{artist_id}");
@@ -1227,6 +1344,10 @@ impl DeezerClient {
             albums: albums_page.albums,
             albums_total: albums_page.total,
             albums_next_index: albums_page.next_index,
+            all_tracks: Vec::new(),
+            all_tracks_loaded: false,
+            all_tracks_total: None,
+            all_tracks_next_index: None,
         })
     }
 }
@@ -1825,5 +1946,81 @@ mod tests {
         // Variant present in the source title is allowed.
         let m2 = pick_best_match("The Smiths", "Heaven Knows I'm Miserable Now (Live)", 215.0, &cands).unwrap();
         assert_eq!(m2.album, "Rank");
+    }
+
+    #[test]
+    fn test_parse_artist_all_tracks_strict_id_filter_dedup_and_pagination() {
+        let page1_json = r#"{
+            "data": [
+                {
+                    "id": 9001,
+                    "title": "  Rain  With Cappuccino ",
+                    "duration": 220,
+                    "artist": { "id": 12345, "name": "Yorushika" },
+                    "album": { "id": 1, "title": "Elma" }
+                },
+                {
+                    "id": 9002,
+                    "title": "Rain With Cappuccino",
+                    "duration": 220,
+                    "artist": { "id": 12345, "name": "Yorushika" },
+                    "album": { "id": 2, "title": "Single Version" }
+                },
+                {
+                    "id": 9003,
+                    "title": "Cover Version",
+                    "duration": 210,
+                    "artist": { "id": 99999, "name": "Yorushika Cover Band" }
+                },
+                {
+                    "id": 9004,
+                    "title": "Different Artist Same Name",
+                    "duration": 200,
+                    "artist": { "id": 77777, "name": "Yorushika" }
+                },
+                {
+                    "id": 9005,
+                    "title": "Hitchcock",
+                    "duration": 222,
+                    "artist": { "id": 0, "name": "  yorushika " }
+                }
+            ],
+            "total": 7,
+            "next": "https://api.deezer.com/search/track?q=artist%3A%22Yorushika%22&strict=on&limit=50&index=5"
+        }"#;
+
+        let p1 = parse_artist_all_tracks_page_json(page1_json, 12345, "Yorushika", 0)
+            .expect("parse all tracks page 1");
+        assert_eq!(p1.total, None);
+        // Advances by raw item count (5), not filtered len (2), so next page skips cleanly
+        assert_eq!(p1.next_index, Some(5));
+        let ids1: Vec<&str> = p1.tracks.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids1, vec!["deezer:9001", "deezer:9005"]);
+
+        let page2_json = r#"{
+            "data": [
+                {
+                    "id": 9099,
+                    "title": "Hitchcock",
+                    "duration": 222,
+                    "artist": { "id": 12345, "name": "Yorushika" }
+                },
+                {
+                    "id": 9006,
+                    "title": "Nautilus",
+                    "duration": 245,
+                    "artist": { "id": 12345, "name": "Yorushika" }
+                }
+            ],
+            "total": 7
+        }"#;
+        let p2 = parse_artist_all_tracks_page_json(page2_json, 12345, "Yorushika", 5)
+            .expect("parse all tracks page 2");
+        assert_eq!(p2.next_index, None);
+
+        let mut merged = p1.tracks;
+        merge_dedup_artist_tracks(&mut merged, p2.tracks);
+        let merged_ids: Vec<&str> = merged.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(merged_ids, vec!["deezer:9001", "deezer:9005", "deezer:9006"]);
     }
 }

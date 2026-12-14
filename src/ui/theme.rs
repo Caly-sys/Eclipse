@@ -56,6 +56,10 @@ mod hex_color {
     }
 }
 
+pub fn parse_hex_color(raw: &str) -> Result<Color32, String> {
+    hex_color::parse_hex_color(raw)
+}
+
 /// Token-driven Theme Engine for Eclipse.
 /// Covers semantic colors, geometry, monospace/CLI mode capabilities, and TOML overrides.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

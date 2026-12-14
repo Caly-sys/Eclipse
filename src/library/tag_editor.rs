@@ -311,6 +311,142 @@ pub fn apply_album_and_cover(
         .map_err(|e| format!("Tags saved to file, but DB update failed: {e}"))
 }
 
+/// Applies non-empty metadata fields and optional cover art returned by a metadata plugin.
+/// Existing file/DB fields are preserved whenever a patch field is `None` or blank.
+pub fn apply_plugin_metadata_patch(
+    db: &crate::library::db::Database,
+    track: &crate::library::model::Track,
+    patch: &crate::plugins::PluginMetadataPatch,
+    cover: Option<Vec<u8>>,
+) -> Result<crate::library::model::Track, String> {
+    let path = Path::new(&track.path);
+    let cur = read_editable_tags(path)?;
+
+    let new_title = patch
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            if cur.title.trim().is_empty() {
+                track.title.clone()
+            } else {
+                cur.title.clone()
+            }
+        });
+    let new_artist = patch
+        .artist
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            if cur.artist.trim().is_empty() {
+                track.artist.clone()
+            } else {
+                cur.artist.clone()
+            }
+        });
+    let new_album = patch
+        .album
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            if cur.album.trim().is_empty() {
+                track.album.clone()
+            } else {
+                cur.album.clone()
+            }
+        });
+
+    let cover_edit = match cover {
+        Some(bytes) if !bytes.is_empty() => {
+            let mime = if bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]) {
+                "image/png"
+            } else {
+                "image/jpeg"
+            };
+            CoverEdit::Replace {
+                bytes,
+                mime: mime.to_string(),
+            }
+        }
+        _ => CoverEdit::Keep,
+    };
+    let has_art_after = match &cover_edit {
+        CoverEdit::Replace { .. } => true,
+        CoverEdit::Keep => track.has_art || cur.cover_bytes.is_some(),
+        CoverEdit::Remove => false,
+    };
+
+    write_track_tags(
+        path,
+        &TrackTagEdit {
+            title: new_title.clone(),
+            artist: new_artist.clone(),
+            album: new_album.clone(),
+            cover: cover_edit,
+        },
+    )?;
+
+    if patch.year.is_some() || patch.track_number.is_some() {
+        if let Ok(mut tf) = Probe::open(path).and_then(|p| p.read()) {
+            let tag_opt = if tf.primary_tag().is_some() {
+                tf.primary_tag_mut()
+            } else {
+                tf.first_tag_mut()
+            };
+            if let Some(tag) = tag_opt {
+                if let Some(y) = patch.year {
+                    tag.set_year(y);
+                }
+                if let Some(n) = patch.track_number {
+                    tag.set_track(n);
+                }
+                let _ = tf.save_to_path(path, WriteOptions::default());
+            }
+        }
+    }
+
+    let meta = fs::metadata(path).map_err(|e| e.to_string())?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
+
+    db.update_track_plugin_metadata(
+        track.id,
+        &new_title,
+        &new_artist,
+        &new_album,
+        patch.year,
+        patch.track_number,
+        has_art_after,
+        meta.len(),
+        mtime,
+    )
+    .map_err(|e| format!("Tags saved to file, but DB update failed: {e}"))?;
+
+    let mut updated = track.clone();
+    updated.title = new_title;
+    updated.artist = new_artist;
+    updated.album = new_album;
+    if let Some(y) = patch.year {
+        updated.year = y;
+    }
+    if let Some(n) = patch.track_number {
+        updated.track_number = n;
+    }
+    updated.has_art = has_art_after;
+    updated.file_size = meta.len();
+    Ok(updated)
+}
+
 /// Blocking: Deezer lookup, download cover, repair file and DB. `Ok(None)` = no confident match.
 pub fn fix_artwork_and_album(
     db: &crate::library::db::Database,

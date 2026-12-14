@@ -3,7 +3,13 @@
 //! - Zero-silence gapless sample splice at exact track boundary
 //! - Equal-power cosine/sine crossfade with short-track & same-album protection
 //! - Anti-click micro-fades on manual track skips & trim/loop jumps
+//!
+//! Signal chain order:
+//! `DeckTrack (decode / ReplayGain / linear resample) -> SpeedPitchProcessor ->`
+//! `MixerInner (crossfade) -> PluginDspBridge (Wave 4 lock-free DSP + safety clamp) ->`
+//! `TapSource / WASAPI Output`
 
+use crate::plugins::PluginDspBridge;
 use rodio::Source;
 use std::collections::VecDeque;
 use std::f32::consts::FRAC_PI_2;
@@ -883,10 +889,21 @@ pub struct ContinuousMixerSource {
     inner: Arc<Mutex<MixerInner>>,
     sample_rate: u32,
     pending_right: Option<f32>,
+    dsp_bridge: Option<Arc<PluginDspBridge>>,
+    block: [f32; 128],
+    block_pos: usize,
+    block_len: usize,
 }
 
 impl ContinuousMixerSource {
     pub fn new(inner: Arc<Mutex<MixerInner>>) -> Self {
+        Self::new_with_dsp(inner, None)
+    }
+
+    pub fn new_with_dsp(
+        inner: Arc<Mutex<MixerInner>>,
+        dsp_bridge: Option<Arc<PluginDspBridge>>,
+    ) -> Self {
         let sample_rate = inner
             .lock()
             .map(|m| m.target_sample_rate)
@@ -895,6 +912,10 @@ impl ContinuousMixerSource {
             inner,
             sample_rate,
             pending_right: None,
+            dsp_bridge,
+            block: [0.0; 128],
+            block_pos: 0,
+            block_len: 0,
         }
     }
 }
@@ -904,9 +925,43 @@ impl Iterator for ContinuousMixerSource {
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
+        if self.block_pos < self.block_len {
+            let s = self.block[self.block_pos];
+            self.block_pos += 1;
+            return Some(s);
+        }
         if let Some(r) = self.pending_right.take() {
             return Some(r);
         }
+
+        if let Some(ref bridge) = self.dsp_bridge {
+            if bridge.should_process() {
+                let (filled, sr) = {
+                    let mut guard = self.inner.lock().ok()?;
+                    let sr = guard.target_sample_rate;
+                    let mut idx = 0usize;
+                    while idx + 1 < self.block.len() {
+                        if let Some(frame) = guard.next_stereo_frame() {
+                            self.block[idx] = frame[0];
+                            self.block[idx + 1] = frame[1];
+                            idx += 2;
+                        } else {
+                            break;
+                        }
+                    }
+                    (idx, sr)
+                };
+                if filled == 0 {
+                    return None;
+                }
+                self.sample_rate = sr;
+                bridge.process_interleaved_rt(&mut self.block[..filled], filled / 2, 2, sr);
+                self.block_pos = 1;
+                self.block_len = filled;
+                return Some(self.block[0]);
+            }
+        }
+
         let mut guard = self.inner.lock().ok()?;
         let frame = guard.next_stereo_frame()?;
         self.pending_right = Some(frame[1]);
@@ -950,6 +1005,8 @@ impl Source for ContinuousMixerSource {
                 .store(frames, Ordering::Release);
             guard.speed_pitch.reset(frames as f64);
             self.pending_right = None;
+            self.block_pos = 0;
+            self.block_len = 0;
             Ok(())
         } else {
             Err(rodio::source::SeekError::NotSupported {

@@ -32,16 +32,18 @@ pub enum SettingsTab {
     Lyrics,
     Streaming,
     Shortcuts,
+    Plugins,
 }
 
 impl SettingsTab {
-    pub const ALL: [SettingsTab; 6] = [
+    pub const ALL: [SettingsTab; 7] = [
         SettingsTab::Appearance,
         SettingsTab::Audio,
         SettingsTab::Library,
         SettingsTab::Lyrics,
         SettingsTab::Streaming,
         SettingsTab::Shortcuts,
+        SettingsTab::Plugins,
     ];
 
     pub fn label(&self) -> &'static str {
@@ -52,6 +54,7 @@ impl SettingsTab {
             SettingsTab::Lyrics => "Lyrics",
             SettingsTab::Streaming => "Streaming",
             SettingsTab::Shortcuts => "Shortcuts",
+            SettingsTab::Plugins => "Plugins",
         }
     }
 }
@@ -329,6 +332,8 @@ pub fn render_settings(
     custom_themes: &[Theme],
     on_reload_themes: &mut bool,
     output_status: Option<&crate::audio::OutputStatus>,
+    plugin_manager: Option<&mut crate::plugins::PluginManager>,
+    on_reload_plugins: Option<&mut bool>,
 ) {
     let old_cfg = cfg.clone();
     let palette = theme.bento_palette();
@@ -441,10 +446,11 @@ pub fn render_settings(
                         updater,
                         custom_themes,
                         on_reload_themes,
+                        plugin_manager.as_deref(),
                     );
                 }
                 SettingsTab::Audio => {
-                    render_audio_tab(ui, cfg, theme, output_status);
+                    render_audio_tab(ui, cfg, theme, output_status, plugin_manager);
                 }
                 SettingsTab::Library => {
                     render_library_tab(ui, cfg, theme, on_rescan, on_add_folder, db, on_refresh_library);
@@ -458,6 +464,19 @@ pub fn render_settings(
                 SettingsTab::Shortcuts => {
                     render_shortcuts_tab(ui, cfg, theme);
                 }
+                SettingsTab::Plugins => {
+                    if let (Some(pm), Some(reload_plugins)) = (plugin_manager, on_reload_plugins) {
+                        crate::ui::views::plugins::render_plugins_tab(
+                            ui,
+                            cfg,
+                            theme,
+                            db,
+                            pm,
+                            on_theme_changed,
+                            reload_plugins,
+                        );
+                    }
+                }
             }
         });
 
@@ -470,6 +489,85 @@ pub fn render_settings(
     }
 }
 
+fn render_theme_preset_card(
+    ui: &mut Ui,
+    preset: &Theme,
+    is_active: bool,
+    active_accent: Color32,
+    badge_text: Option<&str>,
+) -> egui::Response {
+    let card_size = vec2(168.0, 66.0);
+    let (rect, resp) = ui.allocate_exact_size(card_size, egui::Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    let r = Rounding::same(preset.card_rounding.min(8.0));
+    let bg = if resp.hovered() {
+        preset.surface_hover
+    } else {
+        preset.bg_canvas
+    };
+    let stroke = if is_active {
+        Stroke::new(2.0_f32, active_accent)
+    } else {
+        Stroke::new(1.0_f32, preset.border_frame)
+    };
+    ui.painter().rect_filled(rect, r, bg);
+    ui.painter().rect_stroke(rect, r, stroke);
+
+    let swatches = [
+        preset.bg_canvas,
+        preset.bg_player_bar,
+        preset.accent,
+        preset.text_primary,
+    ];
+    for (idx, col) in swatches.iter().enumerate() {
+        let sw_rect = Rect::from_min_size(
+            egui::pos2(rect.min.x + 10.0 + idx as f32 * 18.0, rect.min.y + 10.0),
+            vec2(14.0, 14.0),
+        );
+        ui.painter().rect_filled(sw_rect, Rounding::same(preset.button_rounding.min(3.0)), *col);
+        ui.painter().rect_stroke(
+            sw_rect,
+            Rounding::same(preset.button_rounding.min(3.0)),
+            Stroke::new(1.0_f32, preset.border_frame),
+        );
+    }
+
+    if let Some(badge) = badge_text {
+        let badge_w = (badge.len() as f32 * 6.5 + 10.0).max(26.0);
+        let badge_rect = Rect::from_min_size(
+            egui::pos2(rect.max.x - badge_w - 10.0, rect.min.y + 9.0),
+            vec2(badge_w, 15.0),
+        );
+        ui.painter().rect_filled(
+            badge_rect,
+            Rounding::same(preset.button_rounding.min(4.0)),
+            preset.accent_muted,
+        );
+        ui.painter().text(
+            badge_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            badge,
+            egui::FontId::monospace(9.5),
+            contrast_text_for(preset.accent_muted),
+        );
+    }
+
+    let label_clip = rect.shrink2(vec2(8.0, 0.0));
+    ui.painter().with_clip_rect(label_clip).text(
+        egui::pos2(rect.min.x + 10.0, rect.max.y - 18.0),
+        egui::Align2::LEFT_CENTER,
+        &preset.name,
+        preset.ui_font(12.0),
+        preset.text_primary,
+    );
+
+    resp
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_appearance_tab(
     ui: &mut Ui,
     cfg: &mut AppConfig,
@@ -478,6 +576,7 @@ fn render_appearance_tab(
     updater: Option<&mut crate::updater::UpdaterController>,
     custom_themes: &[Theme],
     on_reload_themes: &mut bool,
+    plugin_manager: Option<&crate::plugins::PluginManager>,
 ) {
     let palette = theme.bento_palette();
     section_header(ui, "THEMES", theme);
@@ -522,78 +621,59 @@ fn render_appearance_tab(
 
             ui.add_space(10.0);
 
+            let has_active_plugin_theme = cfg.plugins.active_theme_plugin_id.is_some();
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
                 for preset in &all_themes {
-                    let is_active = theme.name.eq_ignore_ascii_case(&preset.name)
-                        || (Theme::is_eclipse_dark_name(&cfg.theme)
-                            && Theme::is_eclipse_dark_name(&preset.name));
-                    let card_size = vec2(168.0, 66.0);
-                    let (rect, resp) = ui.allocate_exact_size(card_size, egui::Sense::click());
-                    if resp.hovered() {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                    }
-
-                    let r = Rounding::same(preset.card_rounding.min(8.0));
-                    let bg = if resp.hovered() {
-                        preset.surface_hover
-                    } else {
-                        preset.bg_canvas
-                    };
-                    let stroke = if is_active {
-                        Stroke::new(2.0_f32, palette.accent)
-                    } else {
-                        Stroke::new(1.0_f32, preset.border_frame)
-                    };
-                    ui.painter().rect_filled(rect, r, bg);
-                    ui.painter().rect_stroke(rect, r, stroke);
-
-                    // Miniature swatch strip
-                    let swatches = [
-                        preset.bg_canvas,
-                        preset.bg_player_bar,
-                        preset.accent,
-                        preset.text_primary,
-                    ];
-                    for (idx, col) in swatches.iter().enumerate() {
-                        let sw_rect = Rect::from_min_size(
-                            egui::pos2(rect.min.x + 10.0 + idx as f32 * 18.0, rect.min.y + 10.0),
-                            vec2(14.0, 14.0),
-                        );
-                        ui.painter().rect_filled(sw_rect, Rounding::same(preset.button_rounding.min(3.0)), *col);
-                        ui.painter().rect_stroke(sw_rect, Rounding::same(preset.button_rounding.min(3.0)), Stroke::new(1.0_f32, preset.border_frame));
-                    }
-
-                    if preset.supports_cli_mode {
-                        let badge_rect = Rect::from_min_size(
-                            egui::pos2(rect.max.x - 36.0, rect.min.y + 9.0),
-                            vec2(26.0, 15.0),
-                        );
-                        ui.painter().rect_filled(badge_rect, Rounding::same(preset.button_rounding), preset.accent_muted);
-                        ui.painter().text(
-                            badge_rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            "CLI",
-                            egui::FontId::monospace(9.5),
-                            contrast_text_for(preset.accent_muted),
-                        );
-                    }
-
-                    let label_clip = rect.shrink2(vec2(8.0, 0.0));
-                    ui.painter().with_clip_rect(label_clip).text(
-                        egui::pos2(rect.min.x + 10.0, rect.max.y - 18.0),
-                        egui::Align2::LEFT_CENTER,
-                        &preset.name,
-                        preset.ui_font(12.0),
-                        preset.text_primary,
-                    );
-
-                    if resp.clicked() {
+                    let is_active = !has_active_plugin_theme
+                        && (theme.name.eq_ignore_ascii_case(&preset.name)
+                            || (Theme::is_eclipse_dark_name(&cfg.theme)
+                                && Theme::is_eclipse_dark_name(&preset.name)));
+                    let badge = preset.supports_cli_mode.then_some("CLI");
+                    if render_theme_preset_card(ui, preset, is_active, palette.accent, badge)
+                        .clicked()
+                    {
                         cfg.set_theme(preset.name.clone());
                         *on_theme_changed = true;
                     }
                 }
             });
+
+            if let Some(pm) = plugin_manager {
+                let community_themes = pm.enabled_theme_plugins();
+                if !community_themes.is_empty() {
+                    ui.add_space(12.0);
+                    ui.label(
+                        RichText::new("Community Themes")
+                            .size(12.5)
+                            .strong()
+                            .color(palette.text_secondary),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
+                        for (plugin, plugin_theme) in community_themes {
+                            let is_active = cfg
+                                .plugins
+                                .active_theme_plugin_id
+                                .as_deref()
+                                .is_some_and(|id| id.eq_ignore_ascii_case(&plugin.id));
+                            if render_theme_preset_card(
+                                ui,
+                                plugin_theme,
+                                is_active,
+                                palette.accent,
+                                Some("PLUGIN"),
+                            )
+                            .clicked()
+                            {
+                                cfg.set_theme_plugin(plugin.id.clone());
+                                *on_theme_changed = true;
+                            }
+                        }
+                    });
+                }
+            }
         });
 
     section_header(ui, "PALETTE & GLASS", theme);
@@ -931,6 +1011,18 @@ fn render_appearance_tab(
         },
     );
 
+    section_header(ui, "FULLSCREEN", theme);
+
+    setting_row_card(
+        ui,
+        theme,
+        "Auto-hide top buttons",
+        "Hide Fullscreen top-right controls until you hover the top-right corner (Esc, C, and R remain active).",
+        |ui| {
+            pill_toggle_switch(ui, &mut cfg.fullscreen.auto_hide_top_controls, theme);
+        },
+    );
+
     section_header(ui, "UPDATES", theme);
 
     setting_row_card(
@@ -1037,6 +1129,7 @@ fn render_audio_tab(
     cfg: &mut AppConfig,
     theme: &Theme,
     output_status: Option<&crate::audio::OutputStatus>,
+    plugin_manager: Option<&mut crate::plugins::PluginManager>,
 ) {
     let devices_id = egui::Id::new("eclipse_cached_output_devices");
     let devices = ui.ctx().data_mut(|d| {
@@ -1220,6 +1313,41 @@ fn render_audio_tab(
                 ("rg_album", "RG Album"),
             ];
             segmented_pill_group(ui, &options, &mut cfg.audio.volume_leveling, theme);
+        },
+    );
+
+    // SECTION 4: DSP PLUGINS
+    section_header(ui, "DSP PLUGINS", theme);
+    let active_dsp_count = plugin_manager
+        .as_deref()
+        .map(|pm| pm.active_dsp_count(cfg))
+        .unwrap_or(cfg.plugins.active_dsp_plugin_ids.len());
+    setting_row_card(
+        ui,
+        theme,
+        "Bypass All DSP Plugins",
+        "Instant lock-free safety bypass for all declarative and native audio DSP plugins.",
+        |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = vec2(10.0, 0.0);
+                let (badge_label, badge_bg, badge_fg) = if cfg.plugins.dsp_bypass_all {
+                    ("Bypassed".to_string(), palette.bg_sidebar, palette.text_muted)
+                } else if active_dsp_count > 0 {
+                    (
+                        format!("{active_dsp_count} Active"),
+                        palette.accent,
+                        contrast_text_for(palette.accent),
+                    )
+                } else {
+                    ("None active".to_string(), palette.bg_sidebar, palette.text_secondary)
+                };
+                pill_badge(ui, &badge_label, badge_bg, badge_fg);
+                if pill_toggle_switch(ui, &mut cfg.plugins.dsp_bypass_all, theme).changed() {
+                    if let Some(pm) = plugin_manager {
+                        pm.set_dsp_bypass_all(cfg.plugins.dsp_bypass_all);
+                    }
+                }
+            });
         },
     );
 }
@@ -2101,13 +2229,63 @@ mod tests {
 
     #[test]
     fn test_settings_tab_all_count_and_labels() {
-        assert_eq!(SettingsTab::ALL.len(), 6);
+        assert_eq!(SettingsTab::ALL.len(), 7);
         assert_eq!(SettingsTab::ALL[0].label(), "Appearance");
         assert_eq!(SettingsTab::ALL[1].label(), "Audio");
         assert_eq!(SettingsTab::ALL[2].label(), "Library");
         assert_eq!(SettingsTab::ALL[3].label(), "Lyrics");
         assert_eq!(SettingsTab::ALL[4].label(), "Streaming");
         assert_eq!(SettingsTab::ALL[5].label(), "Shortcuts");
+        assert_eq!(SettingsTab::ALL[6].label(), "Plugins");
+    }
+
+    #[test]
+    fn test_appearance_tab_shows_community_theme_plugins_and_plugins_tab() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let pdir = dir.path().join("midnight");
+        std::fs::create_dir_all(&pdir).unwrap();
+        std::fs::write(
+            pdir.join("plugin.toml"),
+            "id = \"com.test.midnight\"\nname = \"Midnight\"\nversion = \"1.0.0\"\napi_version = \"1\"\nkind = \"theme\"\nentry = \"theme.toml\"\n",
+        )
+        .unwrap();
+        std::fs::write(pdir.join("theme.toml"), "accent = \"#77CCFF\"\n").unwrap();
+
+        let mut mgr = crate::plugins::PluginManager::new(dir.path().to_path_buf(), &[]);
+        let ctx = egui::Context::default();
+        let tab_id = egui::Id::new("eclipse_settings_active_tab");
+        let theme = Theme::eclipse_dark(None);
+
+        for tab in [SettingsTab::Appearance, SettingsTab::Plugins] {
+            let _ = ctx.run(Default::default(), |ctx| {
+                ctx.data_mut(|d| d.insert_temp(tab_id, tab));
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut cfg = AppConfig::default();
+                    cfg.set_theme_plugin("com.test.midnight");
+                    let mut on_rescan = false;
+                    let mut on_add_folder = false;
+                    let mut on_theme_changed = false;
+                    let mut on_reload_themes = false;
+                    let mut on_reload_plugins = false;
+                    render_settings(
+                        ui,
+                        &mut cfg,
+                        &theme,
+                        &mut on_rescan,
+                        &mut on_add_folder,
+                        &mut on_theme_changed,
+                        None,
+                        None,
+                        None,
+                        &[],
+                        &mut on_reload_themes,
+                        None,
+                        Some(&mut mgr),
+                        Some(&mut on_reload_plugins),
+                    );
+                });
+            });
+        }
     }
 
     #[test]
@@ -2166,6 +2344,8 @@ mod tests {
                     &[],
                     &mut on_reload_themes,
                     None,
+                    None,
+                    None,
                 );
             });
         });
@@ -2199,6 +2379,8 @@ mod tests {
                         None,
                         &[],
                         &mut on_reload_themes,
+                        None,
+                        None,
                         None,
                     );
                 }

@@ -52,6 +52,7 @@ pub enum TrackContextMenuAction {
     EditTags(Track),
     EditTrim(Track),
     FixArtwork(Track),
+    IdentifyMetadata(Track),
     RequestDelete(Track),
 }
 
@@ -97,6 +98,7 @@ impl PartialEq for TrackContextMenuAction {
             (Self::EditTags(a), Self::EditTags(b)) => a.id == b.id,
             (Self::EditTrim(a), Self::EditTrim(b)) => a.id == b.id,
             (Self::FixArtwork(a), Self::FixArtwork(b)) => a.id == b.id,
+            (Self::IdentifyMetadata(a), Self::IdentifyMetadata(b)) => a.id == b.id,
             (Self::RequestDelete(a), Self::RequestDelete(b)) => a.id == b.id,
             _ => false,
         }
@@ -234,6 +236,17 @@ pub fn render_track_context_menu(
     state: &mut Option<TrackContextMenuState>,
     playlists: &[Playlist],
     theme: &Theme,
+) -> Option<TrackContextMenuAction> {
+    render_track_context_menu_with_plugins(ctx, state, playlists, theme, false)
+}
+
+/// Renders the floating Track Context Menu with optional plugin-provided actions.
+pub fn render_track_context_menu_with_plugins(
+    ctx: &egui::Context,
+    state: &mut Option<TrackContextMenuState>,
+    playlists: &[Playlist],
+    theme: &Theme,
+    has_metadata_plugins: bool,
 ) -> Option<TrackContextMenuAction> {
     let mut current_state = state.take()?;
 
@@ -430,6 +443,25 @@ pub fn render_track_context_menu(
                     }
                     if fix_resp.hovered() {
                         current_state.is_submenu_open = false;
+                    }
+
+                    if has_metadata_plugins {
+                        let id_resp = context_menu_button(
+                            ui,
+                            Icon::Sparkle,
+                            "Identify Metadata (Plugins)",
+                            false,
+                            &palette,
+                            false,
+                        );
+                        if id_resp.clicked() {
+                            action_to_emit = Some(TrackContextMenuAction::IdentifyMetadata(
+                                current_state.track.clone(),
+                            ));
+                        }
+                        if id_resp.hovered() {
+                            current_state.is_submenu_open = false;
+                        }
                     }
 
                     let trim_resp = context_menu_button(

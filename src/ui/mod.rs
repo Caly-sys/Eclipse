@@ -15,26 +15,33 @@ pub mod icons;
 pub mod lyrics_view;
 pub mod mini_player;
 pub use mini_player as pip;
-pub mod playerbar;
 pub mod resize;
 pub mod right_inspector;
 pub mod romaji;
 pub mod shortcuts;
-pub mod sidebar;
 pub mod theme;
 pub mod titlebar;
 pub mod tray;
 pub mod views;
 
-pub use bento_player_bar::{render_bento_player_dock, BentoPlayerDockAction};
-pub use bento_sidebar::{render_bento_sidebar, BentoSidebarAction};
+pub use bento_player_bar::{
+    current_playback_time, render_bento_player_dock, seek_to, BentoPlayerDockAction,
+    SeekbarDragState,
+};
+pub use bento_sidebar::{render_bento_sidebar, BentoSidebarAction, NavTab};
 pub use bento_theme::{
     apply_bento_visuals, BentoPalette, BG_BAR, BG_CANVAS, BG_CARD, BG_CENTER, BG_DOCK, BG_PANEL,
     BG_SIDEBAR, BENTO_GAP, BENTO_RADIUS, BORDER_SUBTLE, SEAM_DARK, TEXT_MUTED, TEXT_PRIMARY,
     TEXT_SECONDARY,
 };
-pub use context_menu::{render_track_context_menu, TrackContextMenuAction, TrackContextMenuState};
-pub use playerbar::{current_playback_time, seek_to};
+pub use context_menu::{
+    render_track_context_menu, render_track_context_menu_with_plugins, TrackContextMenuAction,
+    TrackContextMenuState,
+};
+pub use resize::{
+    detect_resize_zone, get_resize_strips, handle_frameless_resize, paint_resize_visuals,
+    FramelessResizeState, ResizeStripDef,
+};
 pub use right_inspector::{
     render_right_inspector, InspectorAction, InspectorContext, InspectorTab,
 };
@@ -44,7 +51,6 @@ use crate::config::AppConfig;
 use crate::library::db::Database;
 use crate::library::model::{Playlist, Track};
 use crate::ui::icons::{paint_icon, render_icon, Icon};
-use crate::ui::sidebar::NavTab;
 use crate::ui::theme::Theme;
 use crate::ui::views::*;
 use eframe::App;
@@ -111,6 +117,9 @@ pub struct EclipseApp {
     pub consecutive_stream_failures: u32,
     pub updater: crate::updater::UpdaterController,
     pub custom_themes: Vec<Theme>,
+    pub plugin_manager: crate::plugins::PluginManager,
+    pub scrobble_tracker: crate::plugins::ScrobbleTracker,
+    last_scrobble_tick: Option<Instant>,
     pub cli_mode_active: bool,
     pub cli_prev_fullscreen: bool,
     pub cli_fullscreen_applied_on_start: bool,
@@ -303,8 +312,18 @@ pub(crate) fn should_skip_failed_stream(consecutive_failures: &mut u32, has_next
 
 pub type UmbraApp = EclipseApp;
 
-fn resolve_active_theme(cfg: &AppConfig, custom_themes: &[Theme]) -> Theme {
-    let mut theme = Theme::resolve_theme(&cfg.theme, Some(cfg.accent_color), custom_themes);
+fn resolve_active_theme(
+    cfg: &AppConfig,
+    custom_themes: &[Theme],
+    plugin_manager: &crate::plugins::PluginManager,
+) -> Theme {
+    let mut theme = if let Some(ref plugin_id) = cfg.plugins.active_theme_plugin_id {
+        plugin_manager
+            .active_theme_for(Some(plugin_id))
+            .unwrap_or_else(|| Theme::eclipse_dark(Some(cfg.accent_color)))
+    } else {
+        Theme::resolve_theme(&cfg.theme, Some(cfg.accent_color), custom_themes)
+    };
     theme.apply_color_overrides(&cfg.appearance.terminal_colors, &cfg.lyrics.lyrics_colors);
     theme
 }
@@ -329,7 +348,11 @@ impl EclipseApp {
             cur_fs,
         );
         if let Some(fs) = res.fullscreen_cmd {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(fs));
+            if fs {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+            } else {
+                resize::exit_fullscreen_to_windowed(ctx);
+            }
         }
     }
 
@@ -337,9 +360,35 @@ impl EclipseApp {
         let fonts = fonts::setup_custom_fonts();
         cc.egui_ctx.set_fonts(fonts);
 
-        let cfg = AppConfig::load();
+        let mut cfg = AppConfig::load();
         let custom_themes = Theme::load_custom_themes_from_dir(&Theme::themes_dir());
-        let theme = resolve_active_theme(&cfg, &custom_themes);
+        let mut plugin_manager =
+            crate::plugins::PluginManager::default_in_app_data(&cfg.plugins.disabled_plugin_ids);
+        plugin_manager.set_repaint_ctx(cc.egui_ctx.clone());
+        if let Some(ref active_id) = cfg.plugins.active_theme_plugin_id {
+            if plugin_manager.active_theme_for(Some(active_id)).is_none() {
+                cfg.plugins.active_theme_plugin_id = None;
+                let _ = cfg.save();
+            }
+        }
+        if let Some(ref active_vis_id) = cfg.plugins.active_visualizer_plugin_id {
+            if plugin_manager
+                .active_visualizer_for(Some(active_vis_id))
+                .is_none()
+            {
+                cfg.plugins.active_visualizer_plugin_id = None;
+                let _ = cfg.save();
+            }
+        }
+        plugin_manager.sync_active_theme_watcher(
+            cfg.plugins.active_theme_plugin_id.as_deref(),
+            Some(cc.egui_ctx.clone()),
+        );
+        plugin_manager.sync_active_visualizer_watcher(
+            cfg.plugins.active_visualizer_plugin_id.as_deref(),
+            Some(cc.egui_ctx.clone()),
+        );
+        let theme = resolve_active_theme(&cfg, &custom_themes, &plugin_manager);
         let cli_mode_active = theme.supports_cli_mode;
         let (db, db_error_banner) = match Database::open() {
             Ok(db) => (db, None),
@@ -360,6 +409,11 @@ impl EclipseApp {
 
         let mut player = PlayerController::new(&cfg);
         player.set_lyrics_db(db.clone());
+        plugin_manager.load_all_settings(&db);
+        plugin_manager.attach_dsp_bridge(player.dsp_bridge());
+        plugin_manager.sync_dsp_chain(&mut cfg);
+        plugin_manager.sync_active_dsp_watchers(&cfg, Some(cc.egui_ctx.clone()));
+        player.set_plugin_lyrics_providers(plugin_manager.lyrics_handle());
         player.apply_audio_settings(&cfg.audio);
 
         let (scan_tx, scan_rx) = channel();
@@ -461,6 +515,9 @@ impl EclipseApp {
             consecutive_stream_failures: 0,
             updater,
             custom_themes,
+            plugin_manager,
+            scrobble_tracker: crate::plugins::ScrobbleTracker::default(),
+            last_scrobble_tick: None,
             cli_mode_active,
             cli_prev_fullscreen: false,
             cli_fullscreen_applied_on_start: false,
@@ -1252,6 +1309,7 @@ impl EclipseApp {
 
         let mut close_modal = false;
         let mut save_requested = false;
+        let mut delete_requested = false;
 
         let (inner_res, outside_closed) = render_modal_shell(
             ctx,
@@ -1264,6 +1322,7 @@ impl EclipseApp {
                 ui.spacing_mut().item_spacing = vec2(0.0, 12.0);
                 let mut do_save = false;
                 let mut do_cancel = false;
+                let mut do_delete = false;
 
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
@@ -1394,6 +1453,19 @@ impl EclipseApp {
                 }
 
                 ui.horizontal(|ui| {
+                    let delete_btn = egui::Button::new(
+                        RichText::new("Delete playlist")
+                            .size(12.0_f32)
+                            .color(Color32::from_rgb(248, 113, 113)),
+                    )
+                    .fill(Color32::TRANSPARENT)
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(239, 68, 68, 120)))
+                    .rounding(Rounding::same(8.0_f32))
+                    .min_size(vec2(104.0_f32, 30.0_f32));
+                    if ui.add(delete_btn).clicked() {
+                        do_delete = true;
+                    }
+
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
                         let save_fg = theme::contrast_text_for(palette.accent);
@@ -1426,18 +1498,25 @@ impl EclipseApp {
                     });
                 });
 
-                (do_save, do_cancel)
+                (do_save, do_cancel, do_delete)
             },
         );
 
         if outside_closed {
             close_modal = true;
-        } else if let Some((do_save, do_cancel)) = inner_res {
+        } else if let Some((do_save, do_cancel, do_delete)) = inner_res {
             save_requested = do_save;
+            delete_requested = do_delete;
             close_modal = do_cancel;
         }
 
         if close_modal {
+            return;
+        }
+
+        if delete_requested {
+            self.delete_playlist_by_id(state.playlist_id);
+            ctx.request_repaint();
             return;
         }
 
@@ -2700,7 +2779,7 @@ impl EclipseApp {
                 .set_output_text("Reset terminal & lyrics colors to theme preset defaults");
         }
         if reapply_colors {
-            self.theme = resolve_active_theme(&self.cfg, &self.custom_themes);
+            self.theme = resolve_active_theme(&self.cfg, &self.custom_themes, &self.plugin_manager);
         }
         if cli_action.config_changed {
             self.player.apply_lyrics_settings(&self.cfg.lyrics);
@@ -3643,224 +3722,62 @@ impl EclipseApp {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ResizeStripDef {
-    pub direction: egui::ResizeDirection,
-    pub cursor: egui::CursorIcon,
-    pub rect: Rect,
-}
+/// Partitions the workspace area `ws_rect` into hard-bounded sidebar, center, and optional right inspector rects.
+/// Guarantees none of the three columns can expand into or push a sibling off-screen.
+pub fn compute_workspace_columns(
+    ws_rect: Rect,
+    screen_width: f32,
+    sidebar_collapsed: bool,
+    show_inspector: bool,
+) -> (Rect, Rect, Option<Rect>) {
+    let total_w = ws_rect.width().max(0.0);
+    let sidebar_w = (if sidebar_collapsed { 64.0_f32 } else { 220.0_f32 }).min(total_w);
+    let inspector_enabled = show_inspector && screen_width >= 1080.0_f32;
+    let inspector_w = if inspector_enabled {
+        310.0_f32.min((total_w - sidebar_w - 300.0_f32).max(0.0))
+    } else {
+        0.0
+    };
+    let center_w = (total_w - sidebar_w - inspector_w).max(0.0);
 
-/// Computes the 8 non-overlapping resize strips pinned to the screen rect.
-/// Priority: Corners are evaluated first to permit diagonal sizing.
-pub fn get_resize_strips(screen: Rect) -> [ResizeStripDef; 8] {
-    [
-        // Corners first (priority over edges):
-        // 1. NorthWest: 12x12 at top-left
-        ResizeStripDef {
-            direction: egui::ResizeDirection::NorthWest,
-            cursor: egui::CursorIcon::ResizeNwSe,
-            rect: Rect::from_min_size(screen.min, vec2(12.0_f32, 12.0_f32)),
-        },
-        // 2. NorthEast: 4x4 at top-right (leaves -, □, and × 100% cleanly clickable)
-        ResizeStripDef {
-            direction: egui::ResizeDirection::NorthEast,
-            cursor: egui::CursorIcon::ResizeNeSw,
-            rect: Rect::from_min_max(
-                pos2(screen.max.x - 4.0_f32, screen.min.y),
-                pos2(screen.max.x, screen.min.y + 4.0_f32),
-            ),
-        },
-        // 3. SouthWest: 12x12 at bottom-left
-        ResizeStripDef {
-            direction: egui::ResizeDirection::SouthWest,
-            cursor: egui::CursorIcon::ResizeNeSw,
-            rect: Rect::from_min_max(
-                pos2(screen.min.x, screen.max.y - 12.0_f32),
-                pos2(screen.min.x + 12.0_f32, screen.max.y),
-            ),
-        },
-        // 4. SouthEast: 12x12 at bottom-right
-        ResizeStripDef {
-            direction: egui::ResizeDirection::SouthEast,
-            cursor: egui::CursorIcon::ResizeNwSe,
-            rect: Rect::from_min_max(
-                pos2(screen.max.x - 12.0_f32, screen.max.y - 12.0_f32),
-                screen.max,
-            ),
-        },
-        // Edges (between the corners, never overlapping corner areas):
-        // 5. West (left): 6px wide
-        ResizeStripDef {
-            direction: egui::ResizeDirection::West,
-            cursor: egui::CursorIcon::ResizeHorizontal,
-            rect: Rect::from_min_max(
-                pos2(screen.min.x, screen.min.y + 12.0_f32),
-                pos2(screen.min.x + 6.0_f32, screen.max.y - 12.0_f32),
-            ),
-        },
-        // 6. East (right): 6px wide
-        ResizeStripDef {
-            direction: egui::ResizeDirection::East,
-            cursor: egui::CursorIcon::ResizeHorizontal,
-            rect: Rect::from_min_max(
-                pos2(screen.max.x - 6.0_f32, screen.min.y + 4.0_f32),
-                pos2(screen.max.x, screen.max.y - 12.0_f32),
-            ),
-        },
-        // 7. South (bottom): 6px tall
-        ResizeStripDef {
-            direction: egui::ResizeDirection::South,
-            cursor: egui::CursorIcon::ResizeVertical,
-            rect: Rect::from_min_max(
-                pos2(screen.min.x + 12.0_f32, screen.max.y - 6.0_f32),
-                pos2(screen.max.x - 12.0_f32, screen.max.y),
-            ),
-        },
-        // 8. North (top): 4px tall
-        ResizeStripDef {
-            direction: egui::ResizeDirection::North,
-            cursor: egui::CursorIcon::ResizeVertical,
-            rect: Rect::from_min_max(
-                pos2(screen.min.x + 12.0_f32, screen.min.y),
-                pos2(screen.max.x - 4.0_f32, screen.min.y + 4.0_f32),
-            ),
-        },
-    ]
-}
+    let sidebar_rect = Rect::from_min_max(
+        ws_rect.min,
+        pos2(ws_rect.min.x + sidebar_w, ws_rect.max.y),
+    );
+    let center_rect = Rect::from_min_max(
+        pos2(sidebar_rect.max.x, ws_rect.min.y),
+        pos2(sidebar_rect.max.x + center_w, ws_rect.max.y),
+    );
+    let insp_rect = (inspector_w > 0.0).then(|| {
+        Rect::from_min_max(
+            pos2(center_rect.max.x, ws_rect.min.y),
+            ws_rect.max,
+        )
+    });
 
-/// Hit-tests a pointer coordinate against the 8 resize zones of a frameless window.
-/// Priority: Corners are evaluated before edges to permit diagonal sizing.
-pub fn detect_resize_zone(
-    rect: Rect,
-    pos: egui::Pos2,
-) -> Option<(Rect, egui::ResizeDirection, egui::CursorIcon)> {
-    if !rect.contains(pos) {
-        return None;
-    }
-
-    for strip in get_resize_strips(rect) {
-        if strip.rect.contains(pos) {
-            return Some((strip.rect, strip.direction, strip.cursor));
-        }
-    }
-
-    None
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct FramelessResizeState {
-    pub active_resize_cursor: Option<egui::CursorIcon>,
-    pub resize_claimed_pointer: bool,
-    pub active_strip: Option<(Rect, egui::ResizeDirection, egui::CursorIcon)>,
-}
-
-impl FramelessResizeState {
-    pub fn is_resizing(&self) -> bool {
-        self.active_resize_cursor.is_some() || self.resize_claimed_pointer
-    }
-}
-
-/// Paint subtle edge hairline and non-interactive bottom-right corner grip on `Order::Foreground`.
-/// Strictly paint-only—ZERO interactive widgets, ZERO Area allocations, never steals clicks.
-pub fn paint_resize_visuals(
-    ctx: &egui::Context,
-    screen: Rect,
-    active_strip: Option<(Rect, egui::ResizeDirection, egui::CursorIcon)>,
-    accent: Color32,
-) {
-    let painter = ctx.layer_painter(egui::LayerId::new(
-        egui::Order::Foreground,
-        egui::Id::new("frameless_resize_visuals"),
-    ));
-
-    // Subtle bottom-right diagonal corner grip indicator (always painted when not fullscreen/maximized)
-    let grip_color = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 100);
-    let grip_stroke = Stroke::new(1.5_f32, grip_color);
-    let br = screen.max;
-    for offset in [4.0_f32, 8.0_f32, 12.0_f32] {
-        painter.line_segment(
-            [pos2(br.x - offset, br.y - 2.0_f32), pos2(br.x - 2.0_f32, br.y - offset)],
-            grip_stroke,
-        );
-    }
-
-    // Paint active edge hairline when hovering a resize zone
-    if let Some((strip_rect, dir, _)) = active_strip {
-        let stroke_color = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 150);
-        let stroke = Stroke::new(2.0_f32, stroke_color);
-
-        match dir {
-            egui::ResizeDirection::North => {
-                painter.line_segment(
-                    [pos2(strip_rect.min.x, strip_rect.min.y + 1.0_f32), pos2(strip_rect.max.x, strip_rect.min.y + 1.0_f32)],
-                    stroke,
-                );
-            }
-            egui::ResizeDirection::South => {
-                painter.line_segment(
-                    [pos2(strip_rect.min.x, strip_rect.max.y - 1.0_f32), pos2(strip_rect.max.x, strip_rect.max.y - 1.0_f32)],
-                    stroke,
-                );
-            }
-            egui::ResizeDirection::West => {
-                painter.line_segment(
-                    [pos2(strip_rect.min.x + 1.0_f32, strip_rect.min.y), pos2(strip_rect.min.x + 1.0_f32, strip_rect.max.y)],
-                    stroke,
-                );
-            }
-            egui::ResizeDirection::East => {
-                painter.line_segment(
-                    [pos2(strip_rect.max.x - 1.0_f32, strip_rect.min.y), pos2(strip_rect.max.x - 1.0_f32, strip_rect.max.y)],
-                    stroke,
-                );
-            }
-            _ => {
-                painter.rect_stroke(strip_rect, Rounding::ZERO, stroke);
-            }
-        }
-    }
-}
-
-/// Zero-Area pure pointer frameless window resize handler.
-/// Uses pure ctx.input pointer coordinates—ZERO egui::Area allocations and ZERO interactive overlays.
-/// Dispatches BeginResize at the start of update() before titlebar drag logic.
-pub fn handle_frameless_resize(
-    ctx: &egui::Context,
-    is_fullscreen: bool,
-    has_modal: bool,
-) -> FramelessResizeState {
-    let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or_default());
-    let is_fullscreen_vp = ctx.input(|i| i.viewport().fullscreen.unwrap_or_default());
-    if is_fullscreen || is_maximized || is_fullscreen_vp || has_modal {
-        return FramelessResizeState::default();
-    }
-
-    let screen = ctx.screen_rect();
-    if screen.width() < 30.0_f32 || screen.height() < 30.0_f32 {
-        return FramelessResizeState::default();
-    }
-
-    let hover_pos = ctx.input(|i| i.pointer.hover_pos());
-    let resize_zone = hover_pos.and_then(|pos| detect_resize_zone(screen, pos));
-
-    let mut state = FramelessResizeState::default();
-
-    if let Some((strip_rect, dir, cursor)) = resize_zone {
-        state.active_resize_cursor = Some(cursor);
-        state.active_strip = Some((strip_rect, dir, cursor));
-
-        if ctx.input(|i| i.pointer.primary_pressed()) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
-            state.resize_claimed_pointer = true;
-        }
-
-        ctx.set_cursor_icon(cursor);
-    }
-
-    state
+    (sidebar_rect, center_rect, insp_rect)
 }
 
 impl EclipseApp {
+    fn delete_playlist_by_id(&mut self, id: i64) {
+        if let Ok(Some(old_cover)) = self.db.get_playlist_cover_path(id) {
+            self.art_manager.invalidate_path(&old_cover);
+        }
+        crate::library::db::delete_playlist_cover_files(
+            &crate::library::db::playlist_covers_dir(),
+            id,
+        );
+        let _ = self.db.delete_playlist(id);
+        self.reload_data();
+        if self.playlists_state.selected_playlist_id == Some(id) {
+            self.playlists_state.selected_playlist_id = None;
+        }
+        if self.current_tab == NavTab::Playlist(id) {
+            self.navigate_to(NavTab::Playlists);
+        }
+        self.set_status("Deleted playlist");
+    }
+
     fn handle_explore_search_action(&mut self, action: crate::ui::views::streams::ExploreSearchAction) {
         use crate::ui::views::streams::{ArtistSubTab, ExploreDrilldown, ExploreSearchAction as A, ExploreTab};
         let bump = |app: &Self, kind: &str, key: &str, title: &str, sub: &str, cover: Option<&str>| {
@@ -3977,6 +3894,134 @@ impl App for EclipseApp {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
 
+        let plugin_poll = self.plugin_manager.poll(&mut self.cfg, Some(ctx));
+        if plugin_poll.reload_completed {
+            self.plugin_manager.load_all_settings(&self.db);
+        }
+        if plugin_poll.theme_updated {
+            self.theme = resolve_active_theme(&self.cfg, &self.custom_themes, &self.plugin_manager);
+            let mut next_cli = self.cli_mode_active;
+            cli_mode::sync_cli_mode_on_theme_change(&mut next_cli, &self.theme);
+            self.set_cli_mode_active(ctx, next_cli);
+        }
+        if let Some(updated) = plugin_poll.identified_track {
+            if let Some(t) = self.tracks.iter_mut().find(|t| t.id == updated.id) {
+                *t = updated.clone();
+            }
+            self.player.update_track_metadata_in_queue(
+                updated.id,
+                &updated.title,
+                &updated.artist,
+                &updated.album,
+                updated.has_art,
+            );
+            self.tab_tracks_cache.invalidate();
+            self.art_manager.invalidate_path(&updated.path);
+        }
+        if let Some(msg) = plugin_poll.toast_message {
+            self.set_status(&msg);
+        }
+
+        // Tick scrobble tracker off-audio-thread (debounced start + 50%/240s scrobble threshold)
+        {
+            let now = Instant::now();
+            let dt_secs = self
+                .last_scrobble_tick
+                .replace(now)
+                .map(|prev| now.duration_since(prev).as_secs_f64().min(1.0))
+                .unwrap_or(0.0);
+
+            let (scrobble_info, scrobble_key, is_playing, pos_secs, presence_source) =
+                if !self.player.playback_source.is_stream() {
+                    if let Some(t) = self.player.current_track() {
+                        let filename = std::path::Path::new(&t.path)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("")
+                            .to_string();
+                        (
+                            Some(crate::plugins::PluginTrackInfo {
+                                title: t.display_title().to_string(),
+                                artist: t.display_artist().to_string(),
+                                album: t.album.clone(),
+                                duration_secs: t.duration_secs,
+                                filename,
+                            }),
+                            Some(t.path.clone()),
+                            self.player.engine.is_playing(),
+                            self.player.engine.position().as_secs_f64(),
+                            "local".to_string(),
+                        )
+                    } else {
+                        (None, None, false, 0.0, String::new())
+                    }
+                } else if let Some(ref st) = self.player.active_stream_track {
+                    let (playing, pos) = self
+                        .stream_controller
+                        .active_state
+                        .as_ref()
+                        .map(|s| (s.is_playing, s.position_secs))
+                        .unwrap_or((false, 0.0));
+                    (
+                        Some(crate::plugins::PluginTrackInfo {
+                            title: st.display_title().to_string(),
+                            artist: st.display_artist().to_string(),
+                            album: st.album.clone(),
+                            duration_secs: st.duration_secs,
+                            filename: String::new(),
+                        }),
+                        Some(format!("stream:{}:{}", st.provider, st.id)),
+                        playing,
+                        pos,
+                        st.provider.clone(),
+                    )
+                } else {
+                    (None, None, false, 0.0, String::new())
+                };
+
+            let presence_state = scrobble_info.as_ref().map(|info| {
+                let now_secs = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                crate::plugins::PluginPresenceState {
+                    title: info.title.clone(),
+                    artist: info.artist.clone(),
+                    album: info.album.clone(),
+                    duration_secs: info.duration_secs.max(0.0).round() as u64,
+                    position_secs: pos_secs.max(0.0).round() as u64,
+                    is_playing,
+                    source: presence_source,
+                    now_secs,
+                }
+            });
+            self.plugin_manager.tick_presence(presence_state);
+
+            let actions = self.scrobble_tracker.tick(
+                scrobble_info.as_ref(),
+                scrobble_key.as_deref(),
+                is_playing,
+                pos_secs,
+                dt_secs,
+            );
+            if let Some(info) = scrobble_info {
+                if actions.fire_track_start {
+                    self.plugin_manager.emit_playback_event(
+                        "on_track_start",
+                        info.clone(),
+                        Some(ctx.clone()),
+                    );
+                }
+                if actions.fire_scrobble {
+                    self.plugin_manager.emit_playback_event(
+                        "on_scrobble",
+                        info,
+                        Some(ctx.clone()),
+                    );
+                }
+            }
+        }
+
         if self.cfg.appearance.overlay_enabled {
             self.overlay_art.sync(ctx, self.cfg.appearance.overlay_image_path.as_deref());
         } else {
@@ -3991,8 +4036,10 @@ impl App for EclipseApp {
         // Apply auto-fullscreen once on first frame if app booted directly into CLI Mode
         if !self.cli_fullscreen_applied_on_start {
             self.cli_fullscreen_applied_on_start = true;
+            let started_fs = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+            resize::mark_booted_in_fullscreen(started_fs);
             if self.cli_mode_active && self.theme.supports_cli_mode {
-                self.cli_prev_fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+                self.cli_prev_fullscreen = false;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
             }
         }
@@ -4006,6 +4053,7 @@ impl App for EclipseApp {
                 && self.trim_editor_modal.is_none()
                 && !self.updater.show_modal
                 && !crate::ui::views::settings::is_capturing_shortcut(ctx)
+                && !self.streams_state.search.open
                 && !ctx.wants_keyboard_input()
                 && ctx.input(|i| i.key_pressed(egui::Key::Escape))
             {
@@ -4316,6 +4364,17 @@ impl App for EclipseApp {
             || self.trim_editor_modal.is_some()
             || self.updater.show_modal
             || crate::ui::views::settings::is_capturing_shortcut(ctx);
+        if !suppress_global && self.is_cinematic_fullscreen {
+            let fs_keys = crate::ui::views::fullscreen::handle_fullscreen_shortcuts(
+                ctx,
+                self.cfg.fullscreen.show_lyrics,
+            );
+            if fs_keys.exit_fullscreen {
+                crate::ui::views::fullscreen::reset_top_controls_hover_state(ctx);
+                self.is_cinematic_fullscreen = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+            }
+        }
         let shortcut = shortcuts::handle_shortcuts(
             ctx,
             &mut self.player,
@@ -4346,6 +4405,10 @@ impl App for EclipseApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!cur_fs));
             } else {
                 self.is_cinematic_fullscreen = !self.is_cinematic_fullscreen;
+                crate::ui::views::fullscreen::reset_top_controls_hover_state(ctx);
+                if !self.is_cinematic_fullscreen {
+                    crate::ui::views::fullscreen::set_config_popover_open(ctx, false);
+                }
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.is_cinematic_fullscreen));
             }
         }
@@ -4366,15 +4429,6 @@ impl App for EclipseApp {
         if shortcut.toggle_cli_mode && self.theme.supports_cli_mode {
             let next_active = !self.cli_mode_active;
             self.set_cli_mode_active(ctx, next_active);
-        }
-
-        // Escape exits Cinematic Fullscreen
-        if !suppress_global
-            && self.is_cinematic_fullscreen
-            && ctx.input(|i| i.key_pressed(egui::Key::Escape))
-        {
-            self.is_cinematic_fullscreen = false;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
         }
 
         // Secondary instance IPC signal: Re-open window if user launches Eclipse again
@@ -4490,12 +4544,13 @@ impl App for EclipseApp {
         let mut on_add_folder = false;
         let mut on_theme_changed = false;
         let mut on_reload_themes = false;
+        let mut on_reload_plugins = false;
         let mut on_cli_back = false;
         let mut on_toggle_fav = None;
         let mut on_play_track = None;
         let mut on_create_playlist = None;
         let mut on_edit_playlist = None;
-        let mut on_delete_playlist = None;
+        let mut on_add_track: Option<(i64, i64)> = None;
         let mut on_refresh_library = false;
         let mut on_navigate = None;
         let mut on_close = false;
@@ -4508,19 +4563,27 @@ impl App for EclipseApp {
 
         if self.is_cinematic_fullscreen {
             let mut on_exit_fullscreen = false;
+            let prev_fs_cfg = self.cfg.fullscreen.clone();
             let fullscreen_frame = egui::Frame::none().fill(Color32::BLACK);
             egui::CentralPanel::default().frame(fullscreen_frame).show(ctx, |ui| {
-                crate::ui::views::fullscreen::render_cinematic_fullscreen(
+                crate::ui::views::fullscreen::render_cinematic_fullscreen_with_config(
                     ui,
                     &mut self.player,
                     &self.theme,
                     &mut self.art_manager,
                     &mut self.ambient_blur_cache,
+                    &mut self.cfg.fullscreen,
                     &mut on_exit_fullscreen,
                 );
             });
 
+            if self.cfg.fullscreen != prev_fs_cfg {
+                let _ = self.cfg.save();
+            }
+
             if on_exit_fullscreen {
+                crate::ui::views::fullscreen::set_config_popover_open(ctx, false);
+                crate::ui::views::fullscreen::reset_top_controls_hover_state(ctx);
                 self.is_cinematic_fullscreen = false;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
             }
@@ -4557,16 +4620,26 @@ impl App for EclipseApp {
                     .fill(palette.bg_bar)
                     .inner_margin(egui::Margin { left: h_pad, right: h_pad, top: 5.0, bottom: 5.0 })
                     .show(ui, |ui| {
-                        if resize_state.resize_claimed_pointer {
-                            let search_rect_id = ui.id().with("titlebar_search_rect_cache");
-                            ui.data_mut(|d| d.insert_temp(search_rect_id, Rect::EVERYTHING));
-                        }
                         let update_badge = self.updater.badge_label();
                         let mut on_open_update = false;
-                        let search_submitted = titlebar::render_titlebar(
+                        let is_explore_view = self.current_tab == NavTab::Spotify && !is_cli_mode;
+                        let search_hint = if is_explore_view {
+                            "Search tracks, albums, artists..."
+                        } else {
+                            "Search your library..."
+                        };
+                        let capture_arrows = is_explore_view && self.streams_state.search.open;
+                        let active_query = if is_explore_view {
+                            &mut self.streams_state.explore_search_input
+                        } else {
+                            &mut self.search_query
+                        };
+                        let search_outcome = titlebar::render_titlebar(
                             ui,
                             &self.theme,
-                            &mut self.search_query,
+                            active_query,
+                            search_hint,
+                            capture_arrows,
                             &mut on_scan,
                             &mut self.focus_search,
                             can_back,
@@ -4582,15 +4655,62 @@ impl App for EclipseApp {
                             self.theme.supports_cli_mode,
                             &mut on_cli_back,
                         );
-                        if search_submitted
-                            && !suppress_global
-                            && !self.search_query.trim().is_empty()
-                            && !matches!(
-                                self.current_tab,
-                                NavTab::Songs | NavTab::Albums | NavTab::Artists | NavTab::Genres
-                            )
-                        {
-                            self.navigate_to(NavTab::Songs);
+                        if !is_explore_view {
+                            self.streams_state.search.open = false;
+                            if search_outcome.submitted
+                                && !suppress_global
+                                && !self.search_query.trim().is_empty()
+                                && !matches!(
+                                    self.current_tab,
+                                    NavTab::Songs | NavTab::Albums | NavTab::Artists | NavTab::Genres
+                                )
+                            {
+                                self.navigate_to(NavTab::Songs);
+                            }
+                        } else {
+                            if !self.streams_state.search.recents_loaded
+                                || self.streams_state.search.recents_dirty
+                            {
+                                self.streams_state.search.reload_recents(&self.db);
+                            }
+                            if search_outcome.focused_or_edited || search_outcome.cleared {
+                                self.streams_state.search.open = true;
+                            }
+                            if let Some(anchor) = search_outcome.anchor_rect {
+                                let input_id = search_outcome
+                                    .input_id
+                                    .unwrap_or_else(|| egui::Id::new("titlebar_search_input"));
+                                let keys = views::streams::ExploreSearchKeys {
+                                    down: search_outcome.nav_down,
+                                    up: search_outcome.nav_up,
+                                    enter: search_outcome.submitted,
+                                };
+                                let submit = views::streams::render_explore_search_popover(
+                                    ctx,
+                                    ctx.screen_rect(),
+                                    anchor,
+                                    input_id,
+                                    &palette,
+                                    &mut self.streams_state.search,
+                                    &self.streams_state.explore_search_input,
+                                    keys,
+                                    &mut self.stream_controller,
+                                    &mut self.art_manager,
+                                );
+                                if let Some(q) = submit.filter(|q| !q.trim().is_empty()) {
+                                    self.streams_state.explore_search_input = q.trim().to_string();
+                                    self.streams_state.active_tab =
+                                        views::streams::ExploreTab::Search;
+                                    self.streams_state.drilldown = None;
+                                    self.streams_state.status_msg = None;
+                                    self.stream_controller.search_deezer(
+                                        self.streams_state.explore_search_input.trim(),
+                                    );
+                                }
+                                if let Some(action) = self.streams_state.search.action.take() {
+                                    self.handle_explore_search_action(action);
+                                }
+                            }
                         }
                         if on_open_update {
                             self.updater.show_modal = true;
@@ -4684,13 +4804,19 @@ impl App for EclipseApp {
                         );
                     },
                 );
-                // Keep the frameless window draggable / maximizable from the top edge when windowed
-                if !is_fullscreen && !resize_state.resize_claimed_pointer {
+                // Keep the frameless window draggable / maximizable below the top resize strip
+                if !is_fullscreen
+                    && !resize_state.is_resizing()
+                    && !resize::pointer_in_resize_zone(ctx, ctx.screen_rect(), is_fullscreen)
+                {
+                    let screen_rect = ctx.screen_rect();
                     let canvas_rect = cli_resp.response.rect;
-                    let drag_rect = Rect::from_min_size(
+                    let raw_drag_rect = Rect::from_min_size(
                         canvas_rect.min,
                         vec2(canvas_rect.width(), 22.0_f32.min(canvas_rect.height())),
                     );
+                    let reserve = !resize::is_window_maximized_or_fullscreen(ctx, is_fullscreen);
+                    let drag_rect = resize::titlebar_drag_rect(raw_drag_rect, screen_rect, reserve);
                     let drag_resp = ui.interact(
                         drag_rect,
                         ui.id().with("cli_mode_window_drag"),
@@ -4705,86 +4831,80 @@ impl App for EclipseApp {
                 }
                 self.handle_cli_action(ctx, cli_action, &mut on_theme_changed);
             } else {
-            ui.allocate_ui_with_layout(
-                vec2(ui.available_width(), workspace_height),
-                Layout::top_down(egui::Align::Min),
-                |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                let avail_w = ui.available_width().max(1.0);
+                let (ws_rect, _) =
+                    ui.allocate_exact_size(vec2(avail_w, workspace_height), egui::Sense::hover());
+                let (sidebar_rect, center_rect, insp_rect_opt) = compute_workspace_columns(
+                    ws_rect,
+                    ctx.screen_rect().width(),
+                    self.sidebar_collapsed,
+                    self.right_inspector_open && self.current_tab != NavTab::NowPlaying,
+                );
 
-                        // Column 1: Left Navigation Rail (Bento Sidebar)
-                        // Fixed width layout (resizable false) so egui's internal panel resize does not fight the window's Left edge.
-                        let sidebar_w = if self.sidebar_collapsed { 64.0 } else { 220.0 };
-                        let mut sidebar_action = BentoSidebarAction::default();
+                // Column 1: Left Navigation Rail (Bento Sidebar)
+                let mut sidebar_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt("bento_sidebar_panel")
+                        .max_rect(sidebar_rect)
+                        .layout(Layout::top_down(egui::Align::Min)),
+                );
+                sidebar_ui.set_clip_rect(sidebar_rect);
+                let sidebar_action = render_bento_sidebar(
+                    &mut sidebar_ui,
+                    self.current_tab,
+                    self.sidebar_collapsed,
+                    &self.playlists,
+                    &self.theme,
+                    self.tracks.len(),
+                    self.playlists.len(),
+                    self.cfg.streaming.enable_streaming && self.cfg.streaming.show_spotify,
+                    Some(&mut self.art_manager),
+                );
 
-                        ui.push_id("bento_sidebar_panel", |ui| {
-                            ui.allocate_ui_with_layout(
-                                vec2(sidebar_w, workspace_height),
-                                Layout::top_down(egui::Align::Min),
-                                |ui| {
-                                    sidebar_action = render_bento_sidebar(
-                                        ui,
-                                        self.current_tab,
-                                        self.sidebar_collapsed,
-                                        &self.playlists,
-                                        &self.theme,
-                                        self.tracks.len(),
-                                        self.playlists.len(),
-                                        self.cfg.streaming.enable_streaming && self.cfg.streaming.show_spotify,
-                                        Some(&mut self.art_manager),
-                                    );
-                                },
-                            );
-                        });
+                if sidebar_action.toggle_collapse {
+                    self.sidebar_collapsed = !self.sidebar_collapsed;
+                    self.cfg.appearance.compact_sidebar = self.sidebar_collapsed;
+                    let _ = self.cfg.save();
+                }
+                if let Some(tab) = sidebar_action.new_tab {
+                    self.navigate_to(tab);
+                }
+                if sidebar_action.create_playlist {
+                    let default_name = format!("New Playlist {}", self.playlists.len() + 1);
+                    if let Ok(id) = self.db.create_playlist(&default_name) {
+                        self.reload_data();
+                        self.playlists_state.selected_playlist_id = Some(id);
+                        self.navigate_to(NavTab::Playlist(id));
+                        self.set_status(&format!("Playlist '{}' created", default_name));
+                    }
+                }
 
-                                if sidebar_action.toggle_collapse {
-                                    self.sidebar_collapsed = !self.sidebar_collapsed;
-                                    self.cfg.appearance.compact_sidebar = self.sidebar_collapsed;
-                                    let _ = self.cfg.save();
-                                }
-                                if let Some(tab) = sidebar_action.new_tab {
-                                    self.navigate_to(tab);
-                                }
-                                if sidebar_action.create_playlist {
-                                    let default_name = format!("New Playlist {}", self.playlists.len() + 1);
-                                    if let Ok(id) = self.db.create_playlist(&default_name) {
-                                        self.reload_data();
-                                        self.playlists_state.selected_playlist_id = Some(id);
-                                        self.navigate_to(NavTab::Playlist(id));
-                                        self.set_status(&format!("Playlist '{}' created", default_name));
-                                    }
-                                }
-
-                                // Column 3: Determine Inspector visibility (when open, not in NowPlaying view, and window width >= 1080.0px)
-                                let show_inspector = self.right_inspector_open
-                                    && self.current_tab != NavTab::NowPlaying
-                                    && ui.ctx().screen_rect().width() >= 1080.0;
-                                let inspector_w = if show_inspector { 310.0 } else { 0.0 };
-                                let center_w = if show_inspector {
-                                    (ui.available_width() - inspector_w).max(300.0)
-                                } else {
-                                    ui.available_width()
-                                };
-
-                                // Column 2: Center Content Area (Flush BG_CENTER)
-                                let mut on_trigger_scan = false;
-
-                                ui.push_id("main_content_panel", |ui| {
-                                    ui.allocate_ui_with_layout(
-                                        vec2(center_w, workspace_height),
-                                        Layout::top_down(egui::Align::Min),
-                                        |ui| {
-                                        let center_frame = if self.current_tab == NavTab::Home || self.current_tab == NavTab::Spotify {
-                                            egui::Frame::none()
-                                                .fill(palette.bg_center)
-                                                .rounding(Rounding::ZERO)
-                                                .stroke(Stroke::NONE)
-                                                .inner_margin(egui::Margin::ZERO)
-                                        } else {
-                                            palette.panel_frame()
-                                        };
-                                        let center_resp = center_frame.show(ui, |ui| {
-                                            match self.current_tab {
+                // Column 2: Center Content Area (Flush BG_CENTER, strictly clipped to center_rect)
+                let mut on_trigger_scan = false;
+                let mut center_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt("main_content_panel")
+                        .max_rect(center_rect)
+                        .layout(Layout::top_down(egui::Align::Min)),
+                );
+                center_ui.set_clip_rect(center_rect);
+                let center_frame = if matches!(
+                    self.current_tab,
+                    NavTab::Home
+                        | NavTab::Spotify
+                        | NavTab::Playlists
+                        | NavTab::Playlist(_)
+                ) {
+                    egui::Frame::none()
+                        .fill(palette.bg_center)
+                        .rounding(Rounding::ZERO)
+                        .stroke(Stroke::NONE)
+                        .inner_margin(egui::Margin::ZERO)
+                } else {
+                    palette.panel_frame()
+                };
+                center_frame.show(&mut center_ui, |ui| {
+                    match self.current_tab {
                                 NavTab::Home => {
                                     render_home(
                                         ui,
@@ -4800,12 +4920,14 @@ impl App for EclipseApp {
                                     );
                                 }
                                 NavTab::NowPlaying => {
-                                    render_now_playing(
+                                    render_now_playing_with_plugins(
                                         ui,
                                         &mut self.player,
                                         &self.theme,
                                         &mut self.art_manager,
                                         Some(&self.stream_controller),
+                                        Some(&mut self.cfg),
+                                        Some(&mut self.plugin_manager),
                                     );
                                 }
                                 NavTab::Songs => {
@@ -4996,6 +5118,7 @@ impl App for EclipseApp {
                                         ui,
                                         &self.playlists,
                                         &playlist_tracks,
+                                        &self.tracks,
                                         &mut self.playlists_state,
                                         &mut self.player,
                                         &mut self.stream_controller,
@@ -5004,7 +5127,7 @@ impl App for EclipseApp {
                                         &mut on_toggle_fav,
                                         &mut on_create_playlist,
                                         &mut on_edit_playlist,
-                                        &mut on_delete_playlist,
+                                        &mut on_add_track,
                                         &mut self.track_context_menu,
                                     );
                                 }
@@ -5029,6 +5152,7 @@ impl App for EclipseApp {
                                         ui,
                                         &pl,
                                         &playlist_tracks,
+                                        &self.tracks,
                                         &mut self.playlists_state,
                                         &mut self.player,
                                         &mut self.stream_controller,
@@ -5036,7 +5160,7 @@ impl App for EclipseApp {
                                         &mut self.art_manager,
                                         &mut on_toggle_fav,
                                         &mut on_edit_playlist,
-                                        &mut on_delete_playlist,
+                                        &mut on_add_track,
                                         &mut self.track_context_menu,
                                     );
                                 }
@@ -5064,11 +5188,17 @@ impl App for EclipseApp {
                                         &self.custom_themes,
                                         &mut on_reload_themes,
                                         Some(&out_status),
+                                        Some(&mut self.plugin_manager),
+                                        Some(&mut on_reload_plugins),
                                     );
                                     if self.cfg.appearance.terminal_colors != old_term_colors
                                         || self.cfg.lyrics.lyrics_colors != old_lyric_colors
                                     {
-                                        self.theme = resolve_active_theme(&self.cfg, &self.custom_themes);
+                                        self.theme = resolve_active_theme(
+                                            &self.cfg,
+                                            &self.custom_themes,
+                                            &self.plugin_manager,
+                                        );
                                         if let Err(e) = self.cfg.save() {
                                             eprintln!("[WARN] Failed to save config: {e}");
                                         }
@@ -5124,14 +5254,12 @@ impl App for EclipseApp {
                                 NavTab::About => {
                                     render_about(ui, &self.theme);
                                 }
-                            }
-                        });
-                        if self.cfg.appearance.overlay_enabled && self.cfg.appearance.overlay_in_full_ui {
-                            self.overlay_art.paint(ui, center_resp.response.rect, &self.cfg.appearance);
-                        }
-                    },
-                );
-            });
+                    }
+                });
+                if self.cfg.appearance.overlay_enabled && self.cfg.appearance.overlay_in_full_ui {
+                    self.overlay_art
+                        .paint(&center_ui, center_rect, &self.cfg.appearance);
+                }
 
                 if let Some(tab) = on_navigate {
                     self.navigate_to(tab);
@@ -5142,58 +5270,57 @@ impl App for EclipseApp {
                 }
 
                 // Column 3: Right Inspector Panel (flush with 1.0px SEAM_DARK left divider)
-                if show_inspector {
-                    ui.push_id("right_inspector_panel", |ui| {
-                        let (insp_rect, _) = ui.allocate_exact_size(vec2(inspector_w, workspace_height), egui::Sense::hover());
-                        let left_seam = Rect::from_min_max(
-                            pos2(insp_rect.min.x, insp_rect.min.y),
-                            pos2(insp_rect.min.x + 1.0, insp_rect.max.y),
-                        );
-                        ui.painter().rect_filled(left_seam, Rounding::ZERO, palette.seam);
+                if let Some(insp_rect) = insp_rect_opt {
+                    let left_seam = Rect::from_min_max(
+                        pos2(insp_rect.min.x, insp_rect.min.y),
+                        pos2(insp_rect.min.x + 1.0, insp_rect.max.y),
+                    );
+                    ui.painter().rect_filled(left_seam, Rounding::ZERO, palette.seam);
 
-                        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(insp_rect), |ui| {
-                            ui.set_clip_rect(insp_rect);
-                            let mut insp_ctx = InspectorContext {
-                                player: &mut self.player,
-                                stream_controller: Some(&self.stream_controller),
-                                art_manager: &mut self.art_manager,
-                                theme: &self.theme,
-                                active_tab: self.right_inspector_tab,
-                            };
-                            let (new_tab, insp_action) = render_right_inspector(ui, &mut insp_ctx);
-                            self.right_inspector_tab = new_tab;
-                            match insp_action {
-                                InspectorAction::None => {},
-                                InspectorAction::SeekTo(secs) => {
-                                    seek_to(&mut self.player, Some(&self.stream_controller), secs);
-                                },
-                                InspectorAction::PlayUpcomingIndex(idx) => {
-                                    self.player.play_index(idx);
-                                },
-                                InspectorAction::ToggleFavorite(track_id) => {
-                                    on_toggle_fav = Some(track_id);
-                                },
-                                InspectorAction::OpenFullscreen => {
-                                    on_enter_fullscreen = true;
-                                },
-                                InspectorAction::SearchLyricsOnline => {
-                                    self.navigate_to(NavTab::NowPlaying);
-                                    let search_open_id = egui::Id::new("now_playing_lyrics_search_open");
-                                    let search_query_id = egui::Id::new("now_playing_lyrics_search_query");
-                                    ui.data_mut(|d| {
-                                        d.insert_temp(search_open_id, true);
-                                        if let Some(track) = self.player.current_track() {
-                                            d.insert_temp(search_query_id, format!("{} {}", track.display_title(), track.display_artist()).trim().to_string());
-                                        }
-                                    });
-                                },
-                            }
-                        });
-                    });
+                    let mut insp_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .id_salt("right_inspector_panel")
+                            .max_rect(insp_rect)
+                            .layout(Layout::top_down(egui::Align::Min)),
+                    );
+                    insp_ui.set_clip_rect(insp_rect);
+
+                    let mut insp_ctx = InspectorContext {
+                        player: &mut self.player,
+                        stream_controller: Some(&self.stream_controller),
+                        art_manager: &mut self.art_manager,
+                        theme: &self.theme,
+                        active_tab: self.right_inspector_tab,
+                    };
+                    let (new_tab, insp_action) = render_right_inspector(&mut insp_ui, &mut insp_ctx);
+                    self.right_inspector_tab = new_tab;
+                    match insp_action {
+                        InspectorAction::None => {},
+                        InspectorAction::SeekTo(secs) => {
+                            seek_to(&mut self.player, Some(&self.stream_controller), secs);
+                        },
+                        InspectorAction::PlayUpcomingIndex(idx) => {
+                            self.player.play_index(idx);
+                        },
+                        InspectorAction::ToggleFavorite(track_id) => {
+                            on_toggle_fav = Some(track_id);
+                        },
+                        InspectorAction::OpenFullscreen => {
+                            on_enter_fullscreen = true;
+                        },
+                        InspectorAction::SearchLyricsOnline => {
+                            self.navigate_to(NavTab::NowPlaying);
+                            let search_open_id = egui::Id::new("now_playing_lyrics_search_open");
+                            let search_query_id = egui::Id::new("now_playing_lyrics_search_query");
+                            ui.data_mut(|d| {
+                                d.insert_temp(search_open_id, true);
+                                if let Some(track) = self.player.current_track() {
+                                    d.insert_temp(search_query_id, format!("{} {}", track.display_title(), track.display_artist()).trim().to_string());
+                                }
+                            });
+                        },
+                    }
                 }
-            });
-        },
-    );
             }
 
     // 3. BOTTOM PLAYER DOCK (flush edge-to-edge, 75.0px height)
@@ -5247,6 +5374,7 @@ impl App for EclipseApp {
         }
 
         if on_enter_fullscreen {
+            crate::ui::views::fullscreen::reset_top_controls_hover_state(ctx);
             self.is_cinematic_fullscreen = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
         }
@@ -5288,12 +5416,28 @@ impl App for EclipseApp {
 
         if on_reload_themes {
             self.custom_themes = Theme::load_custom_themes_from_dir(&Theme::themes_dir());
-            self.theme = resolve_active_theme(&self.cfg, &self.custom_themes);
+            self.theme = resolve_active_theme(&self.cfg, &self.custom_themes, &self.plugin_manager);
             self.set_status(&format!("Reloaded {} custom theme(s)", self.custom_themes.len()));
         }
 
+        if on_reload_plugins {
+            self.plugin_manager
+                .reload_async(self.cfg.plugins.disabled_plugin_ids.clone(), ctx.clone());
+        }
+
         if on_theme_changed {
-            self.theme = resolve_active_theme(&self.cfg, &self.custom_themes);
+            self.theme = resolve_active_theme(&self.cfg, &self.custom_themes, &self.plugin_manager);
+            self.plugin_manager.sync_active_theme_watcher(
+                self.cfg.plugins.active_theme_plugin_id.as_deref(),
+                Some(ctx.clone()),
+            );
+            self.plugin_manager.sync_active_visualizer_watcher(
+                self.cfg.plugins.active_visualizer_plugin_id.as_deref(),
+                Some(ctx.clone()),
+            );
+            self.plugin_manager.sync_dsp_chain(&mut self.cfg);
+            self.plugin_manager
+                .sync_active_dsp_watchers(&self.cfg, Some(ctx.clone()));
             let mut next_cli = self.cli_mode_active;
             cli_mode::sync_cli_mode_on_theme_change(&mut next_cli, &self.theme);
             self.set_cli_mode_active(ctx, next_cli);
@@ -5331,26 +5475,14 @@ impl App for EclipseApp {
             }
         }
 
-        if let Some(id) = on_edit_playlist {
-            self.open_playlist_editor(ctx, id);
+        if let Some((pl_id, track_id)) = on_add_track {
+            let _ = self.db.add_track_to_playlist(pl_id, track_id);
+            self.reload_data();
+            self.set_status("Added track to playlist");
         }
 
-        if let Some(id) = on_delete_playlist {
-            if let Ok(Some(old_cover)) = self.db.get_playlist_cover_path(id) {
-                self.art_manager.invalidate_path(&old_cover);
-            }
-            crate::library::db::delete_playlist_cover_files(
-                &crate::library::db::playlist_covers_dir(),
-                id,
-            );
-            let _ = self.db.delete_playlist(id);
-            self.reload_data();
-            if self.playlists_state.selected_playlist_id == Some(id) {
-                self.playlists_state.selected_playlist_id = None;
-            }
-            if self.current_tab == NavTab::Playlist(id) {
-                self.navigate_to(NavTab::Playlists);
-            }
+        if let Some(id) = on_edit_playlist {
+            self.open_playlist_editor(ctx, id);
         }
 
         // Render Desktop PiP Overlay Viewport Window
@@ -5389,7 +5521,13 @@ impl App for EclipseApp {
         }
 
         // Render Floating Track Context Menu Overlay (Portal)
-        if let Some(action) = render_track_context_menu(ctx, &mut self.track_context_menu, &self.playlists, &self.theme) {
+        if let Some(action) = render_track_context_menu_with_plugins(
+            ctx,
+            &mut self.track_context_menu,
+            &self.playlists,
+            &self.theme,
+            self.plugin_manager.has_capability("metadata"),
+        ) {
             match action {
                 TrackContextMenuAction::PlayNext(track) => {
                     self.player.enqueue_track(track, true);
@@ -5466,6 +5604,17 @@ impl App for EclipseApp {
                         }
                         ctx.request_repaint();
                     });
+                }
+                TrackContextMenuAction::IdentifyMetadata(track) => {
+                    self.track_context_menu = None;
+                    if self
+                        .plugin_manager
+                        .identify_track_async(track, self.db.clone(), ctx.clone())
+                    {
+                        self.set_status("Identifying metadata via plugins...");
+                    } else {
+                        self.set_status("No metadata plugins enabled");
+                    }
                 }
                 TrackContextMenuAction::EditTrim(track) => {
                     self.track_context_menu = None;
@@ -5572,15 +5721,19 @@ impl App for EclipseApp {
         }
 
         // Paint resize visuals and ensure active resize cursor icon is applied at the very end of update
-        if !self.is_cinematic_fullscreen && !ctx.input(|i| i.viewport().maximized.unwrap_or_default()) {
+        if !resize::is_window_maximized_or_fullscreen(ctx, self.is_cinematic_fullscreen) {
             paint_resize_visuals(ctx, ctx.screen_rect(), resize_state.active_strip, palette.accent);
         }
         if let Some(cursor) = resize_state.active_resize_cursor {
-            ctx.set_cursor_icon(cursor);
+            ctx.output_mut(|o| o.cursor_icon = cursor);
         }
     }
 
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        self.plugin_manager.shutdown_presence();
+        if let Some(gl) = gl {
+            self.plugin_manager.destroy_visualizer_gl(gl);
+        }
         self.stream_controller.shutdown();
         if let Some(track) = self.player.current_track() {
             self.cfg.last_played_track_id = Some(track.id);
@@ -5731,6 +5884,9 @@ mod tests {
             consecutive_stream_failures: 0,
             updater: crate::updater::UpdaterController::new_for_test(),
             custom_themes: Vec::new(),
+            plugin_manager: crate::plugins::PluginManager::empty_for_tests(),
+            scrobble_tracker: crate::plugins::ScrobbleTracker::default(),
+            last_scrobble_tick: None,
             cli_mode_active: false,
             cli_prev_fullscreen: false,
             cli_fullscreen_applied_on_start: false,
@@ -5858,6 +6014,9 @@ mod tests {
             consecutive_stream_failures: 0,
             updater: crate::updater::UpdaterController::new_for_test(),
             custom_themes: Vec::new(),
+            plugin_manager: crate::plugins::PluginManager::empty_for_tests(),
+            scrobble_tracker: crate::plugins::ScrobbleTracker::default(),
+            last_scrobble_tick: None,
             cli_mode_active: false,
             cli_prev_fullscreen: false,
             cli_fullscreen_applied_on_start: false,
@@ -5961,6 +6120,9 @@ mod tests {
             consecutive_stream_failures: 0,
             updater: crate::updater::UpdaterController::new_for_test(),
             custom_themes: Vec::new(),
+            plugin_manager: crate::plugins::PluginManager::empty_for_tests(),
+            scrobble_tracker: crate::plugins::ScrobbleTracker::default(),
+            last_scrobble_tick: None,
             cli_mode_active: false,
             cli_prev_fullscreen: false,
             cli_fullscreen_applied_on_start: false,
@@ -6033,6 +6195,9 @@ mod tests {
             consecutive_stream_failures: 0,
             updater: crate::updater::UpdaterController::new_for_test(),
             custom_themes: Vec::new(),
+            plugin_manager: crate::plugins::PluginManager::empty_for_tests(),
+            scrobble_tracker: crate::plugins::ScrobbleTracker::default(),
+            last_scrobble_tick: None,
             cli_mode_active: false,
             cli_prev_fullscreen: false,
             cli_fullscreen_applied_on_start: false,
@@ -6149,6 +6314,9 @@ mod tests {
             consecutive_stream_failures: 0,
             updater: crate::updater::UpdaterController::new_for_test(),
             custom_themes: Vec::new(),
+            plugin_manager: crate::plugins::PluginManager::empty_for_tests(),
+            scrobble_tracker: crate::plugins::ScrobbleTracker::default(),
+            last_scrobble_tick: None,
             cli_mode_active: false,
             cli_prev_fullscreen: false,
             cli_fullscreen_applied_on_start: false,
@@ -6181,76 +6349,76 @@ mod tests {
     fn test_detect_resize_zone_corners_and_edges() {
         let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 700.0));
 
-        // 1. Top-Left corner (12x12 grab zone)
+        // 1. Top-Left corner (14x14 grab zone)
         let tl = detect_resize_zone(screen, egui::pos2(5.0, 5.0));
         assert!(tl.is_some(), "Must detect Top-Left corner");
         if let Some((z, dir, cur)) = tl {
             assert_eq!(dir, egui::ResizeDirection::NorthWest);
             assert_eq!(cur, egui::CursorIcon::ResizeNwSe);
-            assert_eq!(z.size(), egui::vec2(12.0, 12.0));
+            assert_eq!(z.size(), egui::vec2(resize::CORNER_MARGIN, resize::CORNER_MARGIN));
         }
 
-        // 2. Top-Right corner (4x4 grab zone)
-        let tr = detect_resize_zone(screen, egui::pos2(998.0, 2.0));
+        // 2. Top-Right corner (14x14 grab zone)
+        let tr = detect_resize_zone(screen, egui::pos2(995.0, 4.0));
         assert!(tr.is_some(), "Must detect Top-Right corner");
         if let Some((z, dir, cur)) = tr {
             assert_eq!(dir, egui::ResizeDirection::NorthEast);
             assert_eq!(cur, egui::CursorIcon::ResizeNeSw);
-            assert_eq!(z.size(), egui::vec2(4.0, 4.0));
+            assert_eq!(z.size(), egui::vec2(resize::CORNER_MARGIN, resize::CORNER_MARGIN));
         }
 
-        // 3. Bottom-Left corner (12x12 grab zone)
+        // 3. Bottom-Left corner (14x14 grab zone)
         let bl = detect_resize_zone(screen, egui::pos2(5.0, 695.0));
         assert!(bl.is_some(), "Must detect Bottom-Left corner");
         if let Some((z, dir, cur)) = bl {
             assert_eq!(dir, egui::ResizeDirection::SouthWest);
             assert_eq!(cur, egui::CursorIcon::ResizeNeSw);
-            assert_eq!(z.size(), egui::vec2(12.0, 12.0));
+            assert_eq!(z.size(), egui::vec2(resize::CORNER_MARGIN, resize::CORNER_MARGIN));
         }
 
-        // 4. Bottom-Right corner (12x12 grab zone)
+        // 4. Bottom-Right corner (14x14 grab zone)
         let br = detect_resize_zone(screen, egui::pos2(995.0, 695.0));
         assert!(br.is_some(), "Must detect Bottom-Right corner");
         if let Some((z, dir, cur)) = br {
             assert_eq!(dir, egui::ResizeDirection::SouthEast);
             assert_eq!(cur, egui::CursorIcon::ResizeNwSe);
-            assert_eq!(z.size(), egui::vec2(12.0, 12.0));
+            assert_eq!(z.size(), egui::vec2(resize::CORNER_MARGIN, resize::CORNER_MARGIN));
         }
 
-        // 5. Top edge (4px outer thickness)
+        // 5. Top edge (8px outer thickness)
         let top = detect_resize_zone(screen, egui::pos2(500.0, 2.0));
         assert!(top.is_some(), "Must detect Top edge");
         if let Some((z, dir, cur)) = top {
             assert_eq!(dir, egui::ResizeDirection::North);
             assert_eq!(cur, egui::CursorIcon::ResizeVertical);
-            assert_eq!(z.height(), 4.0);
+            assert_eq!(z.height(), resize::EDGE_MARGIN);
         }
 
-        // 6. Bottom edge (6px outer thickness)
+        // 6. Bottom edge (8px outer thickness)
         let btm = detect_resize_zone(screen, egui::pos2(500.0, 697.0));
         assert!(btm.is_some(), "Must detect Bottom edge");
         if let Some((z, dir, cur)) = btm {
             assert_eq!(dir, egui::ResizeDirection::South);
             assert_eq!(cur, egui::CursorIcon::ResizeVertical);
-            assert_eq!(z.height(), 6.0);
+            assert_eq!(z.height(), resize::EDGE_MARGIN);
         }
 
-        // 7. Left edge (6px outer thickness)
+        // 7. Left edge (8px outer thickness)
         let left = detect_resize_zone(screen, egui::pos2(3.0, 350.0));
         assert!(left.is_some(), "Must detect Left edge");
         if let Some((z, dir, cur)) = left {
             assert_eq!(dir, egui::ResizeDirection::West);
             assert_eq!(cur, egui::CursorIcon::ResizeHorizontal);
-            assert_eq!(z.width(), 6.0);
+            assert_eq!(z.width(), resize::EDGE_MARGIN);
         }
 
-        // 8. Right edge (6px outer thickness)
+        // 8. Right edge (8px outer thickness)
         let right = detect_resize_zone(screen, egui::pos2(997.0, 350.0));
         assert!(right.is_some(), "Must detect Right edge");
         if let Some((z, dir, cur)) = right {
             assert_eq!(dir, egui::ResizeDirection::East);
             assert_eq!(cur, egui::CursorIcon::ResizeHorizontal);
-            assert_eq!(z.width(), 6.0);
+            assert_eq!(z.width(), resize::EDGE_MARGIN);
         }
 
         // Interior positions must be ignored
@@ -6452,6 +6620,9 @@ mod tests {
             consecutive_stream_failures: 0,
             updater: crate::updater::UpdaterController::new_for_test(),
             custom_themes: Vec::new(),
+            plugin_manager: crate::plugins::PluginManager::empty_for_tests(),
+            scrobble_tracker: crate::plugins::ScrobbleTracker::default(),
+            last_scrobble_tick: None,
             cli_mode_active: false,
             cli_prev_fullscreen: false,
             cli_fullscreen_applied_on_start: false,
@@ -6536,6 +6707,9 @@ mod tests {
             consecutive_stream_failures: 0,
             updater: crate::updater::UpdaterController::new_for_test(),
             custom_themes: Vec::new(),
+            plugin_manager: crate::plugins::PluginManager::empty_for_tests(),
+            scrobble_tracker: crate::plugins::ScrobbleTracker::default(),
+            last_scrobble_tick: None,
             cli_mode_active: false,
             cli_prev_fullscreen: false,
             cli_fullscreen_applied_on_start: false,
@@ -6627,6 +6801,9 @@ mod tests {
             consecutive_stream_failures: 0,
             updater: crate::updater::UpdaterController::new_for_test(),
             custom_themes: Vec::new(),
+            plugin_manager: crate::plugins::PluginManager::empty_for_tests(),
+            scrobble_tracker: crate::plugins::ScrobbleTracker::default(),
+            last_scrobble_tick: None,
             cli_mode_active: false,
             cli_prev_fullscreen: false,
             cli_fullscreen_applied_on_start: false,
@@ -6736,6 +6913,9 @@ mod tests {
             consecutive_stream_failures: 0,
             updater: crate::updater::UpdaterController::new_for_test(),
             custom_themes: Vec::new(),
+            plugin_manager: crate::plugins::PluginManager::empty_for_tests(),
+            scrobble_tracker: crate::plugins::ScrobbleTracker::default(),
+            last_scrobble_tick: None,
             cli_mode_active: false,
             cli_prev_fullscreen: false,
             cli_fullscreen_applied_on_start: false,
@@ -6908,6 +7088,9 @@ mod tests {
             consecutive_stream_failures: 0,
             updater: crate::updater::UpdaterController::new_for_test(),
             custom_themes: Vec::new(),
+            plugin_manager: crate::plugins::PluginManager::empty_for_tests(),
+            scrobble_tracker: crate::plugins::ScrobbleTracker::default(),
+            last_scrobble_tick: None,
             cli_mode_active: false,
             cli_prev_fullscreen: false,
             cli_fullscreen_applied_on_start: false,
@@ -7041,6 +7224,77 @@ mod tests {
             "Player dock bottom ({}) must align flush with screen bottom ({})",
             dock_wrapper_rect.max.y,
             screen.max.y
+        );
+    }
+
+    #[test]
+    fn test_workspace_columns_partition_and_overflow_isolation() {
+        for (w, collapsed) in [(1150.0, false), (1150.0, true), (1080.0, false), (1080.0, true)] {
+            let ws = Rect::from_min_size(pos2(0.0, 36.0), vec2(w, 609.0));
+            let (sidebar, center, insp_opt) = compute_workspace_columns(ws, w, collapsed, true);
+            let insp = insp_opt.expect("Inspector must be visible >= 1080px");
+            assert_eq!(sidebar.min.x, ws.min.x);
+            assert_eq!(sidebar.max.x, center.min.x);
+            assert_eq!(center.max.x, insp.min.x);
+            assert_eq!(insp.max.x, ws.max.x);
+            assert_eq!(insp.width(), 310.0);
+        }
+
+        // Below 1080px, inspector hides cleanly and center fills remaining space
+        let narrow = Rect::from_min_size(pos2(0.0, 36.0), vec2(960.0, 600.0));
+        let (sidebar, center, insp_opt) = compute_workspace_columns(narrow, 960.0, false, true);
+        assert!(insp_opt.is_none());
+        assert_eq!(sidebar.max.x, center.min.x);
+        assert_eq!(center.max.x, narrow.max.x);
+
+        // Headless CentralPanel render with an overflowing center widget must not clip/shift inspector
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1150.0, 720.0));
+        let mut captured_insp = Rect::NOTHING;
+
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::none())
+                    .show(ctx, |ui| {
+                        let (ws_rect, _) =
+                            ui.allocate_exact_size(vec2(1150.0, 609.0), egui::Sense::hover());
+                        let (_, center_rect, insp_opt) =
+                            compute_workspace_columns(ws_rect, 1150.0, false, true);
+
+                        let mut center_ui = ui.new_child(
+                            egui::UiBuilder::new()
+                                .id_salt("test_center_overflow")
+                                .max_rect(center_rect)
+                                .layout(Layout::top_down(egui::Align::Min)),
+                        );
+                        center_ui.set_clip_rect(center_rect);
+                        center_ui.allocate_exact_size(vec2(1800.0, 40.0), egui::Sense::hover());
+
+                        let insp_rect = insp_opt.unwrap();
+                        let mut insp_ui = ui.new_child(
+                            egui::UiBuilder::new()
+                                .id_salt("test_insp_panel")
+                                .max_rect(insp_rect)
+                                .layout(Layout::top_down(egui::Align::Min)),
+                        );
+                        insp_ui.set_clip_rect(insp_rect);
+                        let (allocated, _) =
+                            insp_ui.allocate_exact_size(vec2(insp_rect.width(), 40.0), egui::Sense::hover());
+                        captured_insp = allocated;
+                    });
+            },
+        );
+
+        assert!(
+            captured_insp.max.x <= screen.max.x + 0.01 && (captured_insp.width() - 310.0).abs() < 0.01,
+            "Inspector rect {:?} must stay completely inside screen {:?}",
+            captured_insp,
+            screen
         );
     }
 }

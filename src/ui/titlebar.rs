@@ -2,11 +2,24 @@
 use crate::ui::theme::{contrast_text_for, readable_accent_fg, Theme};
 use egui::{vec2, Color32, Layout, Rect, RichText, Rounding, Stroke, Ui, UiBuilder};
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TitlebarSearchOutcome {
+    pub submitted: bool,
+    pub focused_or_edited: bool,
+    pub cleared: bool,
+    pub nav_down: bool,
+    pub nav_up: bool,
+    pub anchor_rect: Option<Rect>,
+    pub input_id: Option<egui::Id>,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn render_titlebar(
     ui: &mut Ui,
     theme: &Theme,
     search_query: &mut String,
+    search_hint: &str,
+    capture_vertical_arrows: bool,
     on_scan: &mut bool,
     focus_search: &mut bool,
     can_go_back: bool,
@@ -21,7 +34,7 @@ pub fn render_titlebar(
     cli_mode_active: bool,
     show_cli_back_button: bool,
     on_cli_back: &mut bool,
-) -> bool {
+) -> TitlebarSearchOutcome {
     let palette = theme.bento_palette();
     let item_rounding = Rounding::same(palette.button_rounding);
     let border_stroke = if palette.frame_border_width > 0.0 {
@@ -47,15 +60,27 @@ pub fn render_titlebar(
         }
     });
 
-    // 1. Draggable background hit-testing across entire titlebar
-    let titlebar_id = ui.id().with("titlebar_drag_bg");
-    let titlebar_resp = ui.interact(titlebar_rect, titlebar_id, egui::Sense::click_and_drag());
+    // 1. Draggable background hit-testing across titlebar, reserving top 8px & 14x14 corners for resize
+    let screen_rect = ui.ctx().screen_rect();
+    let reserve_resize = !super::resize::is_window_maximized_or_fullscreen(ui.ctx(), false);
+    let drag_rect = super::resize::titlebar_drag_rect(titlebar_rect, screen_rect, reserve_resize);
+    let pointer_in_resize = super::resize::pointer_in_resize_zone(ui.ctx(), screen_rect, false);
 
-    if titlebar_resp.double_clicked() && !pointer_over_search {
-        let is_maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
-        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
-    } else if titlebar_resp.drag_started_by(egui::PointerButton::Primary) && !pointer_over_search {
-        ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+    let titlebar_id = ui.id().with("titlebar_drag_bg");
+    let titlebar_resp = ui.interact(drag_rect, titlebar_id, egui::Sense::click_and_drag());
+
+    if !pointer_over_search && !pointer_in_resize {
+        if titlebar_resp.double_clicked() {
+            let is_fullscreen = ui.input(|i| i.viewport().fullscreen.unwrap_or(false));
+            if is_fullscreen {
+                super::resize::exit_fullscreen_to_windowed(ui.ctx());
+            } else {
+                let is_maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
+            }
+        } else if titlebar_resp.drag_started_by(egui::PointerButton::Primary) {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
     }
 
     // 2. Child widgets layout (rendered on top of the titlebar hit-test rect)
@@ -194,7 +219,12 @@ pub fn render_titlebar(
 
             // 2. Maximize / Restore Button
             let is_maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
-            let max_icon = if is_maximized { Icon::Restore } else { Icon::Maximize };
+            let is_fullscreen = ui.input(|i| i.viewport().fullscreen.unwrap_or(false));
+            let max_icon = if is_maximized || is_fullscreen {
+                Icon::Restore
+            } else {
+                Icon::Maximize
+            };
             let (max_rect, max_resp) = ui.allocate_exact_size(vec2(32.0, 26.0), egui::Sense::click());
             let (max_bg, max_color) = if max_resp.hovered() {
                 (
@@ -211,7 +241,11 @@ pub fn render_titlebar(
             let max_icon_rect = Rect::from_center_size(max_rect.center(), vec2(11.0, 11.0));
             paint_icon(ui.painter(), max_icon, max_icon_rect, max_color);
             if max_resp.clicked() {
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
+                if is_fullscreen {
+                    super::resize::exit_fullscreen_to_windowed(ui.ctx());
+                } else {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
+                }
             }
 
             // 3. Minimize Button
@@ -372,7 +406,7 @@ pub fn render_titlebar(
 
     if cli_mode_active {
         ui.data_mut(|d| d.remove::<egui::Rect>(search_rect_id));
-        return false;
+        return TitlebarSearchOutcome::default();
     }
 
     // Center Column: Pill Search Bar clamped strictly between left and right titlebar zones.
@@ -390,7 +424,10 @@ pub fn render_titlebar(
     );
     ui.data_mut(|d| d.insert_temp(search_rect_id, search_rect));
 
-    let mut search_submitted = false;
+    let mut outcome = TitlebarSearchOutcome {
+        anchor_rect: Some(search_rect),
+        ..Default::default()
+    };
     let search_rounding = if palette.frame_border_width > 0.0 {
         Rounding::same(palette.button_rounding)
     } else {
@@ -410,29 +447,53 @@ pub fn render_titlebar(
 
                 let edit_w = (search_w - 68.0).max(40.0);
                 let search_id = ui.id().with("titlebar_search_input");
+                outcome.input_id = Some(search_id);
+                if capture_vertical_arrows && ui.ctx().memory(|m| m.has_focus(search_id)) {
+                    ui.ctx().input_mut(|i| {
+                        outcome.nav_down = i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown);
+                        outcome.nav_up = i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp);
+                    });
+                }
+
                 let edit = egui::TextEdit::singleline(search_query)
                     .id(search_id)
-                    .hint_text(RichText::new("Search your library...").color(palette.text_muted))
+                    .hint_text(RichText::new(search_hint).color(palette.text_muted))
                     .text_color(palette.text_primary)
                     .frame(false)
                     .desired_width(edit_w);
                 let edit_resp = ui.add(edit);
 
-                if edit_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    search_submitted = true;
+                if !pointer_in_resize
+                    && (edit_resp.gained_focus() || edit_resp.clicked() || edit_resp.changed())
+                {
+                    outcome.focused_or_edited = true;
+                }
+
+                if (edit_resp.has_focus() || edit_resp.lost_focus())
+                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                {
+                    outcome.submitted = true;
                 }
 
                 if *focus_search {
                     edit_resp.request_focus();
+                    outcome.focused_or_edited = true;
                     *focus_search = false;
                 }
 
                 if !search_query.is_empty() {
-                    let (close_rect, close_resp) = ui.allocate_exact_size(vec2(16.0, 16.0), egui::Sense::click());
-                    let close_color = if close_resp.hovered() { palette.text_primary } else { palette.text_muted };
+                    let (close_rect, close_resp) =
+                        ui.allocate_exact_size(vec2(16.0, 16.0), egui::Sense::click());
+                    let close_color = if close_resp.hovered() {
+                        palette.text_primary
+                    } else {
+                        palette.text_muted
+                    };
                     paint_icon(ui.painter(), Icon::Close, close_rect, close_color);
                     if close_resp.clicked() {
                         search_query.clear();
+                        outcome.cleared = true;
+                        edit_resp.request_focus();
                     }
                 } else {
                     // Pill shortcut badge Ctrl K
@@ -449,7 +510,7 @@ pub fn render_titlebar(
         });
     });
 
-    search_submitted
+    outcome
 }
 
 #[cfg(test)]
@@ -477,6 +538,8 @@ mod tests {
                     ui,
                     &theme,
                     &mut search_query,
+                    "Search your library...",
+                    false,
                     &mut on_scan,
                     &mut focus_search,
                     true,

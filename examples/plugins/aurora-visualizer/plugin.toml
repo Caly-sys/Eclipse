@@ -1,0 +1,8 @@
+id = "eclipse.example.aurora-visualizer"
+name = "Aurora Ribbons"
+version = "1.0.0"
+api_version = "1"
+kind = "visualizer"
+entry = "shader.glsl"
+author = "Eclipse"
+description = "Audio-reactive dark aurora ribbons driven by FFT spectrum bins and theme accent"

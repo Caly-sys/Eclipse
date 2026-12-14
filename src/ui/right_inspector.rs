@@ -17,7 +17,7 @@ use crate::ui::icons::{paint_icon, Icon};
 use crate::ui::lyrics_view::{
     player_lyrics_has_romaji, render_player_lyrics, LyricsViewAction, LyricsViewConfig,
 };
-use crate::ui::playerbar::current_playback_time;
+use crate::ui::bento_player_bar::current_playback_time;
 use crate::ui::theme::Theme;
 use egui::{pos2, vec2, Color32, Rect, RichText, Rounding, ScrollArea, Stroke};
 
@@ -899,7 +899,7 @@ pub fn render_right_inspector(
 ) -> (InspectorTab, InspectorAction) {
     let palette = ctx.theme.bento_palette();
 
-    let panel_w = ui.available_width().clamp(300.0_f32, 320.0_f32);
+    let panel_w = ui.available_width().clamp(180.0_f32, 320.0_f32);
     ui.set_min_width(panel_w);
     ui.set_max_width(panel_w);
     ui.set_clip_rect(ui.max_rect());

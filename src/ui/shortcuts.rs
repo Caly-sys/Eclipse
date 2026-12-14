@@ -2,7 +2,7 @@ use crate::audio::PlayerController;
 use crate::config::{KeybindingsConfig, RepeatMode, ShortcutAction};
 use crate::library::format_time_secs;
 use crate::streams::controller::StreamController;
-use crate::ui::playerbar::{current_playback_time, seek_to};
+use crate::ui::bento_player_bar::{current_playback_time, seek_to};
 use egui::{Context, Event};
 
 #[derive(Default, Debug, Clone, PartialEq, Eq)]

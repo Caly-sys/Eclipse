@@ -113,6 +113,7 @@ pub struct PlayerController {
     pub global_lyrics_offset_ms: i64,
     pub show_spectrum: bool,
     lyrics_db: Option<Database>,
+    plugin_lyrics_providers: Option<crate::plugins::PluginLyricsHandle>,
     lyrics_rx: Receiver<(u64, Option<Lyrics>)>,
     lyrics_tx: Sender<(u64, Option<Lyrics>)>,
     synced_lyrics_rx: Receiver<(u64, Option<SyncedLyrics>)>,
@@ -176,6 +177,7 @@ impl PlayerController {
             global_lyrics_offset_ms: cfg.lyrics.global_lyrics_offset_ms.clamp(-5_000, 5_000),
             show_spectrum: cfg.appearance.show_spectrum_default,
             lyrics_db: None,
+            plugin_lyrics_providers: None,
             lyrics_rx: rx,
             lyrics_tx: tx,
             synced_lyrics_rx: srx,
@@ -235,6 +237,14 @@ impl PlayerController {
 
     pub fn set_lyrics_db(&mut self, db: Database) {
         self.lyrics_db = Some(db);
+    }
+
+    pub fn set_plugin_lyrics_providers(&mut self, handle: crate::plugins::PluginLyricsHandle) {
+        self.plugin_lyrics_providers = Some(handle);
+    }
+
+    pub fn dsp_bridge(&self) -> std::sync::Arc<crate::plugins::PluginDspBridge> {
+        self.engine.dsp_bridge()
     }
 
     pub fn current_lyrics_track_key(&self) -> Option<String> {
@@ -708,6 +718,7 @@ impl PlayerController {
         let tx = self.lyrics_tx.clone();
         let stx = self.synced_lyrics_tx.clone();
         let db_opt = self.lyrics_db.clone();
+        let plugin_lyrics = self.plugin_lyrics_providers.clone();
         let save_local = self.save_lrc_locally;
 
         thread::spawn(move || {
@@ -730,6 +741,48 @@ impl PlayerController {
                     let _ = tx.send((req_id, Some(legacy)));
                 }
                 None => {
+                    let plugin_hit = plugin_lyrics.as_ref().and_then(|handle| {
+                        let filename = track_path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let info = crate::plugins::PluginTrackInfo {
+                            title: title.clone(),
+                            artist: artist.clone(),
+                            album: album.clone(),
+                            duration_secs,
+                            filename,
+                        };
+                        crate::plugins::manager::run_lyrics_plugins(handle, &info)
+                    });
+                    if let Some(res) = plugin_hit {
+                        let raw_opt = res.synced_lrc.or(res.plain);
+                        if let Some(raw_str) = raw_opt.filter(|s| !s.trim().is_empty()) {
+                            let source_label = res
+                                .source
+                                .map(|s| format!("Plugin ({s})"))
+                                .unwrap_or_else(|| "Plugin".to_string());
+                            crate::lyrics::save_to_cache(&track_path, &raw_str);
+                            if save_local {
+                                if let Some(stem) = track_path.file_stem() {
+                                    if let Some(parent) = track_path.parent() {
+                                        let sidecar =
+                                            parent.join(format!("{}.lrc", stem.to_string_lossy()));
+                                        let _ = std::fs::write(sidecar, &raw_str);
+                                    }
+                                }
+                            }
+                            if let Some(ref db) = db_opt {
+                                let _ = db.save_cached_lyrics(&track_key, &raw_str, &source_label);
+                            }
+                            let legacy = Lyrics::parse(&raw_str, &source_label);
+                            let synced = parse_lyrics(&raw_str, LyricsSource::Plugin);
+                            let _ = stx.send((req_id, Some(synced)));
+                            let _ = tx.send((req_id, Some(legacy)));
+                            return;
+                        }
+                    }
                     let _ = stx.send((req_id, None));
                     let _ = tx.send((req_id, None));
                 }
