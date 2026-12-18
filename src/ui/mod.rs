@@ -356,7 +356,10 @@ impl EclipseApp {
         }
     }
 
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        ipc_listener: Option<std::net::TcpListener>,
+    ) -> Self {
         let fonts = fonts::setup_custom_fonts();
         cc.egui_ctx.set_fonts(fonts);
 
@@ -421,12 +424,13 @@ impl EclipseApp {
         // 1. Initialize system tray icon
         let tray_manager = tray::TrayManager::new(cc.egui_ctx.clone());
 
-        // 2. Single-instance IPC listener on localhost
+        // 2. Single-instance IPC listener (pre-bound in main() before window/audio init)
         let (ipc_tx, ipc_rx) = channel();
-        if let Ok(listener) = std::net::TcpListener::bind("127.0.0.1:49281") {
+        if let Some(listener) = ipc_listener {
             let ctx_clone = cc.egui_ctx.clone();
             std::thread::spawn(move || {
                 for stream in listener.incoming().flatten() {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                     let mut reader = std::io::BufReader::new(stream);
                     let mut line = String::new();
                     if std::io::BufRead::read_line(&mut reader, &mut line).is_ok()

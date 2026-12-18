@@ -63,6 +63,33 @@ pub fn get_main_hwnd() -> isize {
         EnumWindows(Some(visible_top_level_proc), target_pid as LPARAM);
     }
 
+    let found_visible = MAIN_HWND.load(Ordering::SeqCst);
+    if found_visible != 0 {
+        return found_visible;
+    }
+
+    // Tertiary pass: restore an already-hidden window belonging to this process
+    unsafe extern "system" fn hidden_eclipse_proc(hwnd: HWND, target_pid_param: LPARAM) -> BOOL {
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == target_pid_param as u32 && GetParent(hwnd) == 0 {
+            let mut title = [0u16; 256];
+            let len = GetWindowTextW(hwnd, title.as_mut_ptr(), 256);
+            if len > 0 {
+                let title_str = String::from_utf16_lossy(&title[..len as usize]);
+                if title_str.contains("Eclipse") {
+                    MAIN_HWND.store(hwnd, Ordering::SeqCst);
+                    return 0;
+                }
+            }
+        }
+        1
+    }
+
+    unsafe {
+        EnumWindows(Some(hidden_eclipse_proc), target_pid as LPARAM);
+    }
+
     MAIN_HWND.load(Ordering::SeqCst)
 }
 
