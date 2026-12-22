@@ -2,6 +2,15 @@
 
 All notable changes to Eclipse are documented in this file.
 
+## [v1.5.1] - 2026-12-22
+
+### Fixed
+- **Win32 Tray Deadlock & Hidden-Window Repaint Spin**: Removed cross-thread `TrackPopupMenuEx` and synchronous `ShowWindow` calls on `MAIN_HWND`, routing tray menu and restore actions to the main UI thread (with non-blocking `ShowWindowAsync` wake), and added a low-overhead 5Hz hidden-in-tray fast path that skips UI layout/painting while minimized to the system tray.
+- **Single-Instance & Hidden-Window Restore**: Added a Windows named mutex (`Local\EclipseMusicPlayer_SingleInstance_v1`), pre-bound local IPC listener, and hidden-window HWND discovery so relaunching Eclipse cleanly restores an existing tray-hidden instance without spawning duplicates.
+- **UI-Thread Filesystem & SQLite Blocking**: Moved `relocate_missing_tracks`, `prune_missing_local_tracks`, and incremental path lookups off the UI thread onto the background scan worker, deduplicated repeated prune passes, added `PRAGMA busy_timeout = 5000`, and updated `LibraryWatcher` to debounce bursts and ignore non-audio sidecar/temp writes (`.lrc`, `.elrc`, `.tmp`, `.part`).
+- **Audio Prequeue Retry Storm**: Guarded failed `prequeue_file_with_meta` paths so missing or unreadable upcoming tracks are attempted once rather than re-decoding synchronously every frame before track end.
+- **Shutdown Hangs, WAL Checkpointing & PiP Resize Churn**: Bounded `StreamController::shutdown()` worker joins to 450ms, added a best-effort non-blocking SQLite WAL checkpoint on exit, and restricted PiP `ViewportCommand::InnerSize` / repaint wakeups to actual size or playback changes.
+
 ## [v1.5.0] - 2026-12-14
 
 ### Added

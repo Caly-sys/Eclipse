@@ -2,7 +2,7 @@
 
 Music, in the dark. Eclipse is a local-first music player for Windows, written in Rust, with a dark purple interface built on [egui](https://github.com/emilk/egui). Point it at your music folder and it stays out of the way.
 
-[![Release](https://img.shields.io/badge/release-v1.5.0-7c3aed?style=flat-square)](https://github.com/Caly-sys/Eclipse/releases/tag/v1.5.0)
+[![Release](https://img.shields.io/badge/release-v1.5.1-7c3aed?style=flat-square)](https://github.com/Caly-sys/Eclipse/releases/tag/v1.5.1)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-3b82f6?style=flat-square)](https://github.com/Caly-sys/Eclipse/releases)
 [![Rust](https://img.shields.io/badge/rust-1.88%2B-ea580c?style=flat-square)](https://www.rust-lang.org)
 [![License](https://img.shields.io/badge/license-MIT-10b981?style=flat-square)](LICENSE)
