@@ -135,6 +135,8 @@ pub struct PlayerController {
     pub history: Vec<usize>,
     /// Ephemeral per-track A-B section loop state (cleared on track change).
     pub ab_loop: AbLoopState,
+    /// Guard preventing repeated synchronous decode attempts on a missing/corrupt upcoming track.
+    prequeue_failed_for_path: Option<std::path::PathBuf>,
 }
 
 impl PlayerController {
@@ -191,6 +193,7 @@ impl PlayerController {
             queue_pos: 0,
             history: Vec::new(),
             ab_loop: AbLoopState::Off,
+            prequeue_failed_for_path: None,
         };
 
         controller.apply_audio_settings(&cfg.audio);
@@ -542,6 +545,7 @@ impl PlayerController {
 
         let track = self.queue[idx].clone();
         let path = Path::new(&track.path);
+        self.clear_prequeue_failure();
         let _ = self.engine.play_file(path, track.duration_secs);
         self.engine.pause();
         self.load_lyrics_for_track(&track);
@@ -556,8 +560,13 @@ impl PlayerController {
         self.play_index_internal(index, true);
     }
 
+    fn clear_prequeue_failure(&mut self) {
+        self.prequeue_failed_for_path = None;
+    }
+
     fn apply_local_track_setup(&mut self, track: &Track) {
         self.ab_loop.clear();
+        self.clear_prequeue_failure();
         self.switch_to_local();
 
         let path = Path::new(&track.path);
@@ -580,6 +589,7 @@ impl PlayerController {
             return;
         }
 
+        self.clear_prequeue_failure();
         self.current_index = Some(index);
 
         // Sync queue_pos to current position in shuffle_order / linear order if requested
@@ -1003,6 +1013,7 @@ impl PlayerController {
 
     pub fn set_shuffle(&mut self, shuffle: bool) {
         self.shuffle = shuffle;
+        self.clear_prequeue_failure();
         if self.shuffle {
             self.rebuild_shuffle();
         } else {
@@ -1018,6 +1029,7 @@ impl PlayerController {
     }
 
     pub fn cycle_repeat(&mut self) {
+        self.clear_prequeue_failure();
         self.repeat = match self.repeat {
             RepeatMode::Off => RepeatMode::All,
             RepeatMode::All => RepeatMode::One,
@@ -1376,22 +1388,13 @@ impl PlayerController {
             }
         }
 
-        // Pre-buffer Deck B ahead of EOF / crossfade point so splice has zero disk latency
+        // Pre-buffer Deck B ahead of EOF / crossfade point so splice has zero disk latency.
+        // Guard failed paths so a missing/corrupt next track is only attempted once.
         let prequeue_window_ms = ((self.engine.crossfade_sec() * 1000.0) as u64).saturating_add(1500);
         if self.should_prequeue_gapless()
             && self.engine.is_approaching_eof(Duration::from_millis(prequeue_window_ms))
         {
-            if let Some(next_idx) = self.peek_next_index() {
-                if let Some(next_track) = self.queue.get(next_idx) {
-                    let _ = self.engine.prequeue_file_with_meta(
-                        Path::new(&next_track.path),
-                        next_track.duration_secs,
-                        &next_track.album,
-                        next_track.trim_start_ms,
-                        next_track.trim_end_ms,
-                    );
-                }
-            }
+            self.try_prequeue_upcoming_track();
         }
 
         let is_playing = self.engine.is_playing();
@@ -1432,10 +1435,39 @@ impl PlayerController {
 
     // ── Additive Queue Operations ────────────────────────────────────
 
+    /// Attempts to pre-buffer the upcoming local track once, suppressing per-frame retries on failure.
+    fn try_prequeue_upcoming_track(&mut self) -> bool {
+        let Some(next_idx) = self.peek_next_index() else {
+            return false;
+        };
+        let Some(next_track) = self.queue.get(next_idx).cloned() else {
+            return false;
+        };
+        let next_path = std::path::PathBuf::from(&next_track.path);
+        if self.prequeue_failed_for_path.as_ref() == Some(&next_path) {
+            return false;
+        }
+        self.prequeue_failed_for_path = None;
+        match self.engine.prequeue_file_with_meta(
+            &next_path,
+            next_track.duration_secs,
+            &next_track.album,
+            next_track.trim_start_ms,
+            next_track.trim_end_ms,
+        ) {
+            Ok(()) => true,
+            Err(_) => {
+                self.prequeue_failed_for_path = Some(next_path);
+                false
+            }
+        }
+    }
+
     /// Push a track index to the back of the user queue (Tier 1).
     pub fn add_to_queue(&mut self, track_index: usize) {
         if track_index < self.queue.len() {
             self.user_queue.push_back(track_index);
+            self.clear_prequeue_failure();
         }
     }
 
@@ -1443,6 +1475,7 @@ impl PlayerController {
     pub fn play_next(&mut self, track_index: usize) {
         if track_index < self.queue.len() {
             self.user_queue.push_front(track_index);
+            self.clear_prequeue_failure();
         }
     }
 
@@ -1474,6 +1507,7 @@ impl PlayerController {
     /// Remove a single item from the user queue by its position in `user_queue`.
     pub fn remove_from_user_queue(&mut self, queue_idx: usize) -> Option<usize> {
         if queue_idx < self.user_queue.len() {
+            self.clear_prequeue_failure();
             self.user_queue.remove(queue_idx)
         } else {
             None
@@ -1483,6 +1517,7 @@ impl PlayerController {
     /// Clear the entire user queue.
     pub fn clear_user_queue(&mut self) {
         self.user_queue.clear();
+        self.clear_prequeue_failure();
     }
 
     /// Remove all tracks matching `should_remove` from the queue while keeping
@@ -1506,6 +1541,7 @@ impl PlayerController {
         if !any_removed {
             return false;
         }
+        self.clear_prequeue_failure();
 
         // Check whether the active track is removed BEFORE mutating the queue
         let removed_active = self
@@ -2744,5 +2780,49 @@ mod tests {
 
         player.play_index(1);
         assert_eq!(player.ab_loop, AbLoopState::Off);
+    }
+
+    #[test]
+    fn test_prequeue_failure_guard_prevents_repeated_retries_and_clears_on_change() {
+        let cfg = AppConfig::default();
+        let mut player = PlayerController::new(&cfg);
+        let mut t1 = dummy_track(1, "Current");
+        t1.path = "nonexistent_current_track_for_guard_test.flac".to_string();
+        let mut t2 = dummy_track(2, "Missing Next");
+        t2.path = "nonexistent_next_track_for_guard_test.flac".to_string();
+        let mut t3 = dummy_track(3, "Another Next");
+        t3.path = "nonexistent_third_track_for_guard_test.flac".to_string();
+
+        player.load_queue(vec![t1, t2.clone(), t3.clone()], 0);
+        assert!(player.prequeue_failed_for_path.is_none());
+
+        // First attempt on missing next track fails and records the path guard
+        assert!(!player.try_prequeue_upcoming_track());
+        assert_eq!(
+            player.prequeue_failed_for_path.as_deref(),
+            Some(Path::new(&t2.path))
+        );
+
+        // Subsequent attempt on the same missing upcoming track is skipped immediately
+        assert!(!player.try_prequeue_upcoming_track());
+        assert_eq!(
+            player.prequeue_failed_for_path.as_deref(),
+            Some(Path::new(&t2.path))
+        );
+
+        // Queueing a different track next clears the stale failure guard
+        player.play_next(2);
+        assert!(player.prequeue_failed_for_path.is_none());
+
+        // Failing on the new upcoming track updates the guard to the new path
+        assert!(!player.try_prequeue_upcoming_track());
+        assert_eq!(
+            player.prequeue_failed_for_path.as_deref(),
+            Some(Path::new(&t3.path))
+        );
+
+        // Changing repeat/shuffle/track clears the guard
+        player.cycle_repeat();
+        assert!(player.prequeue_failed_for_path.is_none());
     }
 }

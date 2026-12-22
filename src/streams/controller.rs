@@ -21,8 +21,9 @@ use crate::streams::youtube::YouTubeProvider;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 /// Commands dispatched from UI / Controller to the Stream background worker.
 #[derive(Debug, Clone)]
@@ -342,6 +343,7 @@ pub struct StreamController {
     cmd_tx: Sender<StreamCommand>,
     event_rx: Receiver<StreamEvent>,
     worker_handle: Option<JoinHandle<()>>,
+    worker_done: Arc<(Mutex<bool>, Condvar)>,
     pub active_state: Option<StreamPlaybackState>,
     pub search_results: HashMap<String, Vec<StreamTrack>>,
     pub playlists: HashMap<String, Vec<StreamPlaylist>>,
@@ -419,10 +421,23 @@ impl StreamController {
         let worker_data_dir = data_dir.clone();
         let repaint_ctx = Arc::new(Mutex::new(None));
         let worker_repaint_ctx = repaint_ctx.clone();
+        let worker_done = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker_done_signal = worker_done.clone();
+
+        struct WorkerDoneGuard(Arc<(Mutex<bool>, Condvar)>);
+        impl Drop for WorkerDoneGuard {
+            fn drop(&mut self) {
+                let (lock, cv) = &*self.0;
+                let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+                *done = true;
+                cv.notify_all();
+            }
+        }
 
         let worker_handle = thread::Builder::new()
             .name("eclipse-stream-worker".to_string())
             .spawn(move || {
+                let _done_guard = WorkerDoneGuard(worker_done_signal);
                 run_stream_worker(
                     providers,
                     cmd_rx,
@@ -443,6 +458,7 @@ impl StreamController {
             cmd_tx,
             event_rx,
             worker_handle,
+            worker_done,
             active_state: None,
             search_results: HashMap::new(),
             playlists: HashMap::new(),
@@ -1545,7 +1561,27 @@ impl StreamController {
         self.shutdown_flag.store(true, Ordering::SeqCst);
         let _ = self.cmd_tx.send(StreamCommand::Shutdown);
         if let Some(handle) = self.worker_handle.take() {
-            let _ = handle.join();
+            let (lock, cv) = &*self.worker_done;
+            let deadline = Instant::now() + Duration::from_millis(450);
+            let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !*done {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let (guard, wait_res) = cv
+                    .wait_timeout(done, remaining)
+                    .unwrap_or_else(|e| e.into_inner());
+                done = guard;
+                if wait_res.timed_out() {
+                    break;
+                }
+            }
+            if *done {
+                drop(done);
+                let _ = handle.join();
+            }
+            // Otherwise detach so UI shutdown never hangs behind blocking HTTP/WebView I/O
         }
     }
 }
@@ -3446,6 +3482,7 @@ mod tests {
             cmd_tx,
             event_rx,
             worker_handle: None,
+            worker_done: Arc::new((Mutex::new(true), Condvar::new())),
             connected_providers: HashMap::new(),
             search_results: HashMap::new(),
             playlists: HashMap::new(),

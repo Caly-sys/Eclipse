@@ -866,7 +866,9 @@ pub fn show_pip_viewport(
     on_toggle_fav: &mut Option<i64>,
     pip_settings: &crate::config::PipSettings,
 ) {
+    let last_size_id = egui::Id::new("eclipse_pip_last_inner_size");
     if !*show_pip {
+        ctx.data_mut(|d| d.remove::<egui::Vec2>(last_size_id));
         return;
     }
 
@@ -920,8 +922,13 @@ pub fn show_pip_viewport(
         }
     }
 
-    // Dynamically adjust inner size when tracks gain or lose lyrics
-    ctx.send_viewport_cmd_to(viewport_id, egui::ViewportCommand::InnerSize(vec2(target_width, target_height)));
+    // Dynamically adjust inner size only when tracks gain/lose lyrics or romaji
+    let target_size = vec2(target_width, target_height);
+    let last_size = ctx.data(|d| d.get_temp::<egui::Vec2>(last_size_id));
+    if last_size != Some(target_size) {
+        ctx.data_mut(|d| d.insert_temp(last_size_id, target_size));
+        ctx.send_viewport_cmd_to(viewport_id, egui::ViewportCommand::InnerSize(target_size));
+    }
 
     ctx.show_viewport_immediate(
         viewport_id,

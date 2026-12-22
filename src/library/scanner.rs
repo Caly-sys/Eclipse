@@ -213,8 +213,9 @@ pub fn scan_directories_with_options(
         );
     }
 
-    // Automatically prune missing local tracks for the scanned library roots
+    // Relocate moved tracks and prune missing local tracks once per background scan
     let configured_roots: Vec<PathBuf> = folders.iter().map(PathBuf::from).collect();
+    let _ = db.relocate_missing_tracks(&configured_roots);
     let _ = db.prune_missing_local_tracks(&configured_roots);
 
     (total_scanned, added_or_updated)

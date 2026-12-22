@@ -327,7 +327,7 @@ impl Database {
             let _ = std::fs::create_dir_all(parent);
         }
         let conn = Connection::open(db_path)?;
-        let _ = conn.execute_batch("PRAGMA journal_mode = WAL;");
+        let _ = conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;");
         Self::init_schema(&conn)?;
 
         Ok(Self {
@@ -350,8 +350,15 @@ impl Database {
     }
 
     pub fn checkpoint(&self) {
-        let conn = self.lock_conn();
-        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        if let Ok(conn) = self.conn.try_lock() {
+            let _ = conn.execute_batch("PRAGMA busy_timeout = 250;");
+            if let Err(err) = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);") {
+                eprintln!("[WARN] SQLite WAL checkpoint failed: {err}");
+            }
+            let _ = conn.execute_batch("PRAGMA busy_timeout = 5000;");
+        } else {
+            eprintln!("[WARN] Skipped SQLite WAL checkpoint on exit: database lock busy");
+        }
     }
 
     pub fn upsert_tracks_batch(&self, tracks: &[Track]) -> Result<usize> {
@@ -1797,9 +1804,41 @@ impl Database {
 
             // Only if the configured root folder exists on disk, check if the file is missing
             if !track_p.exists() {
-                self.delete_track(id)?;
                 pruned_ids.push(id);
             }
+        }
+
+        if !pruned_ids.is_empty() {
+            let mut conn = self.lock_conn();
+            let tx = conn.transaction()?;
+            let has_playlist_tracks: bool = match tx.query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='playlist_tracks'",
+                [],
+                |row| row.get::<_, i64>(0),
+            ) {
+                Ok(count) => count > 0,
+                Err(_) => false,
+            };
+            {
+                let mut del_pl_items = tx.prepare("DELETE FROM playlist_items WHERE track_id = ?1")?;
+                let mut del_pl_tracks = if has_playlist_tracks {
+                    Some(tx.prepare("DELETE FROM playlist_tracks WHERE track_id = ?1")?)
+                } else {
+                    None
+                };
+                let mut del_history = tx.prepare("DELETE FROM history WHERE track_id = ?1")?;
+                let mut del_track = tx.prepare("DELETE FROM tracks WHERE id = ?1")?;
+
+                for &id in &pruned_ids {
+                    del_pl_items.execute(params![id])?;
+                    if let Some(ref mut stmt) = del_pl_tracks {
+                        stmt.execute(params![id])?;
+                    }
+                    del_history.execute(params![id])?;
+                    del_track.execute(params![id])?;
+                }
+            }
+            tx.commit()?;
         }
 
         Ok(pruned_ids)

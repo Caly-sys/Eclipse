@@ -101,6 +101,7 @@ pub fn get_main_hwnd() -> isize {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
     Show,
+    OpenMenu,
     TogglePlay,
     Next,
     Previous,
@@ -128,8 +129,10 @@ impl TrayManager {
             .ok()?;
 
         // 3. Dedicated Background Listener Thread:
-        // Uses native Win32 TrackPopupMenuEx with TPM_RETURNCMD on right-click,
-        // which returns the clicked menu action synchronously and never drops clicks.
+        // Never calls TrackPopupMenuEx or synchronous ShowWindow on MAIN_HWND across threads
+        // (doing so deadlocks the Win32 UI message pump). Instead dispatches actions to the
+        // main UI thread via channel + repaint wake (using non-blocking ShowWindowAsync only
+        // when restoring a hidden window).
         let tx = action_tx;
         let ctx_clone = ctx;
         std::thread::spawn(move || {
@@ -150,7 +153,7 @@ impl TrayManager {
                             ..
                         } => {
                             #[cfg(windows)]
-                            show_window_native();
+                            show_window_async_native();
                             let _ = tx.send(TrayAction::Show);
                             triggered = true;
                         }
@@ -159,11 +162,8 @@ impl TrayManager {
                             button_state: MouseButtonState::Up,
                             ..
                         } => {
-                            #[cfg(windows)]
-                            if let Some(act) = show_native_tray_menu() {
-                                let _ = tx.send(act);
-                                triggered = true;
-                            }
+                            let _ = tx.send(TrayAction::OpenMenu);
+                            triggered = true;
                         }
                         _ => {}
                     }
@@ -252,10 +252,6 @@ pub fn show_native_tray_menu() -> Option<TrayAction> {
             PostMessageW(hwnd, WM_NULL, 0, 0);
         }
 
-        if cmd as usize == CMD_SHOW {
-            show_window_native();
-        }
-
         match cmd as usize {
             CMD_SHOW => Some(TrayAction::Show),
             CMD_PLAY => Some(TrayAction::TogglePlay),
@@ -267,6 +263,24 @@ pub fn show_native_tray_menu() -> Option<TrayAction> {
     }
 }
 
+/// Non-blocking cross-thread restore hint for a Win32-hidden main window.
+/// Safe to invoke from background listener threads without risking SendMessage deadlocks.
+#[cfg(windows)]
+pub fn show_window_async_native() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindowAsync, SW_RESTORE, SW_SHOW};
+    let hwnd = get_main_hwnd();
+    if hwnd != 0 {
+        unsafe {
+            ShowWindowAsync(hwnd, SW_SHOW);
+            ShowWindowAsync(hwnd, SW_RESTORE);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn show_window_async_native() {}
+
+/// Must be called from the main UI thread that owns `MAIN_HWND`.
 #[cfg(windows)]
 pub fn show_window_native() {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -284,6 +298,22 @@ pub fn show_window_native() {
 
 #[cfg(not(windows))]
 pub fn show_window_native() {}
+
+#[cfg(windows)]
+pub fn is_window_visible_native() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+    let hwnd = MAIN_HWND.load(Ordering::SeqCst);
+    if hwnd != 0 {
+        unsafe { IsWindowVisible(hwnd) != 0 }
+    } else {
+        true
+    }
+}
+
+#[cfg(not(windows))]
+pub fn is_window_visible_native() -> bool {
+    true
+}
 
 #[cfg(windows)]
 pub fn hide_window_native() -> bool {

@@ -437,7 +437,7 @@ impl EclipseApp {
                         && line.trim() == "SHOW"
                     {
                         #[cfg(windows)]
-                        tray::show_window_native();
+                        tray::show_window_async_native();
                         let _ = ipc_tx.send(());
                         ctx_clone.request_repaint();
                     }
@@ -459,9 +459,18 @@ impl EclipseApp {
             None
         };
 
-        // Relocate moved tracks and prune missing tracks on startup
-        let _ = db.relocate_missing_tracks(&music_roots);
-        let _ = db.prune_missing_local_tracks(&music_roots);
+        // Keep startup off the UI thread: when scan_on_startup is disabled, run a quiet
+        // one-shot background relocate/prune so moved/deleted files are reconciled without blocking.
+        let run_startup_scan =
+            (cfg.scan_on_startup || cfg.library.scan_on_startup) && !cfg.music_folders.is_empty();
+        if !run_startup_scan && !music_roots.is_empty() {
+            let bg_db = db.clone();
+            let bg_roots = music_roots.clone();
+            thread::spawn(move || {
+                let _ = bg_db.relocate_missing_tracks(&bg_roots);
+                let _ = bg_db.prune_missing_local_tracks(&bg_roots);
+            });
+        }
         let compact_sidebar = cfg.appearance.compact_sidebar;
 
         let mut updater = crate::updater::UpdaterController::new();
@@ -762,22 +771,24 @@ impl EclipseApp {
             "Scanning music folders..."
         });
 
-        let known_paths = if incremental {
-            self.db.get_local_track_paths_and_sizes().ok()
-        } else {
-            None
-        };
-        let opts = crate::library::scanner::ScanOptions {
-            ignore_short_clips: self.cfg.library.ignore_short_clips,
-            known_paths,
-            write_genre_tags: self.cfg.library.write_genre_tags_to_files,
-        };
+        let ignore_short_clips = self.cfg.library.ignore_short_clips;
+        let write_genre_tags = self.cfg.library.write_genre_tags_to_files;
 
         let tx = self.scan_tx.clone();
         let folders = self.cfg.music_folders.clone();
         let db = self.db.clone();
 
         thread::spawn(move || {
+            let known_paths = if incremental {
+                db.get_local_track_paths_and_sizes().ok()
+            } else {
+                None
+            };
+            let opts = crate::library::scanner::ScanOptions {
+                ignore_short_clips,
+                known_paths,
+                write_genre_tags,
+            };
             let res = crate::library::scanner::scan_directories_with_options(&folders, &db, opts);
             let _ = tx.send(res);
         });
@@ -4067,22 +4078,10 @@ impl App for EclipseApp {
             self.set_cli_mode_active(ctx, false);
         }
 
-        // Live filesystem change monitoring: prune missing and incrementally index new/modified files
+        // Live filesystem change monitoring: dispatch incremental background scan (relocate + prune run off UI thread)
         if let Some(ref watcher) = self.library_watcher {
-            if watcher.try_recv_change() {
-                let music_roots: Vec<std::path::PathBuf> = self.cfg.music_folders.iter().map(std::path::PathBuf::from).collect();
-                let _ = self.db.relocate_missing_tracks(&music_roots);
-                if let Ok(pruned) = self.db.prune_missing_local_tracks(&music_roots) {
-                    if !pruned.is_empty() {
-                        self.tracks.retain(|t| !pruned.contains(&t.id));
-                        self.player.remove_tracks_where(|t| pruned.contains(&t.id));
-                        self.reload_data();
-                        self.set_status(&format!("Library synchronized: {} missing tracks pruned", pruned.len()));
-                    }
-                }
-                if !self.is_scanning && !self.cfg.music_folders.is_empty() {
-                    self.trigger_incremental_scan();
-                }
+            if watcher.try_recv_change() && !self.is_scanning && !self.cfg.music_folders.is_empty() {
+                self.trigger_incremental_scan();
             }
         }
 
@@ -4102,22 +4101,24 @@ impl App for EclipseApp {
             }
         }
 
-        // High frame rate during playback for smooth spectrum visualizer, synced lyrics, and PiP overlay
+        // High frame rate during active visible playback for smooth spectrum visualizer & synced lyrics.
+        // Never spin unconditional repaints while hidden in the system tray or when PiP is paused.
         let is_stream_playing = self.stream_controller.active_state.as_ref().map(|s| s.is_playing).unwrap_or(false);
         let has_active_downloads = self.stream_controller.download_jobs.iter().any(|j| j.is_active());
-        if self.player.engine.is_playing()
-            || (self.player.playback_source.is_stream() && is_stream_playing)
-            || self.player.is_buffering_stream
-            || self.is_scanning
-            || crate::library::genre_fetcher::is_genre_fetch_running()
-            || self.cfg.pip.enabled
-            || (self.right_inspector_open
-                && self.right_inspector_tab == InspectorTab::Lyrics
-                && (self.player.engine.is_playing() || is_stream_playing))
-        {
-            ctx.request_repaint();
-        } else if has_active_downloads {
-            ctx.request_repaint_after(Duration::from_millis(200));
+        if !self.is_background_hidden {
+            if self.player.engine.is_playing()
+                || (self.player.playback_source.is_stream() && is_stream_playing)
+                || self.player.is_buffering_stream
+                || self.is_scanning
+                || crate::library::genre_fetcher::is_genre_fetch_running()
+                || (self.right_inspector_open
+                    && self.right_inspector_tab == InspectorTab::Lyrics
+                    && (self.player.engine.is_playing() || is_stream_playing))
+            {
+                ctx.request_repaint();
+            } else if has_active_downloads {
+                ctx.request_repaint_after(Duration::from_millis(200));
+            }
         }
 
         self.player.update();
@@ -4450,10 +4451,26 @@ impl App for EclipseApp {
             ctx.request_repaint();
         }
 
-        // System tray actions and dynamic song tooltip
+        // System tray actions and dynamic song tooltip (menu runs strictly on main UI thread)
         let mut exit_from_tray = false;
         if let Some(ref mut tray) = self.tray_manager {
+            let mut pending_actions = Vec::new();
+            let mut open_menu_requested = false;
             while let Some(action) = tray.try_recv_action() {
+                if action == tray::TrayAction::OpenMenu {
+                    open_menu_requested = true;
+                } else {
+                    pending_actions.push(action);
+                }
+            }
+            if open_menu_requested {
+                #[cfg(windows)]
+                if let Some(menu_act) = tray::show_native_tray_menu() {
+                    pending_actions.push(menu_act);
+                }
+            }
+
+            for action in pending_actions {
                 match action {
                     tray::TrayAction::Show => {
                         self.is_window_visible = true;
@@ -4468,6 +4485,7 @@ impl App for EclipseApp {
                         }
                         ctx.request_repaint();
                     }
+                    tray::TrayAction::OpenMenu => {}
                     tray::TrayAction::TogglePlay => {
                         if self.player.engine.current_path().is_some()
                             || !self.player.playback_source.is_stream()
@@ -4532,15 +4550,40 @@ impl App for EclipseApp {
         }
         self.sync_exclusive_config_from_engine();
 
-        // Check if background scanning finished
+        // Check if background scanning finished (relocate & prune already ran on scan thread)
         if let Ok((total, updated)) = self.scan_rx.try_recv() {
             self.is_scanning = false;
             self.art_manager.clear_missing();
-            let music_roots: Vec<std::path::PathBuf> = self.cfg.music_folders.iter().map(std::path::PathBuf::from).collect();
-            let _ = self.db.relocate_missing_tracks(&music_roots);
-            let _ = self.db.prune_missing_local_tracks(&music_roots);
             self.reload_data();
+            let valid_ids: std::collections::HashSet<i64> =
+                self.tracks.iter().map(|t| t.id).collect();
+            self.player
+                .remove_tracks_where(|t| !t.is_stream() && !valid_ids.contains(&t.id));
             self.set_status(&format!("Scan finished: {} files found, {} updated", total, updated));
+        }
+
+        // If the OS/user restored the hidden window externally, clear hidden flag and paint immediately
+        #[cfg(windows)]
+        if self.is_background_hidden
+            && tray::MAIN_HWND.load(std::sync::atomic::Ordering::SeqCst) != 0
+            && tray::is_window_visible_native()
+        {
+            self.is_background_hidden = false;
+            self.is_window_visible = true;
+            ctx.request_repaint();
+        }
+
+        // Hidden-in-tray fast path: keep lightweight audio/tray/IPC/scan ticking at 5Hz
+        // without laying out or painting full UI panels or spinning OpenGL SwapBuffers.
+        if self.is_background_hidden {
+            if let Some(refresh_at) = self.pending_library_refresh_at {
+                if Instant::now() >= refresh_at {
+                    self.pending_library_refresh_at = None;
+                    self.reload_data();
+                }
+            }
+            ctx.request_repaint_after(Duration::from_millis(200));
+            return;
         }
 
         let mut on_scan = false;
@@ -5393,9 +5436,6 @@ impl App for EclipseApp {
 
         // Handle dispatched events
         if on_scan || on_rescan {
-            let music_roots: Vec<std::path::PathBuf> = self.cfg.music_folders.iter().map(std::path::PathBuf::from).collect();
-            let _ = self.db.relocate_missing_tracks(&music_roots);
-            let _ = self.db.prune_missing_local_tracks(&music_roots);
             self.trigger_scan();
         }
 
@@ -5406,9 +5446,6 @@ impl App for EclipseApp {
                     self.cfg.music_folders.push(s);
                     let _ = self.cfg.save();
                     self.sync_watcher_and_downloader_folders();
-                    let music_roots: Vec<std::path::PathBuf> = self.cfg.music_folders.iter().map(std::path::PathBuf::from).collect();
-                    let _ = self.db.relocate_missing_tracks(&music_roots);
-                    let _ = self.db.prune_missing_local_tracks(&music_roots);
                     self.trigger_scan();
                 }
             }
@@ -5759,6 +5796,7 @@ impl App for EclipseApp {
         self.cfg.streaming.preferred_download_format = self.stream_controller.selected_download_format.label().to_string();
 
         let _ = self.cfg.save();
+        self.db.checkpoint();
     }
 }
 
