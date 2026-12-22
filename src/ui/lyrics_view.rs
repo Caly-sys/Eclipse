@@ -199,6 +199,8 @@ struct LyricsViewState {
     last_track_key: u64,
     last_frame_time: f64,
     hovered_idx: Option<usize>,
+    cached_heights_key: (u64, i32, bool, i32),
+    cached_heights: Vec<f32>,
 }
 
 #[derive(Clone)]
@@ -248,7 +250,8 @@ pub fn render_lyrics_view(
     let romaji_lines = cached_romaji_lines(ui, scroll_id, track_key, lyrics);
 
     if is_playing && lyrics.is_synced {
-        ui.ctx().request_repaint();
+        // Cap continuous synced-lyrics repaint to ~60Hz so Win32 message pumping is never starved.
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
     }
 
     let is_centered = cfg.alignment == Align::Center;
@@ -397,6 +400,20 @@ pub fn render_lyrics_view(
                 8.0
             };
 
+            let wrap_width = (col_w - 24.0).max(80.0);
+            let heights_key = (
+                track_key,
+                wrap_width.round() as i32,
+                cfg.show_romaji,
+                (cfg.font_size * 10.0).round() as i32,
+            );
+            if state.cached_heights_key != heights_key
+                || state.cached_heights.len() != lyrics.lines.len()
+            {
+                state.cached_heights_key = heights_key;
+                state.cached_heights = vec![0.0; lyrics.lines.len()];
+            }
+
             for (i, line) in lyrics.lines.iter().enumerate() {
                 let is_current = active_idx == Some(i) && inst_gap.is_none();
                 let is_hovered = prev_hovered_idx == Some(i);
@@ -404,6 +421,23 @@ pub fn render_lyrics_view(
                     Some(act) => i.abs_diff(act),
                     None => i + 1,
                 };
+
+                // Skip off-screen font shaping for distant inactive lines once their height is known
+                let cursor_y = ui.cursor().top();
+                if !is_current && !is_hovered && dist > 1 {
+                    let cached_h = state.cached_heights[i];
+                    if cached_h > 0.0
+                        && (cursor_y + cached_h < vp.top() - 120.0 || cursor_y > vp.bottom() + 120.0)
+                    {
+                        let (full_rect, _) =
+                            ui.allocate_exact_size(vec2(avail_w, cached_h), Sense::hover());
+                        if active_idx == Some(i) && detected_target_y.is_none() {
+                            let local_center_y = full_rect.center().y - content_origin_y;
+                            detected_target_y = Some((local_center_y - viewport_h * 0.42).max(0.0));
+                        }
+                        continue;
+                    }
+                }
 
                 let romaji = if cfg.show_romaji {
                     romaji_lines.get(i).and_then(|r| r.as_deref())
@@ -419,7 +453,6 @@ pub fn render_lyrics_view(
                     (cfg.font_size * 0.92).max(13.0)
                 };
 
-                let wrap_width = (col_w - 24.0).max(80.0);
                 let job = build_line_layout_job(
                     line,
                     romaji,
@@ -436,6 +469,9 @@ pub fn render_lyrics_view(
                 );
                 let galley = ui.fonts(|f| f.layout_job(job));
                 let row_h = galley.size().y + 16.0;
+                if !is_current && dist > 1 {
+                    state.cached_heights[i] = row_h;
+                }
 
                 let (full_rect, resp) =
                     ui.allocate_exact_size(vec2(avail_w, row_h), Sense::click());
@@ -627,7 +663,7 @@ pub fn render_lyrics_view(
             if diff.abs() > 0.6 {
                 let factor = 1.0 - (-dt * 8.5).exp();
                 state.scroll_y += diff * factor;
-                ui.ctx().request_repaint();
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
             } else {
                 state.scroll_y = clamped;
             }

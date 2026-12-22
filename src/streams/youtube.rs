@@ -75,8 +75,8 @@ impl YouTubeProvider {
     pub fn with_api_key(self, api_key: impl Into<String>) -> Self {
         let key = api_key.into();
         let has_key = !key.trim().is_empty();
-        *self.api_key.write().unwrap() = Some(key);
-        *self.connected.write().unwrap() = has_key;
+        *self.api_key.write().unwrap_or_else(|e| e.into_inner()) = Some(key);
+        *self.connected.write().unwrap_or_else(|e| e.into_inner()) = has_key;
         self
     }
 
@@ -89,15 +89,15 @@ impl YouTubeProvider {
             if self.use_keyring {
                 CredentialStore::save_youtube_api_key(trimmed)?;
             }
-            *self.api_key.write().unwrap() = Some(trimmed.to_string());
-            *self.connected.write().unwrap() = true;
+            *self.api_key.write().unwrap_or_else(|e| e.into_inner()) = Some(trimmed.to_string());
+            *self.connected.write().unwrap_or_else(|e| e.into_inner()) = true;
             Ok(())
         }
     }
 
     /// Retrieve active YouTube API key from memory or OS CredentialStore.
     pub fn get_api_key(&self) -> Option<String> {
-        if let Some(key) = self.api_key.read().unwrap().as_ref() {
+        if let Some(key) = self.api_key.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
             if !key.trim().is_empty() {
                 return Some(key.clone());
             }
@@ -105,8 +105,8 @@ impl YouTubeProvider {
         if self.use_keyring {
             if let Ok(Some(stored)) = CredentialStore::get_youtube_api_key() {
                 if !stored.trim().is_empty() {
-                    *self.api_key.write().unwrap() = Some(stored.clone());
-                    *self.connected.write().unwrap() = true;
+                    *self.api_key.write().unwrap_or_else(|e| e.into_inner()) = Some(stored.clone());
+                    *self.connected.write().unwrap_or_else(|e| e.into_inner()) = true;
                     return Some(stored);
                 }
             }
@@ -119,8 +119,8 @@ impl YouTubeProvider {
         if self.use_keyring {
             CredentialStore::clear_youtube_credentials()?;
         }
-        *self.api_key.write().unwrap() = None;
-        *self.connected.write().unwrap() = false;
+        *self.api_key.write().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.connected.write().unwrap_or_else(|e| e.into_inner()) = false;
         Ok(())
     }
 
@@ -267,26 +267,26 @@ impl StreamProvider for YouTubeProvider {
     }
 
     fn is_connected(&self) -> bool {
-        *self.connected.read().unwrap() && self.get_api_key().is_some()
+        *self.connected.read().unwrap_or_else(|e| e.into_inner()) && self.get_api_key().is_some()
     }
 
     fn connect(&mut self) -> Result<(), String> {
         match self.get_api_key() {
             Some(k) if !k.trim().is_empty() => {
-                *self.connected.write().unwrap() = true;
+                *self.connected.write().unwrap_or_else(|e| e.into_inner()) = true;
                 Ok(())
             }
             _ => {
-                *self.connected.write().unwrap() = false;
+                *self.connected.write().unwrap_or_else(|e| e.into_inner()) = false;
                 Err(MISSING_KEY_ERROR.to_string())
             }
         }
     }
 
     fn disconnect(&mut self) -> Result<(), String> {
-        *self.connected.write().unwrap() = false;
+        *self.connected.write().unwrap_or_else(|e| e.into_inner()) = false;
         let _ = self.clear_api_key();
-        let mut state = self.playback_state.write().unwrap();
+        let mut state = self.playback_state.write().unwrap_or_else(|e| e.into_inner());
         *state = StreamPlaybackState::default();
         Ok(())
     }
@@ -450,8 +450,8 @@ impl StreamProvider for YouTubeProvider {
 
         // Update local playback state
         let now = Instant::now();
-        let volume = *self.volume.read().unwrap();
-        let mut state = self.playback_state.write().unwrap();
+        let volume = *self.volume.read().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.playback_state.write().unwrap_or_else(|e| e.into_inner());
         *state = StreamPlaybackState {
             is_playing: true,
             current_track: Some(track.clone()),
@@ -462,19 +462,25 @@ impl StreamProvider for YouTubeProvider {
             volume,
         };
 
-        *self.base_timestamp.write().unwrap() = now;
-        *self.base_position_secs.write().unwrap() = 0.0;
+        *self.base_timestamp.write().unwrap_or_else(|e| e.into_inner()) = now;
+        *self.base_position_secs.write().unwrap_or_else(|e| e.into_inner()) = 0.0;
 
         Ok(())
     }
 
     fn pause(&mut self) -> Result<(), String> {
-        let mut state = self.playback_state.write().unwrap();
+        let mut state = self.playback_state.write().unwrap_or_else(|e| e.into_inner());
         if state.is_playing {
-            let elapsed = self.base_timestamp.read().unwrap().elapsed().as_secs_f64();
-            let new_pos = (*self.base_position_secs.read().unwrap() + elapsed)
+            let elapsed = self
+                .base_timestamp
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .elapsed()
+                .as_secs_f64();
+            let new_pos = (*self.base_position_secs.read().unwrap_or_else(|e| e.into_inner())
+                + elapsed)
                 .min(state.duration_secs.max(0.0));
-            *self.base_position_secs.write().unwrap() = new_pos;
+            *self.base_position_secs.write().unwrap_or_else(|e| e.into_inner()) = new_pos;
             state.position_secs = new_pos;
             state.is_playing = false;
         }
@@ -482,19 +488,19 @@ impl StreamProvider for YouTubeProvider {
     }
 
     fn resume(&mut self) -> Result<(), String> {
-        let mut state = self.playback_state.write().unwrap();
+        let mut state = self.playback_state.write().unwrap_or_else(|e| e.into_inner());
         if !state.is_playing && state.current_track.is_some() {
             state.is_playing = true;
-            *self.base_timestamp.write().unwrap() = Instant::now();
+            *self.base_timestamp.write().unwrap_or_else(|e| e.into_inner()) = Instant::now();
         }
         Ok(())
     }
 
     fn seek(&mut self, position_secs: f64) -> Result<(), String> {
-        let mut state = self.playback_state.write().unwrap();
+        let mut state = self.playback_state.write().unwrap_or_else(|e| e.into_inner());
         let clamped = position_secs.clamp(0.0, state.duration_secs.max(0.0));
-        *self.base_position_secs.write().unwrap() = clamped;
-        *self.base_timestamp.write().unwrap() = Instant::now();
+        *self.base_position_secs.write().unwrap_or_else(|e| e.into_inner()) = clamped;
+        *self.base_timestamp.write().unwrap_or_else(|e| e.into_inner()) = Instant::now();
         state.position_secs = clamped;
         Ok(())
     }
@@ -511,22 +517,28 @@ impl StreamProvider for YouTubeProvider {
 
     fn set_volume(&mut self, volume: f32) -> Result<(), String> {
         let clamped = volume.clamp(0.0, 1.0);
-        *self.volume.write().unwrap() = clamped;
-        let mut state = self.playback_state.write().unwrap();
+        *self.volume.write().unwrap_or_else(|e| e.into_inner()) = clamped;
+        let mut state = self.playback_state.write().unwrap_or_else(|e| e.into_inner());
         state.volume = clamped;
         Ok(())
     }
 
     fn get_playback_state(&self) -> Result<Option<StreamPlaybackState>, String> {
-        let state_guard = self.playback_state.read().unwrap();
+        let state_guard = self.playback_state.read().unwrap_or_else(|e| e.into_inner());
         if state_guard.current_track.is_none() {
             return Ok(None);
         }
 
         let mut state = state_guard.clone();
         if state.is_playing {
-            let elapsed = self.base_timestamp.read().unwrap().elapsed().as_secs_f64();
-            let current_pos = *self.base_position_secs.read().unwrap() + elapsed;
+            let elapsed = self
+                .base_timestamp
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .elapsed()
+                .as_secs_f64();
+            let current_pos =
+                *self.base_position_secs.read().unwrap_or_else(|e| e.into_inner()) + elapsed;
             if state.duration_secs > 0.0 && current_pos >= state.duration_secs {
                 state.position_secs = state.duration_secs;
                 state.is_playing = false;

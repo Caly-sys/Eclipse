@@ -590,7 +590,7 @@ impl YouTubeWebviewPlayer {
 
     /// Load and play a YouTube video by ID in the official embedded player.
     pub fn play_video(&mut self, video_id: &str, track: &StreamTrack) -> Result<(), String> {
-        let mut state = self.playback_state.write().unwrap();
+        let mut state = self.playback_state.write().unwrap_or_else(|e| e.into_inner());
         state.is_playing = true;
         state.current_track = Some(track.clone());
         state.position_secs = 0.0;
@@ -623,7 +623,7 @@ impl YouTubeWebviewPlayer {
         if let Some(ref proxy) = self.cmd_tx {
             let _ = proxy.send_event(PlayerWebviewCommand::Pause);
         }
-        let mut state = self.playback_state.write().unwrap();
+        let mut state = self.playback_state.write().unwrap_or_else(|e| e.into_inner());
         state.is_playing = false;
     }
 
@@ -631,7 +631,7 @@ impl YouTubeWebviewPlayer {
         if let Some(ref proxy) = self.cmd_tx {
             let _ = proxy.send_event(PlayerWebviewCommand::Play);
         }
-        let mut state = self.playback_state.write().unwrap();
+        let mut state = self.playback_state.write().unwrap_or_else(|e| e.into_inner());
         state.is_playing = true;
     }
 
@@ -639,7 +639,7 @@ impl YouTubeWebviewPlayer {
         if let Some(ref proxy) = self.cmd_tx {
             let _ = proxy.send_event(PlayerWebviewCommand::Seek(position_secs));
         }
-        let mut state = self.playback_state.write().unwrap();
+        let mut state = self.playback_state.write().unwrap_or_else(|e| e.into_inner());
         state.position_secs = position_secs;
     }
 
@@ -648,7 +648,7 @@ impl YouTubeWebviewPlayer {
         if let Some(ref proxy) = self.cmd_tx {
             let _ = proxy.send_event(PlayerWebviewCommand::SetVolume(clamped));
         }
-        let mut state = self.playback_state.write().unwrap();
+        let mut state = self.playback_state.write().unwrap_or_else(|e| e.into_inner());
         state.volume = clamped;
     }
 
@@ -672,14 +672,14 @@ impl YouTubeWebviewPlayer {
                     current_time,
                     duration,
                 } => {
-                    let mut state = self.playback_state.write().unwrap();
+                    let mut state = self.playback_state.write().unwrap_or_else(|e| e.into_inner());
                     state.position_secs = current_time;
                     if duration > 0.0 {
                         state.duration_secs = duration;
                     }
                 }
                 PlayerIpcMessage::StateChange { state: st } => {
-                    let mut state = self.playback_state.write().unwrap();
+                    let mut state = self.playback_state.write().unwrap_or_else(|e| e.into_inner());
                     match st {
                         0 => {
                             // Ended

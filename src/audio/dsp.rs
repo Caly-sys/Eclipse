@@ -639,20 +639,25 @@ impl MixerInner {
         deck: DeckTrack,
         crossfade_secs: f32,
         anti_click_ms: u32,
-    ) {
-        self.deck_b = None;
+    ) -> (Option<DeckTrack>, Option<DeckTrack>, Option<DeckTrack>) {
+        let displaced_b = self.deck_b.take();
+        let mut displaced_a = None;
+        let displaced_out;
         self.finished.store(false, Ordering::Release);
         self.deck_advanced.store(false, Ordering::Release);
 
         if let Some(prev) = self.deck_a.take() {
             if crossfade_secs > 0.01 {
                 let total = (crossfade_secs * self.target_sample_rate as f32).round() as usize;
-                self.outgoing = Some(OutgoingFade {
-                    deck: prev,
-                    pos_frames: 0,
-                    total_frames: total.max(1),
-                    equal_power: true,
-                });
+                displaced_out = self
+                    .outgoing
+                    .replace(OutgoingFade {
+                        deck: prev,
+                        pos_frames: 0,
+                        total_frames: total.max(1),
+                        equal_power: true,
+                    })
+                    .map(|o| o.deck);
                 self.incoming_fade_total_frames = total.max(1);
                 self.incoming_fade_frames_left = total.max(1);
                 self.crossfading.store(true, Ordering::Release);
@@ -660,22 +665,29 @@ impl MixerInner {
                 let total = ((anti_click_ms as f32 / 1000.0) * self.target_sample_rate as f32)
                     .round() as usize;
                 if total > 0 {
-                    self.outgoing = Some(OutgoingFade {
-                        deck: prev,
-                        pos_frames: 0,
-                        total_frames: total,
-                        equal_power: false,
-                    });
+                    displaced_out = self
+                        .outgoing
+                        .replace(OutgoingFade {
+                            deck: prev,
+                            pos_frames: 0,
+                            total_frames: total,
+                            equal_power: false,
+                        })
+                        .map(|o| o.deck);
+                } else {
+                    displaced_a = Some(prev);
+                    displaced_out = self.outgoing.take().map(|o| o.deck);
                 }
                 self.incoming_fade_total_frames = 0;
                 self.incoming_fade_frames_left = 0;
                 self.crossfading.store(false, Ordering::Release);
             } else {
-                self.outgoing = None;
+                displaced_a = Some(prev);
+                displaced_out = self.outgoing.take().map(|o| o.deck);
                 self.crossfading.store(false, Ordering::Release);
             }
         } else {
-            self.outgoing = None;
+            displaced_out = self.outgoing.take().map(|o| o.deck);
             self.incoming_fade_total_frames = 0;
             self.incoming_fade_frames_left = 0;
             self.crossfading.store(false, Ordering::Release);
@@ -689,27 +701,30 @@ impl MixerInner {
             .set_target_sample_rate(self.target_sample_rate);
         self.speed_pitch.reset(deck.source_frames_consumed as f64);
         self.deck_a = Some(deck);
+        (displaced_a, displaced_b, displaced_out)
     }
 
-    pub fn install_deck_b(&mut self, mut deck: DeckTrack) {
-        deck.prebuffer(2048);
-        self.deck_b = Some(deck);
+    /// Swaps in a pre-buffered Deck B without performing disk I/O under the mixer mutex.
+    /// Callers should invoke `deck.prebuffer(2048)` before acquiring the lock.
+    pub fn install_deck_b(&mut self, deck: DeckTrack) -> Option<DeckTrack> {
+        self.deck_b.replace(deck)
     }
 
-    pub fn clear_deck_b(&mut self) {
-        // Dropping DeckTrack closes its underlying File immediately (Windows safety)
-        self.deck_b = None;
+    pub fn clear_deck_b(&mut self) -> Option<DeckTrack> {
+        // Returning DeckTrack lets callers close its underlying File outside the mixer mutex
+        self.deck_b.take()
     }
 
-    pub fn clear_all(&mut self) {
-        self.deck_a = None;
-        self.deck_b = None;
-        self.outgoing = None;
+    pub fn clear_all(&mut self) -> (Option<DeckTrack>, Option<DeckTrack>, Option<DeckTrack>) {
+        let a = self.deck_a.take();
+        let b = self.deck_b.take();
+        let out = self.outgoing.take().map(|o| o.deck);
         self.incoming_fade_frames_left = 0;
         self.incoming_fade_total_frames = 0;
         self.crossfading.store(false, Ordering::Release);
         self.deck_advanced.store(false, Ordering::Release);
         self.speed_pitch.reset(0.0);
+        (a, b, out)
     }
 
     fn promote_deck_b_internal(&mut self) -> bool {
@@ -884,13 +899,19 @@ impl MixerInner {
     }
 }
 
+/// Stereo frames pulled per `try_lock()` into `ContinuousMixerSource`'s local RT buffer.
+/// 128 stereo frames = 256 interleaved f32 samples (~1.33 ms at 96 kHz, ~2.67 ms at 48 kHz).
+const MIXER_RT_BLOCK_SAMPLES: usize = 256;
+/// Brief silence slice (16 stereo frames) emitted when the UI thread momentarily holds the mixer mutex.
+const MIXER_CONTENTION_SILENCE_SAMPLES: usize = 32;
+
 /// Rodio `Source<Item = f32>` adapter wrapping `Arc<Mutex<MixerInner>>`.
+/// Uses batched `try_lock()` pulls so the real-time audio callback never blocks on UI-thread swaps.
 pub struct ContinuousMixerSource {
     inner: Arc<Mutex<MixerInner>>,
     sample_rate: u32,
-    pending_right: Option<f32>,
     dsp_bridge: Option<Arc<PluginDspBridge>>,
-    block: [f32; 128],
+    block: [f32; MIXER_RT_BLOCK_SAMPLES],
     block_pos: usize,
     block_len: usize,
 }
@@ -911,9 +932,8 @@ impl ContinuousMixerSource {
         Self {
             inner,
             sample_rate,
-            pending_right: None,
             dsp_bridge,
-            block: [0.0; 128],
+            block: [0.0; MIXER_RT_BLOCK_SAMPLES],
             block_pos: 0,
             block_len: 0,
         }
@@ -930,42 +950,45 @@ impl Iterator for ContinuousMixerSource {
             self.block_pos += 1;
             return Some(s);
         }
-        if let Some(r) = self.pending_right.take() {
-            return Some(r);
+
+        let (filled, sr) = match self.inner.try_lock() {
+            Ok(mut guard) => {
+                let sr = guard.target_sample_rate;
+                let mut idx = 0usize;
+                while idx + 1 < self.block.len() {
+                    if let Some(frame) = guard.next_stereo_frame() {
+                        self.block[idx] = frame[0];
+                        self.block[idx + 1] = frame[1];
+                        idx += 2;
+                    } else {
+                        break;
+                    }
+                }
+                (idx, sr)
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                // Never block the real-time audio callback or falsely trigger EOF on brief UI lock contention.
+                self.block[..MIXER_CONTENTION_SILENCE_SAMPLES].fill(0.0);
+                self.block_pos = 1;
+                self.block_len = MIXER_CONTENTION_SILENCE_SAMPLES;
+                return Some(0.0);
+            }
+            Err(std::sync::TryLockError::Poisoned(_)) => return None,
+        };
+
+        if filled == 0 {
+            return None;
         }
 
+        self.sample_rate = sr;
         if let Some(ref bridge) = self.dsp_bridge {
             if bridge.should_process() {
-                let (filled, sr) = {
-                    let mut guard = self.inner.lock().ok()?;
-                    let sr = guard.target_sample_rate;
-                    let mut idx = 0usize;
-                    while idx + 1 < self.block.len() {
-                        if let Some(frame) = guard.next_stereo_frame() {
-                            self.block[idx] = frame[0];
-                            self.block[idx + 1] = frame[1];
-                            idx += 2;
-                        } else {
-                            break;
-                        }
-                    }
-                    (idx, sr)
-                };
-                if filled == 0 {
-                    return None;
-                }
-                self.sample_rate = sr;
                 bridge.process_interleaved_rt(&mut self.block[..filled], filled / 2, 2, sr);
-                self.block_pos = 1;
-                self.block_len = filled;
-                return Some(self.block[0]);
             }
         }
-
-        let mut guard = self.inner.lock().ok()?;
-        let frame = guard.next_stereo_frame()?;
-        self.pending_right = Some(frame[1]);
-        Some(frame[0])
+        self.block_pos = 1;
+        self.block_len = filled;
+        Some(self.block[0])
     }
 }
 
@@ -1004,7 +1027,6 @@ impl Source for ContinuousMixerSource {
                 .played_source_frames
                 .store(frames, Ordering::Release);
             guard.speed_pitch.reset(frames as f64);
-            self.pending_right = None;
             self.block_pos = 0;
             self.block_len = 0;
             Ok(())
@@ -1241,5 +1263,104 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_continuous_mixer_source_returns_silence_without_blocking_on_contention() {
+        let sr = 96_000;
+        let norm = Arc::new(AtomicU32::new(1.0_f32.to_bits()));
+        let mixer = Arc::new(Mutex::new(MixerInner::new(
+            sr,
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU32::new(sr)),
+        )));
+
+        let mut deck_a = DeckTrack::new(
+            ConstStereoSource::boxed(0.6, 512, sr),
+            PathBuf::from("hires_a.flac"),
+            10.0,
+            "Album".to_string(),
+            sr,
+            norm,
+            0,
+            None,
+            None,
+            0,
+        );
+        deck_a.prebuffer(256);
+        {
+            let mut guard = mixer.lock().unwrap();
+            let _ = guard.install_deck_a(deck_a, 0.0, 0);
+        }
+
+        let mut source = ContinuousMixerSource::new(mixer.clone());
+
+        // Hold mixer mutex on the current thread: next() must return silence immediately (no deadlock)
+        let held = mixer.lock().unwrap();
+        for _ in 0..MIXER_CONTENTION_SILENCE_SAMPLES {
+            assert_eq!(source.next(), Some(0.0));
+        }
+        drop(held);
+
+        // Once released, next() pulls real batched samples seamlessly
+        let first_real = source.next().expect("audio resumes after contention");
+        assert!(
+            (first_real - 0.6).abs() < 1e-4,
+            "expected real 96kHz sample ~0.6, got {first_real}"
+        );
+    }
+
+    #[test]
+    fn test_continuous_mixer_source_batched_hires_gapless_and_crossfade() {
+        let sr = 96_000;
+        let norm = Arc::new(AtomicU32::new(1.0_f32.to_bits()));
+        let inner = MixerInner::new(
+            sr,
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU32::new(sr)),
+        );
+        let deck_advanced = inner.deck_advanced.clone();
+        let mixer = Arc::new(Mutex::new(inner));
+
+        let deck_a = DeckTrack::new(
+            ConstStereoSource::boxed(0.4, 300, sr),
+            PathBuf::from("hires_a.flac"),
+            300.0 / sr as f64,
+            "Album A".to_string(),
+            sr,
+            norm.clone(),
+            0,
+            None,
+            None,
+            0,
+        );
+        let mut deck_b = DeckTrack::new(
+            ConstStereoSource::boxed(0.8, 300, sr),
+            PathBuf::from("hires_b.flac"),
+            300.0 / sr as f64,
+            "Album B".to_string(),
+            sr,
+            norm,
+            0,
+            None,
+            None,
+            0,
+        );
+        deck_b.prebuffer(300);
+        {
+            let mut guard = mixer.lock().unwrap();
+            guard.gapless = true;
+            guard.crossfade_sec = 0.0;
+            let _ = guard.install_deck_a(deck_a, 0.0, 0);
+            let _ = guard.install_deck_b(deck_b);
+        }
+
+        let mut source = ContinuousMixerSource::new(mixer.clone());
+        let samples: Vec<f32> = (&mut source).take(1200).collect();
+        assert_eq!(samples.len(), 1200, "all 600 stereo frames across Deck A + B must play");
+        assert!(deck_advanced.load(Ordering::Acquire), "Deck B should have been promoted gaplessly");
+        assert!((samples[0] - 0.4).abs() < 1e-4);
+        assert!((samples[samples.len() - 1] - 0.8).abs() < 1e-4);
+        assert_eq!(source.next(), None, "EOF must be signaled cleanly after Deck B finishes");
     }
 }

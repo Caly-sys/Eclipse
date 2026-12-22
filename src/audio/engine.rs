@@ -550,9 +550,13 @@ impl AudioEngine {
             let dsp_pull = self.dsp_bridge.clone();
             let pull_fn = Box::new(move |out: &mut [f32]| -> bool {
                 let (i, reached_end, sr) = {
-                    let mut guard = match mixer_pull.lock() {
+                    let mut guard = match mixer_pull.try_lock() {
                         Ok(g) => g,
-                        Err(_) => {
+                        Err(std::sync::TryLockError::WouldBlock) => {
+                            out.fill(0.0);
+                            return true;
+                        }
+                        Err(std::sync::TryLockError::Poisoned(_)) => {
                             out.fill(0.0);
                             return false;
                         }
@@ -725,27 +729,31 @@ impl AudioEngine {
             self.shared_sample_rate
         };
 
-        if let Ok(mut guard) = self.mixer.lock() {
-            guard.clear_all();
+        let mut deck = DeckTrack::new(
+            source,
+            path.to_path_buf(),
+            duration_secs,
+            self.current_album.clone(),
+            target_sr,
+            self.normalization_bits.clone(),
+            init_frames,
+            self.current_trim_start_ms,
+            self.current_trim_end_ms,
+            10,
+        );
+        deck.auditioning_outro = self.auditioning_outro;
+        let displaced = if let Ok(mut guard) = self.mixer.lock() {
+            let cleared = guard.clear_all();
             guard.target_sample_rate = target_sr;
             guard.crossfade_sec = self.crossfade_sec;
             guard.crossfade_skip_same_album = self.crossfade_skip_same_album;
             guard.gapless = self.gapless;
-            let mut deck = DeckTrack::new(
-                source,
-                path.to_path_buf(),
-                duration_secs,
-                self.current_album.clone(),
-                target_sr,
-                self.normalization_bits.clone(),
-                init_frames,
-                self.current_trim_start_ms,
-                self.current_trim_end_ms,
-                10,
-            );
-            deck.auditioning_outro = self.auditioning_outro;
-            guard.install_deck_a(deck, 0.0, 0);
-        }
+            let installed = guard.install_deck_a(deck, 0.0, 0);
+            Some((cleared, installed))
+        } else {
+            None
+        };
+        drop(displaced);
 
         if self.exclusive_mode {
             // Release Shared cpal OutputStream before locking Exclusive endpoint
@@ -908,9 +916,12 @@ impl AudioEngine {
         self.prequeued = false;
         self.prequeued_path = None;
         self.prequeued_album.clear();
-        if let Ok(mut guard) = self.mixer.lock() {
-            guard.clear_deck_b();
-        }
+        let displaced = if let Ok(mut guard) = self.mixer.lock() {
+            guard.clear_deck_b()
+        } else {
+            None
+        };
+        drop(displaced);
     }
 
     pub fn set_volume_leveling(
@@ -1057,12 +1068,12 @@ impl AudioEngine {
             0
         };
 
-        let target_sr = self
-            .mixer
-            .lock()
-            .map(|m| m.target_sample_rate)
-            .unwrap_or(self.shared_sample_rate);
-        let deck = DeckTrack::new(
+        let target_sr = if self.exclusive_active {
+            self.active_sample_rate.max(8000)
+        } else {
+            self.shared_sample_rate.max(8000)
+        };
+        let mut deck = DeckTrack::new(
             source,
             path.to_path_buf(),
             duration_secs,
@@ -1074,12 +1085,17 @@ impl AudioEngine {
             trim_end_ms,
             if trim_start_ms.unwrap_or(0) > 0 { 10 } else { 0 },
         );
+        // Pre-decode initial frames BEFORE acquiring mixer mutex so disk I/O never stalls RT audio.
+        deck.prebuffer(2048);
 
         let has_output = self.sink.is_some() || self.exclusive_active;
         if has_output {
-            if let Ok(mut guard) = self.mixer.lock() {
-                guard.install_deck_b(deck);
-            }
+            let displaced = if let Ok(mut guard) = self.mixer.lock() {
+                guard.install_deck_b(deck)
+            } else {
+                None
+            };
+            drop(displaced);
             self.prequeued = true;
             self.prequeued_path = Some(path.to_path_buf());
             self.prequeued_duration_secs = duration_secs;
@@ -1262,27 +1278,30 @@ impl AudioEngine {
             }
 
             let same_exclusive_rate = self.exclusive_active && self.active_sample_rate == src_sample_rate;
-            if let Ok(mut guard) = self.mixer.lock() {
+            let deck = DeckTrack::new(
+                source,
+                path.to_path_buf(),
+                duration_secs,
+                album.to_string(),
+                src_sample_rate,
+                self.normalization_bits.clone(),
+                init_frames,
+                trim_start_ms,
+                trim_end_ms,
+                start_fade_in,
+            );
+            let displaced = if let Ok(mut guard) = self.mixer.lock() {
                 guard.target_sample_rate = src_sample_rate;
                 guard.crossfade_sec = self.crossfade_sec;
                 guard.crossfade_skip_same_album = self.crossfade_skip_same_album;
                 guard.gapless = self.gapless;
                 guard.speed_pitch.set_speed(self.playback_speed);
                 guard.speed_pitch.set_pitch_lock(self.pitch_lock);
-                let deck = DeckTrack::new(
-                    source,
-                    path.to_path_buf(),
-                    duration_secs,
-                    album.to_string(),
-                    src_sample_rate,
-                    self.normalization_bits.clone(),
-                    init_frames,
-                    trim_start_ms,
-                    trim_end_ms,
-                    start_fade_in,
-                );
-                guard.install_deck_a(deck, use_cf, anti_click);
-            }
+                Some(guard.install_deck_a(deck, use_cf, anti_click))
+            } else {
+                None
+            };
+            drop(displaced);
 
             let exclusive_ok = if same_exclusive_rate {
                 self.paused_flag.store(false, Ordering::Release);
@@ -1326,27 +1345,30 @@ impl AudioEngine {
             }
         } else {
             self.ensure_shared_stream();
-            if let Ok(mut guard) = self.mixer.lock() {
+            let deck = DeckTrack::new(
+                source,
+                path.to_path_buf(),
+                duration_secs,
+                album.to_string(),
+                self.shared_sample_rate,
+                self.normalization_bits.clone(),
+                init_frames,
+                trim_start_ms,
+                trim_end_ms,
+                start_fade_in,
+            );
+            let displaced = if let Ok(mut guard) = self.mixer.lock() {
                 guard.target_sample_rate = self.shared_sample_rate;
                 guard.crossfade_sec = self.crossfade_sec;
                 guard.crossfade_skip_same_album = self.crossfade_skip_same_album;
                 guard.gapless = self.gapless;
                 guard.speed_pitch.set_speed(self.playback_speed);
                 guard.speed_pitch.set_pitch_lock(self.pitch_lock);
-                let deck = DeckTrack::new(
-                    source,
-                    path.to_path_buf(),
-                    duration_secs,
-                    album.to_string(),
-                    self.shared_sample_rate,
-                    self.normalization_bits.clone(),
-                    init_frames,
-                    trim_start_ms,
-                    trim_end_ms,
-                    start_fade_in,
-                );
-                guard.install_deck_a(deck, use_cf, anti_click);
-            }
+                Some(guard.install_deck_a(deck, use_cf, anti_click))
+            } else {
+                None
+            };
+            drop(displaced);
         }
 
         if let Some(ref handle) = self.stream_handle {
@@ -1554,9 +1576,12 @@ impl AudioEngine {
 
     pub fn stop(&mut self) {
         self.stop_exclusive_output();
-        if let Ok(mut guard) = self.mixer.lock() {
-            guard.clear_all();
-        }
+        let displaced = if let Ok(mut guard) = self.mixer.lock() {
+            Some(guard.clear_all())
+        } else {
+            None
+        };
+        drop(displaced);
         if let Some(sink) = self.sink.take() {
             sink.stop();
         }
@@ -1615,9 +1640,12 @@ impl AudioEngine {
             self.prequeued_album.clear();
             self.prequeued_trim_start_ms = None;
             self.prequeued_trim_end_ms = None;
-            if let Ok(mut guard) = self.mixer.lock() {
-                guard.clear_deck_b();
-            }
+            let displaced = if let Ok(mut guard) = self.mixer.lock() {
+                guard.clear_deck_b()
+            } else {
+                None
+            };
+            drop(displaced);
         }
 
         // Sync auditioning_outro on active Deck A before seeking

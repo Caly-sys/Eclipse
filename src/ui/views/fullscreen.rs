@@ -511,6 +511,54 @@ pub fn render_cinematic_fullscreen(
     );
 }
 
+const REMOTE_ART_PROBE_INTERVAL_SECS: f64 = 0.5;
+const REMOTE_ART_MAX_PROBES: u8 = 10;
+
+#[derive(Clone, Default)]
+struct FullscreenArtProbeState {
+    track_key: String,
+    settled: bool,
+    last_probe_time: f64,
+    attempts: u8,
+}
+
+impl FullscreenArtProbeState {
+    /// Decides whether this frame should probe artwork bytes and whether a track-change fade should start.
+    /// Guarantees permanently missing remote artwork stops probing after `REMOTE_ART_MAX_PROBES`
+    /// and never resets the track-change fade timer or spins `request_repaint()` every frame.
+    fn step(&mut self, track_key: &str, now_t: f64) -> (bool, bool) {
+        if self.track_key != track_key {
+            self.track_key.clear();
+            self.track_key.push_str(track_key);
+            self.settled = track_key.is_empty();
+            self.last_probe_time = now_t;
+            self.attempts = if track_key.is_empty() { 0 } else { 1 };
+            return (!track_key.is_empty(), true);
+        }
+
+        if self.settled {
+            return (false, false);
+        }
+
+        if self.attempts >= REMOTE_ART_MAX_PROBES {
+            self.settled = true;
+            return (false, false);
+        }
+
+        if now_t - self.last_probe_time >= REMOTE_ART_PROBE_INTERVAL_SECS {
+            self.last_probe_time = now_t;
+            self.attempts = self.attempts.saturating_add(1);
+            return (true, false);
+        }
+
+        (false, false)
+    }
+
+    fn mark_settled(&mut self) {
+        self.settled = true;
+    }
+}
+
 /// Renders the adaptive-accent cinematic Fullscreen view with persisted configuration & frosted `Config` popover.
 pub fn render_cinematic_fullscreen_with_config(
     ui: &mut Ui,
@@ -550,18 +598,22 @@ pub fn render_cinematic_fullscreen_with_config(
         .map(|t| format!("{}_{}", t.artist, t.title))
         .unwrap_or_default();
 
-    // Ambient Blurred Artwork & Adaptive Color Extraction (cached once per track change)
-    let last_key_id = Id::new("eclipse_fullscreen_last_track_key");
+    // Ambient Blurred Artwork & Adaptive Color Extraction (cached once per track change;
+    // throttled and bounded for remote tracks so missing cover art never loops fs::is_file/repaint)
+    let probe_state_id = Id::new("eclipse_fullscreen_art_probe_state");
     let fade_start_id = Id::new("eclipse_fullscreen_fade_start_time");
-    let last_key = ui.ctx().data(|d| d.get_temp::<String>(last_key_id));
-    let key_changed = last_key.as_deref() != Some(&track_key);
+    let now_t = ui.input(|i| i.time);
+    let mut probe_state: FullscreenArtProbeState = ui
+        .ctx()
+        .data(|d| d.get_temp(probe_state_id))
+        .unwrap_or_default();
+    let (should_probe, track_changed) = probe_state.step(&track_key, now_t);
 
-    if key_changed {
-        let now_t = ui.input(|i| i.time);
+    if track_changed {
         ui.ctx().data_mut(|d| d.insert_temp(fade_start_id, now_t));
     }
 
-    let raw_bytes: Option<Vec<u8>> = if key_changed && !track_key.is_empty() {
+    let raw_bytes: Option<Vec<u8>> = if should_probe {
         if let Some(ref track) = current_track {
             let is_remote = track.path.starts_with("stream:spotify:")
                 || track.path.starts_with("spotify:")
@@ -571,27 +623,25 @@ pub fn render_cinematic_fullscreen_with_config(
                 let _ = art_manager.get_or_load(ui.ctx(), &track.path);
                 let cached = crate::ui::art::read_cached_remote_artwork(&track.path);
                 if cached.is_some() {
-                    ui.ctx()
-                        .data_mut(|d| d.insert_temp(last_key_id, track_key.clone()));
+                    probe_state.mark_settled();
                 }
                 cached
             } else if !track.path.is_empty() {
-                ui.ctx()
-                    .data_mut(|d| d.insert_temp(last_key_id, track_key.clone()));
+                probe_state.mark_settled();
                 crate::library::scanner::get_or_extract_cover_art(std::path::Path::new(&track.path))
             } else {
-                ui.ctx()
-                    .data_mut(|d| d.insert_temp(last_key_id, track_key.clone()));
+                probe_state.mark_settled();
                 None
             }
         } else {
-            ui.ctx()
-                .data_mut(|d| d.insert_temp(last_key_id, track_key.clone()));
+            probe_state.mark_settled();
             None
         }
     } else {
         None
     };
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(probe_state_id, probe_state));
 
     let full_rect = ui.max_rect();
     let texture_id = ambient_cache.get_or_build_with_blur(
@@ -2608,5 +2658,39 @@ mod tests {
         });
         assert!(!is_romaji_enabled(&ctx));
         assert_eq!(player.repeat, RepeatMode::All);
+    }
+
+    #[test]
+    fn test_fullscreen_missing_remote_art_stops_reprobing_and_never_resets_fade() {
+        let mut state = FullscreenArtProbeState::default();
+
+        // First frame for a new remote track starts fade and probes once
+        let (probe, changed) = state.step("Artist_MissingRemote", 10.0);
+        assert!(probe);
+        assert!(changed);
+        assert!(!state.settled);
+
+        // Next frame 16ms later must NOT re-probe or reset fade
+        let (probe2, changed2) = state.step("Artist_MissingRemote", 10.016);
+        assert!(!probe2);
+        assert!(!changed2);
+
+        // Even across many seconds of missing remote art, probes stay bounded and settle
+        let mut total_probes = 1u32;
+        for step_idx in 1..=40 {
+            let t = 10.0 + step_idx as f64 * 0.5;
+            let (p, ch) = state.step("Artist_MissingRemote", t);
+            assert!(!ch, "same track must never re-trigger fade animation");
+            if p {
+                total_probes += 1;
+            }
+        }
+        assert!(state.settled, "permanently missing remote art must settle");
+        assert_eq!(total_probes, REMOTE_ART_MAX_PROBES as u32);
+
+        // Switching to a new track cleanly resets the probe state
+        let (probe_next, changed_next) = state.step("Artist_NextTrack", 40.0);
+        assert!(probe_next);
+        assert!(changed_next);
     }
 }

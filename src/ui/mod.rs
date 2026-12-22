@@ -4115,7 +4115,9 @@ impl App for EclipseApp {
                     && self.right_inspector_tab == InspectorTab::Lyrics
                     && (self.player.engine.is_playing() || is_stream_playing))
             {
-                ctx.request_repaint();
+                // Cap active playback repaints to ~60Hz so winit always yields to Win32 GetMessageW
+                // and avoids flooding OpenGL SwapBuffers on transparent/fullscreen surfaces.
+                ctx.request_repaint_after(Duration::from_millis(16));
             } else if has_active_downloads {
                 ctx.request_repaint_after(Duration::from_millis(200));
             }
