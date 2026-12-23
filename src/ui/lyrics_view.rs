@@ -1537,6 +1537,10 @@ fn render_candidate_row(
     let row_w = ui.available_width();
     let row_h = 48.0_f32;
     let (rect, resp) = ui.allocate_exact_size(vec2(row_w, row_h), Sense::click());
+    if !ui.is_rect_visible(rect) {
+        return resp;
+    }
+    let parent_clip = ui.clip_rect();
     let hovered = resp.hovered();
     if hovered {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -1643,7 +1647,10 @@ fn render_candidate_row(
     // Left side: Title + Artist · Album (omitting empty album)
     let text_left = rect.min.x + 12.0;
     let text_max_w = (right_edge - text_left).max(60.0);
-    let text_clip = Rect::from_min_max(pos2(text_left, rect.min.y), pos2(right_edge, rect.max.y));
+    let text_clip = parent_clip.intersect(Rect::from_min_max(
+        pos2(text_left, rect.min.y),
+        pos2(right_edge, rect.max.y),
+    ));
 
     let title_str = cand.display_title();
     let sub_str = match cand
@@ -1769,5 +1776,74 @@ mod tests {
             );
         }
         assert!(lyric_distance_opacity(8) > 0.0);
+    }
+
+    #[test]
+    fn picker_modal_clips_scrolled_candidate_text_inside_card() {
+        let ctx = egui::Context::default();
+        let cfg = crate::config::AppConfig::default();
+        let mut player = PlayerController::new(&cfg);
+        let theme = Theme::default();
+
+        player.manual_search_candidates = Some(
+            (1..=20)
+                .map(|i| LrclibCandidate {
+                    id: i,
+                    track_name: format!("Candidate Track {i}"),
+                    artist_name: "Coldplay".to_string(),
+                    album_name: Some(format!("Album {i}")),
+                    duration: Some(267.0),
+                    instrumental: false,
+                    has_word_sync: false,
+                    has_plain_lyrics: true,
+                    has_synced_lyrics: true,
+                    has_lyricsfile: false,
+                    full_record: None,
+                })
+                .collect(),
+        );
+        open_lyrics_picker(&ctx, &player);
+
+        fn has_text_shape(shape: &egui::Shape) -> bool {
+            match shape {
+                egui::Shape::Text(_) => true,
+                egui::Shape::Vec(items) => items.iter().any(has_text_shape),
+                _ => false,
+            }
+        }
+
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 800.0));
+        let mut out = egui::FullOutput::default();
+        for _ in 0..2 {
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            out = ctx.run(raw, |ctx| {
+                render_lyrics_picker_modal(ctx, &mut player, &theme);
+            });
+        }
+
+        let card_max_h = 520.0_f32;
+        let card_y = (screen.height() - card_max_h) * 0.38_f32;
+        let card_bottom = card_y + card_max_h;
+
+        let mut checked_text_shapes = 0usize;
+        for clipped in &out.shapes {
+            if has_text_shape(&clipped.shape) {
+                let visible = clipped
+                    .shape
+                    .visual_bounding_rect()
+                    .intersect(clipped.clip_rect);
+                if visible.is_positive() {
+                    checked_text_shapes += 1;
+                    assert!(
+                        visible.min.y >= card_y - 1.0 && visible.max.y <= card_bottom + 1.0,
+                        "Visible picker text rect {visible:?} escaped modal vertical bounds [{card_y}, {card_bottom}]",
+                    );
+                }
+            }
+        }
+        assert!(checked_text_shapes > 0, "Expected picker modal to paint candidate text");
     }
 }
