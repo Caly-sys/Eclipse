@@ -2,6 +2,14 @@
 
 All notable changes to Eclipse are documented in this file.
 
+## [v1.5.2] - 2026-12-23
+
+### Fixed
+- **Black Screen on Close-to-Tray (`X` / `Alt+F4`)**: Captured the real Win32 `MAIN_HWND` directly from `eframe`'s `window_handle()` (`raw_window_handle`), exited fullscreen cleanly before calling main-thread `ShowWindow(SW_HIDE)`, verified `IsWindowVisible(hwnd) == 0` before skipping UI painting, and hid immediately on real exit (`close_to_tray: false` or tray Exit) before bounded cleanup.
+- **Mid-Track Hi-Res Audio Contention**: Refactored `ContinuousMixerSource::next()` to pull 128-frame stereo blocks via `try_lock()` (emitting a brief silence slice on contention instead of blocking the real-time callback), applied `try_lock()` in WASAPI Exclusive mode, and moved `DeckTrack` prebuffering and file-handle drops outside the mixer mutex.
+- **Fullscreen Lyrics & Repaint Spin**: Bounded remote artwork probing in Fullscreen (`FullscreenArtProbeState`) so missing cover art never loops `fs::is_file()` or resets track-change fades, capped active playback / synced lyrics repaints to ~60 Hz (`16ms`) so Windows message pumping is never starved, and cached inactive lyric line heights to skip off-screen text shaping.
+- **Stream Lock Resilience**: Replaced all non-test `RwLock::unwrap()` calls in `streams/playback.rs` and `streams/youtube.rs` with poison-safe `unwrap_or_else(|e| e.into_inner())`.
+
 ## [v1.5.1] - 2026-12-22
 
 ### Fixed
