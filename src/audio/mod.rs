@@ -72,10 +72,10 @@ pub use visualizer::{AudioTapBuffer, Visualizer};
 use crate::config::{AppConfig, AudioSettings, RepeatMode};
 use crate::library::db::Database;
 use crate::library::model::Track;
-use crate::lyrics::{parse_lyrics, LrclibRecord, Lyrics, LyricsSource, SyncedLyrics};
+use crate::lyrics::{parse_lyrics, LrclibCandidate, LrclibRecord, Lyrics, LyricsSource, SyncedLyrics};
 use crate::streams::{PlaybackSource, StreamTrack};
 use rand::seq::SliceRandom;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::thread;
@@ -98,12 +98,18 @@ pub struct PlayerController {
     pub stream_req_id: u64,
     pub lyrics: Option<Lyrics>,
     pub synced_lyrics: Option<SyncedLyrics>,
+    pub lyrics_generation: u64,
     pub is_loading_lyrics: bool,
     pub is_searching_lyrics: bool,
+    pub is_applying_lyrics_candidate: bool,
+    pub auto_lookup_candidates: Vec<LrclibCandidate>,
+    pub manual_search_candidates: Option<Vec<LrclibCandidate>>,
     pub manual_search_results: Option<Vec<LrclibRecord>>,
     pub manual_search_error: Option<String>,
+    pub lyrics_pick_error: Option<String>,
     pub lyrics_req_id: u64,
     manual_search_req_id: u64,
+    attempted_online_lyrics: HashMap<String, Vec<LrclibCandidate>>,
     pub auto_fetch_lyrics: bool,
     pub save_lrc_locally: bool,
     pub synced_autoscroll: bool,
@@ -118,6 +124,12 @@ pub struct PlayerController {
     lyrics_tx: Sender<(u64, Option<Lyrics>)>,
     synced_lyrics_rx: Receiver<(u64, Option<SyncedLyrics>)>,
     synced_lyrics_tx: Sender<(u64, Option<SyncedLyrics>)>,
+    auto_candidates_rx: Receiver<(u64, String, Vec<LrclibCandidate>)>,
+    auto_candidates_tx: Sender<(u64, String, Vec<LrclibCandidate>)>,
+    manual_candidates_rx: Receiver<(u64, Result<Vec<LrclibCandidate>, String>)>,
+    manual_candidates_tx: Sender<(u64, Result<Vec<LrclibCandidate>, String>)>,
+    candidate_pick_err_rx: Receiver<(u64, String)>,
+    candidate_pick_err_tx: Sender<(u64, String)>,
     manual_search_rx: Receiver<(u64, Result<Vec<LrclibRecord>, String>)>,
     manual_search_tx: Sender<(u64, Result<Vec<LrclibRecord>, String>)>,
     /// Legacy field kept for backward compatibility; now mirrors `shuffle_order`.
@@ -143,6 +155,9 @@ impl PlayerController {
     pub fn new(cfg: &AppConfig) -> Self {
         let (tx, rx) = channel();
         let (stx, srx) = channel();
+        let (ac_tx, ac_rx) = channel();
+        let (mc_tx, mc_rx) = channel();
+        let (pe_tx, pe_rx) = channel();
         let (ms_tx, ms_rx) = channel();
         let mut engine = AudioEngine::new();
         engine.set_volume(cfg.volume);
@@ -164,12 +179,18 @@ impl PlayerController {
             stream_req_id: 0,
             lyrics: None,
             synced_lyrics: None,
+            lyrics_generation: 0,
             is_loading_lyrics: false,
             is_searching_lyrics: false,
+            is_applying_lyrics_candidate: false,
+            auto_lookup_candidates: Vec::new(),
+            manual_search_candidates: None,
             manual_search_results: None,
             manual_search_error: None,
+            lyrics_pick_error: None,
             lyrics_req_id: 0,
             manual_search_req_id: 0,
+            attempted_online_lyrics: HashMap::new(),
             auto_fetch_lyrics: cfg.lyrics.auto_fetch_lrclib,
             save_lrc_locally: cfg.lyrics.save_lrc_locally,
             synced_autoscroll: cfg.lyrics.synced_autoscroll,
@@ -184,6 +205,12 @@ impl PlayerController {
             lyrics_tx: tx,
             synced_lyrics_rx: srx,
             synced_lyrics_tx: stx,
+            auto_candidates_rx: ac_rx,
+            auto_candidates_tx: ac_tx,
+            manual_candidates_rx: mc_rx,
+            manual_candidates_tx: mc_tx,
+            candidate_pick_err_rx: pe_rx,
+            candidate_pick_err_tx: pe_tx,
             manual_search_rx: ms_rx,
             manual_search_tx: ms_tx,
             shuffled_indices: Vec::new(),
@@ -659,6 +686,19 @@ impl PlayerController {
     ) {
         self.lyrics = None;
         self.synced_lyrics = None;
+        self.lyrics_generation = self.lyrics_generation.wrapping_add(1);
+        self.is_applying_lyrics_candidate = false;
+        self.lyrics_pick_error = None;
+        self.manual_search_candidates = None;
+        self.manual_search_results = None;
+        self.manual_search_error = None;
+        self.is_searching_lyrics = false;
+        self.manual_search_req_id = self.manual_search_req_id.wrapping_add(1);
+        self.auto_lookup_candidates = self
+            .attempted_online_lyrics
+            .get(&track_key)
+            .cloned()
+            .unwrap_or_default();
         self.lyrics_offset_ms = self
             .lyrics_db
             .as_ref()
@@ -672,6 +712,7 @@ impl PlayerController {
         if let Some((raw, source)) = Lyrics::load_local_raw(&track_path) {
             self.synced_lyrics = Some(parse_lyrics(&raw, source));
             self.lyrics = Some(Lyrics::parse(&raw, source.label()));
+            self.lyrics_generation = self.lyrics_generation.wrapping_add(1);
             self.is_loading_lyrics = false;
             return;
         }
@@ -681,6 +722,7 @@ impl PlayerController {
             if let Ok(Some((raw, source_label))) = db.get_cached_lyrics(&track_key) {
                 self.synced_lyrics = Some(parse_lyrics(&raw, LyricsSource::DatabaseCache));
                 self.lyrics = Some(Lyrics::parse(&raw, &source_label));
+                self.lyrics_generation = self.lyrics_generation.wrapping_add(1);
                 self.is_loading_lyrics = false;
                 return;
             }
@@ -692,6 +734,7 @@ impl PlayerController {
                 }
                 self.synced_lyrics = Some(parse_lyrics(&raw, LyricsSource::DatabaseCache));
                 self.lyrics = Some(Lyrics::parse(&raw, "Lyrics Cache"));
+                self.lyrics_generation = self.lyrics_generation.wrapping_add(1);
                 self.is_loading_lyrics = false;
                 return;
             }
@@ -701,6 +744,17 @@ impl PlayerController {
             self.is_loading_lyrics = false;
             return;
         }
+
+        // Loop guard: fetch each track automatically at most once until explicit Retry or manual search
+        if self.attempted_online_lyrics.contains_key(&track_key) {
+            self.is_loading_lyrics = false;
+            return;
+        }
+        if self.attempted_online_lyrics.len() >= 256 {
+            self.attempted_online_lyrics.clear();
+        }
+        self.attempted_online_lyrics
+            .insert(track_key.clone(), Vec::new());
 
         // 3. Online fetch (LRCLIB), saving to DB cache + file cache + optional sidecar
         self.spawn_online_lyrics_fetch(
@@ -727,22 +781,29 @@ impl PlayerController {
     ) {
         let tx = self.lyrics_tx.clone();
         let stx = self.synced_lyrics_tx.clone();
+        let actx = self.auto_candidates_tx.clone();
         let db_opt = self.lyrics_db.clone();
         let plugin_lyrics = self.plugin_lyrics_providers.clone();
         let save_local = self.save_lrc_locally;
 
         thread::spawn(move || {
-            let record = crate::lyrics::lrclib::fetch_online_record(
+            let cascade = crate::lyrics::lrclib::fetch_online_cascade(
                 &artist,
                 &title,
                 &album,
                 duration_secs,
             );
-            match record {
+            let _ = actx.send((req_id, track_key.clone(), cascade.candidates));
+
+            match cascade.winner {
                 Some(rec) => {
                     let raw = crate::lyrics::lrclib::record_raw_content(&rec);
-                    let legacy =
-                        crate::lyrics::lrclib::apply_and_cache_record(&track_path, &rec, save_local);
+                    let legacy = crate::lyrics::lrclib::apply_and_cache_record_with_policy(
+                        &track_path,
+                        &rec,
+                        save_local,
+                        false,
+                    );
                     if let (Some(db), Some(raw_str)) = (&db_opt, raw.as_deref()) {
                         let _ = db.save_cached_lyrics(&track_key, raw_str, "LRCLIB");
                     }
@@ -775,12 +836,12 @@ impl PlayerController {
                                 .unwrap_or_else(|| "Plugin".to_string());
                             crate::lyrics::save_to_cache(&track_path, &raw_str);
                             if save_local {
-                                if let Some(stem) = track_path.file_stem() {
-                                    if let Some(parent) = track_path.parent() {
-                                        let sidecar =
-                                            parent.join(format!("{}.lrc", stem.to_string_lossy()));
-                                        let _ = std::fs::write(sidecar, &raw_str);
-                                    }
+                                if let Some(sidecar) =
+                                    crate::lyrics::lrclib::sidecar_lrc_path(&track_path)
+                                {
+                                    let _ = crate::lyrics::lrclib::write_file_atomic(
+                                        &sidecar, &raw_str,
+                                    );
                                 }
                             }
                             if let Some(ref db) = db_opt {
@@ -800,37 +861,53 @@ impl PlayerController {
         });
     }
 
-    /// Force an online LRCLIB refetch for the currently playing track or stream, bypassing DB cache.
-    pub fn refetch_lyrics_for_current(&mut self) -> Result<String, String> {
-        let (track_path, track_key, artist, title, album, duration_secs) =
-            if let Some(track) = self.current_track().cloned() {
+    /// Returns `(track_path, track_key, artist, title, album, duration_secs)` for the active local or stream track.
+    pub fn active_lyrics_target(
+        &self,
+    ) -> Option<(std::path::PathBuf, String, String, String, String, f64)> {
+        if let Some(track) = self.current_track() {
+            Some((
+                Path::new(&track.path).to_path_buf(),
+                track.path.clone(),
+                track.artist.clone(),
+                track.title.clone(),
+                track.album.clone(),
+                track.duration_secs,
+            ))
+        } else {
+            self.active_stream_track.as_ref().map(|stream| {
                 (
-                    Path::new(&track.path).to_path_buf(),
-                    track.path,
-                    track.artist,
-                    track.title,
-                    track.album,
-                    track.duration_secs,
-                )
-            } else if let Some(ref stream) = self.active_stream_track {
-                (
-                    std::path::PathBuf::new(),
+                    std::path::PathBuf::from(format!("stream_{}_{}.lrc", stream.artist, stream.title)),
                     format!("stream_{}_{}", stream.artist, stream.title),
                     stream.artist.clone(),
                     stream.title.clone(),
                     stream.album.clone(),
                     stream.duration_secs,
                 )
-            } else {
-                return Err("Nothing is currently playing.".to_string());
-            };
+            })
+        }
+    }
+
+    /// Force an online LRCLIB refetch for the currently playing track or stream, bypassing DB cache and loop guard.
+    pub fn refetch_lyrics_for_current(&mut self) -> Result<String, String> {
+        let Some((track_path, track_key, artist, title, album, duration_secs)) =
+            self.active_lyrics_target()
+        else {
+            return Err("Nothing is currently playing.".to_string());
+        };
 
         if let Some(ref db) = self.lyrics_db {
             let _ = db.delete_cached_lyrics(&track_key);
         }
+        self.attempted_online_lyrics.remove(&track_key);
+        self.attempted_online_lyrics
+            .insert(track_key.clone(), Vec::new());
         self.lyrics = None;
         self.synced_lyrics = None;
+        self.lyrics_generation = self.lyrics_generation.wrapping_add(1);
         self.is_loading_lyrics = true;
+        self.is_applying_lyrics_candidate = false;
+        self.lyrics_pick_error = None;
         self.lyrics_req_id = self.lyrics_req_id.wrapping_add(1);
         let req_id = self.lyrics_req_id;
         let display_label = format!("{artist} - {title}");
@@ -844,6 +921,108 @@ impl PlayerController {
             duration_secs,
         );
         Ok(format!("Refetching online lyrics for '{display_label}'..."))
+    }
+
+    /// Search LRCLIB by keyword query (`q`) on a background worker thread and return up to 20 ranked candidates.
+    pub fn search_lyrics_candidates(&mut self, query: &str) {
+        self.manual_search_req_id = self.manual_search_req_id.wrapping_add(1);
+        let req_id = self.manual_search_req_id;
+        self.is_searching_lyrics = true;
+        self.manual_search_candidates = None;
+        self.manual_search_error = None;
+        self.lyrics_pick_error = None;
+
+        let (track_title, track_artist, target_duration) = self
+            .active_lyrics_target()
+            .map(|(_, _, artist, title, _, dur)| (title, artist, dur))
+            .unwrap_or_default();
+
+        let tx = self.manual_candidates_tx.clone();
+        let q = query.trim().to_string();
+
+        thread::spawn(move || {
+            let res = crate::lyrics::search_lrclib_candidates_manual(
+                &q,
+                &track_title,
+                &track_artist,
+                target_duration,
+            );
+            let _ = tx.send((req_id, res));
+        });
+    }
+
+    /// Apply a user-selected candidate from the manual picker on a background worker thread
+    /// (hydrating via `/api/get/{id}` if needed and writing cache / atomic `.lrc` sidecar off-thread).
+    pub fn select_lyrics_candidate(&mut self, candidate: LrclibCandidate) {
+        self.lyrics_req_id = self.lyrics_req_id.wrapping_add(1);
+        let req_id = self.lyrics_req_id;
+        self.lyrics_pick_error = None;
+
+        let target = self.active_lyrics_target();
+        let (track_path, track_key) = target
+            .map(|(p, k, _, _, _, _)| (p, k))
+            .unwrap_or_default();
+        let save_local = self.save_lrc_locally;
+        let db_opt = self.lyrics_db.clone();
+
+        // If full payload is already hydrated (e.g. v1 fallback), update UI immediately while persisting off-thread.
+        if let Some(rec) = candidate.full_record.clone() {
+            let raw = crate::lyrics::lrclib::record_raw_content(&rec);
+            self.synced_lyrics = raw.as_deref().map(|r| parse_lyrics(r, LyricsSource::Custom));
+            self.lyrics = Some(rec.to_lyrics());
+            self.lyrics_generation = self.lyrics_generation.wrapping_add(1);
+            self.is_loading_lyrics = false;
+            self.is_applying_lyrics_candidate = false;
+
+            thread::spawn(move || {
+                if !track_key.is_empty() {
+                    let _ = crate::lyrics::lrclib::apply_and_cache_record_with_policy(
+                        &track_path,
+                        &rec,
+                        save_local,
+                        true,
+                    );
+                    if let (Some(db), Some(raw_str)) = (&db_opt, raw.as_deref()) {
+                        let _ = db.save_cached_lyrics(&track_key, raw_str, "Custom");
+                    }
+                }
+            });
+            return;
+        }
+
+        // Hydrate via GET /api/get/{id} and persist strictly on background worker thread.
+        self.is_loading_lyrics = true;
+        self.is_applying_lyrics_candidate = true;
+        let tx = self.lyrics_tx.clone();
+        let stx = self.synced_lyrics_tx.clone();
+        let err_tx = self.candidate_pick_err_tx.clone();
+
+        thread::spawn(move || match crate::lyrics::lrclib::hydrate_candidate(&candidate) {
+            Ok(rec) => {
+                let raw = crate::lyrics::lrclib::record_raw_content(&rec);
+                let legacy = if !track_key.is_empty() {
+                    crate::lyrics::lrclib::apply_and_cache_record_with_policy(
+                        &track_path,
+                        &rec,
+                        save_local,
+                        true,
+                    )
+                } else {
+                    rec.to_lyrics()
+                };
+                if let (Some(db), Some(raw_str)) = (&db_opt, raw.as_deref()) {
+                    if !track_key.is_empty() {
+                        let _ = db.save_cached_lyrics(&track_key, raw_str, "Custom");
+                    }
+                }
+                let synced = raw.as_deref().map(|r| parse_lyrics(r, LyricsSource::Custom));
+                let _ = stx.send((req_id, synced));
+                let _ = tx.send((req_id, Some(legacy)));
+            }
+            Err(err) => {
+                let _ = err_tx.send((req_id, err));
+            }
+        });
     }
 
     pub fn search_lyrics_manual(
@@ -872,31 +1051,40 @@ impl PlayerController {
     pub fn apply_custom_lyrics(&mut self, record: &LrclibRecord) {
         self.lyrics_req_id = self.lyrics_req_id.wrapping_add(1);
         self.is_loading_lyrics = false;
+        self.is_applying_lyrics_candidate = false;
+        self.lyrics_pick_error = None;
         let raw = crate::lyrics::lrclib::record_raw_content(record);
         self.synced_lyrics = raw.as_deref().map(|r| parse_lyrics(r, LyricsSource::Custom));
+        self.lyrics = Some(record.to_lyrics());
+        self.lyrics_generation = self.lyrics_generation.wrapping_add(1);
 
         if let Some(track) = self.current_track() {
             let track_key = track.path.clone();
-            let track_path = Path::new(&track.path);
-            let lyrics = crate::lyrics::lrclib::apply_and_cache_record(
-                track_path,
-                record,
-                self.save_lrc_locally,
-            );
-            if let (Some(ref db), Some(raw_str)) = (&self.lyrics_db, raw.as_deref()) {
-                let _ = db.save_cached_lyrics(&track_key, raw_str, "Custom");
-            }
-            self.lyrics = Some(lyrics);
-        } else {
-            self.lyrics = Some(record.to_lyrics());
+            let track_path = Path::new(&track.path).to_path_buf();
+            let save_local = self.save_lrc_locally;
+            let db_opt = self.lyrics_db.clone();
+            let rec_clone = record.clone();
+            thread::spawn(move || {
+                let _ = crate::lyrics::lrclib::apply_and_cache_record_with_policy(
+                    &track_path,
+                    &rec_clone,
+                    save_local,
+                    true,
+                );
+                if let (Some(db), Some(raw_str)) = (&db_opt, raw.as_deref()) {
+                    let _ = db.save_cached_lyrics(&track_key, raw_str, "Custom");
+                }
+            });
         }
     }
 
     pub fn clear_manual_search(&mut self) {
         self.manual_search_req_id = self.manual_search_req_id.wrapping_add(1);
         self.is_searching_lyrics = false;
+        self.manual_search_candidates = None;
         self.manual_search_results = None;
         self.manual_search_error = None;
+        self.lyrics_pick_error = None;
     }
 
     pub fn next(&mut self) {
@@ -1332,19 +1520,57 @@ impl PlayerController {
 
     pub fn update(&mut self) {
         // Poll background lyrics (safely discard stale responses from fast skips)
+        while let Ok((req_id, track_key, candidates)) = self.auto_candidates_rx.try_recv() {
+            if self.attempted_online_lyrics.contains_key(&track_key) {
+                self.attempted_online_lyrics
+                    .insert(track_key, candidates.clone());
+            }
+            if req_id == self.lyrics_req_id {
+                self.auto_lookup_candidates = candidates;
+            }
+        }
         while let Ok((req_id, res)) = self.synced_lyrics_rx.try_recv() {
             if req_id == self.lyrics_req_id {
                 self.synced_lyrics = res;
+                self.lyrics_generation = self.lyrics_generation.wrapping_add(1);
             }
         }
         while let Ok((req_id, res)) = self.lyrics_rx.try_recv() {
             if req_id == self.lyrics_req_id {
                 self.lyrics = res;
+                self.lyrics_generation = self.lyrics_generation.wrapping_add(1);
                 self.is_loading_lyrics = false;
+                self.is_applying_lyrics_candidate = false;
+                self.lyrics_pick_error = None;
+            }
+        }
+        while let Ok((req_id, err)) = self.candidate_pick_err_rx.try_recv() {
+            if req_id == self.lyrics_req_id {
+                self.is_loading_lyrics = false;
+                self.is_applying_lyrics_candidate = false;
+                self.lyrics_pick_error = Some(err);
             }
         }
 
-        // Poll manual lyrics search (ignore stale out-of-order responses)
+        // Poll manual candidate search (ignore stale out-of-order responses)
+        while let Ok((req_id, res)) = self.manual_candidates_rx.try_recv() {
+            if req_id != self.manual_search_req_id {
+                continue;
+            }
+            self.is_searching_lyrics = false;
+            match res {
+                Ok(candidates) => {
+                    self.manual_search_candidates = Some(candidates);
+                    self.manual_search_error = None;
+                }
+                Err(err) => {
+                    self.manual_search_candidates = None;
+                    self.manual_search_error = Some(err);
+                }
+            }
+        }
+
+        // Poll legacy manual lyrics search (ignore stale out-of-order responses)
         while let Ok((req_id, res)) = self.manual_search_rx.try_recv() {
             if req_id != self.manual_search_req_id {
                 continue;
@@ -1893,6 +2119,45 @@ mod tests {
         assert!(player.lyrics.is_some());
         assert_eq!(player.lyrics.as_ref().unwrap().lines[0].text, "Fresh song lyrics");
         assert!(!player.is_loading_lyrics);
+    }
+
+    #[test]
+    fn test_auto_lyrics_loop_guard_prevents_repeated_fetch() {
+        let mut cfg = AppConfig::default();
+        cfg.lyrics.auto_fetch_lrclib = true;
+        let mut player = PlayerController::new(&cfg);
+
+        let track = dummy_track(7, "No Match Track");
+        let cached_cand = LrclibCandidate {
+            id: 777,
+            track_name: "No Match Track".to_string(),
+            artist_name: "Artist".to_string(),
+            album_name: None,
+            duration: Some(90.0),
+            instrumental: false,
+            has_word_sync: false,
+            has_plain_lyrics: true,
+            has_synced_lyrics: true,
+            has_lyricsfile: false,
+            full_record: None,
+        };
+
+        // Pre-mark the track as already attempted (e.g. previous lookup found no auto-selectable match)
+        player
+            .attempted_online_lyrics
+            .insert(track.path.clone(), vec![cached_cand]);
+
+        let gen_before = player.lyrics_generation;
+        player.load_lyrics_for_track(&track);
+
+        // Must NOT spawn another online fetch automatically, and must restore cached picker candidates
+        assert!(
+            !player.is_loading_lyrics,
+            "loop guard must prevent repeated automatic fetches for the same track"
+        );
+        assert_eq!(player.auto_lookup_candidates.len(), 1);
+        assert_eq!(player.auto_lookup_candidates[0].id, 777);
+        assert!(player.lyrics_generation > gen_before);
     }
 
     #[test]

@@ -247,6 +247,12 @@ pub fn handle_fullscreen_shortcuts(
     ctx: &Context,
     show_lyrics: bool,
 ) -> FullscreenShortcutOutcome {
+    if crate::ui::lyrics_view::is_lyrics_picker_open(ctx) {
+        if consume_bare_key_press(ctx, egui::Key::Escape) {
+            crate::ui::lyrics_view::close_lyrics_picker(ctx);
+        }
+        return FullscreenShortcutOutcome::default();
+    }
     if ctx.wants_keyboard_input() {
         return FullscreenShortcutOutcome::default();
     }
@@ -769,7 +775,21 @@ pub fn render_cinematic_fullscreen_with_config(
     };
 
     let show_romaji_btn = fs_cfg.show_lyrics && has_romaji;
-    let pills_total_width = 174.0 + 8.0 + 90.0 + 32.0 + if show_romaji_btn { 8.0 + 80.0 } else { 0.0 };
+    let show_match_btn = fs_cfg.show_lyrics;
+    let has_synced_lyrics = player
+        .synced_lyrics
+        .as_ref()
+        .is_some_and(|s| s.is_synced && !s.is_empty())
+        || player
+            .lyrics
+            .as_ref()
+            .is_some_and(|l| l.is_synced && !l.lines.is_empty());
+    let pills_total_width = 174.0
+        + 8.0
+        + 90.0
+        + 32.0
+        + if show_romaji_btn { 8.0 + 80.0 } else { 0.0 }
+        + if show_match_btn { 8.0 + 96.0 } else { 0.0 };
     let trigger_zone = top_controls_trigger_zone(full_rect, pills_total_width);
     let pointer_in_zone = ui
         .ctx()
@@ -793,6 +813,7 @@ pub fn render_cinematic_fullscreen_with_config(
         ui.ctx().request_repaint_after(delay);
     }
 
+    let mut open_lyrics_picker = false;
     let config_btn_rect = render_floating_controls(
         ui,
         &pal,
@@ -803,12 +824,18 @@ pub fn render_cinematic_fullscreen_with_config(
         up_next_slide_x,
         show_romaji_btn,
         &mut show_romaji,
+        show_match_btn,
+        has_synced_lyrics,
+        &mut open_lyrics_picker,
         &mut config_open,
         on_exit_fullscreen,
         hover_step.alpha,
         hover_step.slide_offset,
         hover_step.interactive,
     );
+    if open_lyrics_picker {
+        crate::ui::lyrics_view::open_lyrics_picker(ui.ctx(), player);
+    }
 
     if config_open {
         render_config_popover(
@@ -1475,6 +1502,53 @@ fn render_right_lyrics_column(
         auto_hide_offset_controls: true,
     };
 
+    let is_plain_only = player
+        .lyrics
+        .as_ref()
+        .is_some_and(|l| !l.is_synced && !l.lines.is_empty() && !l.source.contains("Instrumental"));
+    if is_plain_only {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Plain lyrics")
+                    .size(12.0)
+                    .color(pal.text_muted),
+            );
+            ui.add_space(8.0);
+            let pill_size = vec2(114.0, 26.0);
+            let (btn_rect, btn_resp) = ui.allocate_exact_size(pill_size, Sense::click());
+            let hov = btn_resp.hovered();
+            if hov {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            paint_liquid_glass_pill(
+                ui.painter(),
+                btn_rect,
+                Rounding::same(13.0),
+                hov,
+                Some(pal.fs_accent),
+                1.0,
+            );
+            let fg = if hov { Color32::WHITE } else { pal.text_primary };
+            icons::paint_icon(
+                ui.painter(),
+                Icon::Search,
+                Rect::from_center_size(pos2(btn_rect.min.x + 15.0, btn_rect.center().y), vec2(12.0, 12.0)),
+                fg,
+            );
+            ui.painter().text(
+                pos2(btn_rect.min.x + 26.0, btn_rect.center().y),
+                Align2::LEFT_CENTER,
+                "Match Synced",
+                FontId::proportional(11.5),
+                fg,
+            );
+            if btn_resp.clicked() {
+                crate::ui::lyrics_view::open_lyrics_picker(ui.ctx(), player);
+            }
+        });
+        ui.add_space(8.0);
+    }
+
     match render_player_lyrics(
         ui,
         "fullscreen_lyrics_scroll",
@@ -1495,19 +1569,21 @@ fn render_right_lyrics_column(
         }
         Some(Err(())) => {}
         None => {
-            render_no_lyrics_card(ui, player.is_loading_lyrics, pal, panel_rect);
+            render_no_lyrics_card(ui, player, pal, panel_rect);
         }
     }
 }
 
 fn render_no_lyrics_card(
     ui: &mut Ui,
-    is_loading: bool,
+    player: &mut PlayerController,
     pal: &FullscreenPalette,
     panel_rect: Rect,
 ) {
+    let is_loading = player.is_loading_lyrics;
     let center = panel_rect.center();
-    let card_rect = Rect::from_center_size(center, vec2(320.0, 160.0));
+    let card_h = if is_loading { 160.0 } else { 196.0 };
+    let card_rect = Rect::from_center_size(center, vec2(332.0, card_h));
 
     ui.painter().rect_filled(
         card_rect,
@@ -1520,25 +1596,102 @@ fn render_no_lyrics_card(
         Stroke::new(1.0_f32, Color32::from_white_alpha(32)),
     );
 
-    let icon_rect = Rect::from_center_size(pos2(center.x, card_rect.min.y + 44.0), vec2(34.0, 34.0));
+    let icon_rect = Rect::from_center_size(pos2(center.x, card_rect.min.y + 42.0), vec2(32.0, 32.0));
     let (icon, title_text, sub_text) = if is_loading {
         (Icon::Refresh, "Searching Lyrics...", "Looking up synchronized lyrics online")
     } else {
-        (Icon::Mic, "No Lyrics Available", "Lyrics could not be found for this track")
+        (Icon::Mic, "No Lyrics Available", "Match manually from LRCLIB candidates")
     };
 
     icons::paint_icon(ui.painter(), icon, icon_rect, pal.fs_accent);
 
+    let mut open_picker = false;
+    let mut trigger_retry = false;
     ui.allocate_new_ui(
         UiBuilder::new()
-            .max_rect(Rect::from_min_max(pos2(card_rect.min.x + 16.0, card_rect.min.y + 72.0), card_rect.max))
+            .max_rect(Rect::from_min_max(pos2(card_rect.min.x + 16.0, card_rect.min.y + 68.0), card_rect.max))
             .layout(Layout::top_down(egui::Align::Center)),
         |card_ui| {
             card_ui.label(RichText::new(title_text).size(16.0).strong().color(pal.text_primary));
             card_ui.add_space(4.0);
             card_ui.label(RichText::new(sub_text).size(12.5).color(pal.text_muted));
+
+            if !is_loading {
+                card_ui.add_space(16.0);
+                card_ui.horizontal(|row_ui| {
+                    let total_w = 128.0 + 8.0 + 72.0;
+                    let lead = ((row_ui.available_width() - total_w) * 0.5).max(0.0);
+                    row_ui.add_space(lead);
+
+                    let (match_rect, match_resp) =
+                        row_ui.allocate_exact_size(vec2(128.0, 32.0), Sense::click());
+                    let m_hov = match_resp.hovered();
+                    if m_hov {
+                        row_ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    paint_liquid_glass_pill(
+                        row_ui.painter(),
+                        match_rect,
+                        Rounding::same(16.0),
+                        m_hov,
+                        Some(pal.fs_accent),
+                        1.0,
+                    );
+                    let m_fg = if m_hov { Color32::WHITE } else { pal.text_primary };
+                    icons::paint_icon(
+                        row_ui.painter(),
+                        Icon::Search,
+                        Rect::from_center_size(pos2(match_rect.min.x + 18.0, match_rect.center().y), vec2(13.0, 13.0)),
+                        m_fg,
+                    );
+                    row_ui.painter().text(
+                        pos2(match_rect.min.x + 32.0, match_rect.center().y),
+                        Align2::LEFT_CENTER,
+                        "Match Lyrics",
+                        FontId::proportional(12.5),
+                        m_fg,
+                    );
+                    if match_resp.clicked() {
+                        open_picker = true;
+                    }
+
+                    row_ui.add_space(8.0);
+
+                    let (retry_rect, retry_resp) =
+                        row_ui.allocate_exact_size(vec2(72.0, 32.0), Sense::click());
+                    let r_hov = retry_resp.hovered();
+                    if r_hov {
+                        row_ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    paint_liquid_glass_pill(
+                        row_ui.painter(),
+                        retry_rect,
+                        Rounding::same(16.0),
+                        r_hov,
+                        None,
+                        1.0,
+                    );
+                    row_ui.painter().text(
+                        retry_rect.center(),
+                        Align2::CENTER_CENTER,
+                        "Retry",
+                        FontId::proportional(12.0),
+                        if r_hov { Color32::WHITE } else { pal.text_secondary },
+                    );
+                    if retry_resp.clicked() {
+                        trigger_retry = true;
+                    }
+                });
+            }
         },
     );
+
+    if open_picker {
+        crate::ui::lyrics_view::open_lyrics_picker(ui.ctx(), player);
+    }
+    if trigger_retry {
+        let _ = player.refetch_lyrics_for_current();
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1552,6 +1705,9 @@ fn render_floating_controls(
     up_next_slide_x: f32,
     show_romaji_btn: bool,
     show_romaji: &mut bool,
+    show_match_btn: bool,
+    has_synced_lyrics: bool,
+    on_open_lyrics_picker: &mut bool,
     config_open: &mut bool,
     on_exit_fullscreen: &mut bool,
     top_controls_alpha: f32,
@@ -1574,11 +1730,22 @@ fn render_floating_controls(
         cfg_size,
     );
     let romaji_size = vec2(80.0, 36.0);
+    let match_size = vec2(92.0, 36.0);
     let mut pills_left_cursor = anchor_cfg_rect.min.x - gap;
     let anchor_romaji_rect = if show_romaji_btn {
         let r = Rect::from_min_size(
             pos2(pills_left_cursor - romaji_size.x, full_rect.min.y + top_pad),
             romaji_size,
+        );
+        pills_left_cursor = r.min.x - gap;
+        Some(r)
+    } else {
+        None
+    };
+    let anchor_match_rect = if show_match_btn {
+        let r = Rect::from_min_size(
+            pos2(pills_left_cursor - match_size.x, full_rect.min.y + top_pad),
+            match_size,
         );
         pills_left_cursor = r.min.x - 14.0;
         Some(r)
@@ -1701,6 +1868,52 @@ fn render_floating_controls(
             }
             if resp.clicked() {
                 *show_romaji = !*show_romaji;
+            }
+        }
+
+        // 3b. Match / Switch Lyrics Pill (Liquid Glass)
+        if let Some(anchor_match) = anchor_match_rect {
+            let match_rect = Rect::from_min_size(pos2(anchor_match.min.x, pills_y), match_size);
+            let resp = ui.allocate_rect(match_rect, Sense::click());
+            let hovered = resp.hovered();
+            paint_liquid_glass_pill(
+                ui.painter(),
+                match_rect,
+                Rounding::same(18.0),
+                hovered,
+                if !has_synced_lyrics { Some(pal.fs_accent) } else { None },
+                pill_alpha,
+            );
+            let col = scale_alpha(
+                if hovered || !has_synced_lyrics {
+                    Color32::WHITE
+                } else {
+                    pal.text_secondary
+                },
+                pill_alpha,
+            );
+            icons::paint_icon(
+                ui.painter(),
+                Icon::Search,
+                Rect::from_center_size(
+                    pos2(match_rect.min.x + 19.0, match_rect.center().y),
+                    vec2(13.5, 13.5),
+                ),
+                col,
+            );
+            let label = if has_synced_lyrics { "Switch" } else { "Match" };
+            ui.painter().text(
+                pos2(match_rect.min.x + 33.0, match_rect.center().y),
+                Align2::LEFT_CENTER,
+                label,
+                FontId::proportional(12.5),
+                col,
+            );
+            if hovered {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if resp.clicked() {
+                *on_open_lyrics_picker = true;
             }
         }
     }

@@ -4174,7 +4174,11 @@ impl App for EclipseApp {
                 // Cap active playback repaints to ~60Hz so winit always yields to Win32 GetMessageW
                 // and avoids flooding OpenGL SwapBuffers on transparent/fullscreen surfaces.
                 ctx.request_repaint_after(Duration::from_millis(16));
-            } else if has_active_downloads {
+            } else if has_active_downloads
+                || self.player.is_loading_lyrics
+                || self.player.is_searching_lyrics
+                || self.player.is_applying_lyrics_candidate
+            {
                 ctx.request_repaint_after(Duration::from_millis(200));
             }
         }
@@ -5422,15 +5426,7 @@ impl App for EclipseApp {
                             on_enter_fullscreen = true;
                         },
                         InspectorAction::SearchLyricsOnline => {
-                            self.navigate_to(NavTab::NowPlaying);
-                            let search_open_id = egui::Id::new("now_playing_lyrics_search_open");
-                            let search_query_id = egui::Id::new("now_playing_lyrics_search_query");
-                            ui.data_mut(|d| {
-                                d.insert_temp(search_open_id, true);
-                                if let Some(track) = self.player.current_track() {
-                                    d.insert_temp(search_query_id, format!("{} {}", track.display_title(), track.display_artist()).trim().to_string());
-                                }
-                            });
+                            crate::ui::lyrics_view::open_lyrics_picker(ctx, &self.player);
                         },
                     }
                 }
@@ -5755,6 +5751,9 @@ impl App for EclipseApp {
         if self.trim_editor_modal.is_some() {
             self.render_trim_editor_modal(ctx);
         }
+
+        // Render Manual Lyrics Candidate Picker Modal (Order::Foreground, works in both normal & fullscreen)
+        crate::ui::lyrics_view::render_lyrics_picker_modal(ctx, &mut self.player, &self.theme);
 
         // Render Software Update Modal (Order::Foreground)
         if self.updater.show_modal {

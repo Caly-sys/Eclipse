@@ -694,11 +694,24 @@ fn render_lyrics_tab(ui: &mut egui::Ui, ctx: &mut InspectorContext, palette: &Be
             ui.painter().galley(b_rect.min + vec2(5.0_f32, 2.0_f32), badge_galley, palette.text_secondary);
         }
 
+        let has_synced = ctx
+            .player
+            .synced_lyrics
+            .as_ref()
+            .is_some_and(|s| s.is_synced && !s.is_empty())
+            || ctx
+                .player
+                .lyrics
+                .as_ref()
+                .is_some_and(|l| l.is_synced && !l.lines.is_empty());
+
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let btn_text = if ctx.player.is_searching_lyrics {
                 "Searching..."
+            } else if has_synced {
+                "Switch"
             } else {
-                "Search LRCLIB"
+                "Match Lyrics"
             };
             let btn_fg = crate::ui::theme::readable_accent_fg(palette.accent, palette.bg_sidebar);
             let font_id = egui::FontId::proportional(11.5_f32);
@@ -721,7 +734,7 @@ fn render_lyrics_tab(ui: &mut egui::Ui, ctx: &mut InspectorContext, palette: &Be
             );
             ui.painter().galley(text_pos, galley, if is_hovered { palette.text_primary } else { btn_fg });
 
-            let btn_resp = btn_resp.on_hover_text("Search LRCLIB online for synchronized lyrics");
+            let btn_resp = btn_resp.on_hover_text("Match or switch LRCLIB lyrics");
             if btn_resp.clicked() && !ctx.player.is_searching_lyrics {
                 action = InspectorAction::SearchLyricsOnline;
             }
@@ -770,6 +783,38 @@ fn render_lyrics_tab(ui: &mut egui::Ui, ctx: &mut InspectorContext, palette: &Be
     });
 
     ui.add_space(4.0_f32);
+    let is_plain_only = ctx
+        .player
+        .lyrics
+        .as_ref()
+        .is_some_and(|l| !l.is_synced && !l.lines.is_empty() && !l.source.contains("Instrumental"));
+    if is_plain_only {
+        egui::Frame::none()
+            .fill(palette.bg_card)
+            .rounding(Rounding::same(8.0_f32))
+            .stroke(Stroke::new(1.0_f32, palette.seam))
+            .inner_margin(egui::Margin::symmetric(8.0_f32, 5.0_f32))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Plain lyrics").size(11.0_f32).color(palette.text_muted));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let btn = egui::Button::new(
+                            RichText::new("Match Synced")
+                                .size(11.0_f32)
+                                .color(crate::ui::theme::readable_accent_fg(palette.accent, palette.bg_card)),
+                        )
+                        .fill(palette.accent_soft)
+                        .stroke(Stroke::NONE)
+                        .rounding(Rounding::same(6.0_f32));
+                        if ui.add(btn).clicked() {
+                            action = InspectorAction::SearchLyricsOnline;
+                        }
+                    });
+                });
+            });
+        ui.add_space(4.0_f32);
+    }
+
     let romaji_id = egui::Id::new("right_inspector_show_romaji");
     let show_romaji: bool = ui.data(|d| d.get_temp(romaji_id)).unwrap_or(true);
     let (pos_secs, _) = current_playback_time(ctx.player, ctx.stream_controller);
@@ -815,9 +860,23 @@ fn render_lyrics_tab(ui: &mut egui::Ui, ctx: &mut InspectorContext, palette: &Be
                 let (icon_rect, _) = ui.allocate_exact_size(vec2(36.0_f32, 36.0_f32), egui::Sense::hover());
                 paint_icon(ui.painter(), Icon::Mic, icon_rect, Color32::from_white_alpha(35));
                 ui.add_space(10.0_f32);
-                ui.label(RichText::new("No synced lyrics available").size(13.0_f32).strong().color(palette.text_muted));
+                ui.label(RichText::new("No lyrics found").size(13.0_f32).strong().color(palette.text_muted));
                 ui.add_space(4.0_f32);
-                ui.label(RichText::new("Play a song with synchronized LRC lyrics or search LRCLIB").size(11.0_f32).color(palette.text_muted));
+                ui.label(RichText::new("Search LRCLIB manually to pick synced lyrics").size(11.0_f32).color(palette.text_muted));
+                ui.add_space(12.0_f32);
+                let match_btn = egui::Button::new(
+                    RichText::new("Match Lyrics")
+                        .size(12.0_f32)
+                        .color(crate::ui::theme::contrast_text_for(palette.accent))
+                        .strong(),
+                )
+                .fill(palette.accent)
+                .stroke(Stroke::NONE)
+                .rounding(Rounding::same(8.0_f32))
+                .min_size(vec2(116.0_f32, 28.0_f32));
+                if ui.add(match_btn).clicked() {
+                    action = InspectorAction::SearchLyricsOnline;
+                }
             });
         }
     }
