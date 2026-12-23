@@ -107,6 +107,7 @@ pub struct EclipseApp {
     pub tray_manager: Option<tray::TrayManager>,
     pub is_window_visible: bool,
     pub is_background_hidden: bool,
+    pub pending_hide_after_unfullscreen: u8,
     pub is_cinematic_fullscreen: bool,
     pub ambient_blur_cache: crate::ui::ambient_blur::AmbientBlurCache,
     pub allow_exit: bool,
@@ -360,6 +361,9 @@ impl EclipseApp {
         cc: &eframe::CreationContext<'_>,
         ipc_listener: Option<std::net::TcpListener>,
     ) -> Self {
+        #[cfg(windows)]
+        let _ = tray::capture_main_hwnd_from_handle(cc);
+
         let fonts = fonts::setup_custom_fonts();
         cc.egui_ctx.set_fonts(fonts);
 
@@ -518,6 +522,7 @@ impl EclipseApp {
             tray_manager,
             is_window_visible: true,
             is_background_hidden: false,
+            pending_hide_after_unfullscreen: 0,
             is_cinematic_fullscreen: false,
             ambient_blur_cache: crate::ui::ambient_blur::AmbientBlurCache::new(),
             allow_exit: false,
@@ -3882,6 +3887,52 @@ impl EclipseApp {
         }
     }
 
+    fn hide_to_tray_now(&mut self, ctx: &egui::Context) {
+        self.pending_hide_after_unfullscreen = 0;
+
+        #[cfg(windows)]
+        let hidden = tray::hide_window_native();
+        #[cfg(not(windows))]
+        let hidden = {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            true
+        };
+
+        if hidden {
+            self.is_window_visible = false;
+            self.is_background_hidden = true;
+            if self
+                .status_msg
+                .as_ref()
+                .map(|(m, _)| m.contains("playing in background"))
+                .unwrap_or(false)
+            {
+                self.status_msg = None;
+            }
+            ctx.request_repaint_after(Duration::from_millis(200));
+        } else {
+            // Never mark hidden or skip painting if the OS window stayed visible.
+            self.is_window_visible = true;
+            self.is_background_hidden = false;
+            ctx.request_repaint();
+        }
+    }
+
+    fn perform_clean_exit(&mut self, ctx: Option<&egui::Context>) -> ! {
+        self.allow_exit = true;
+        self.is_exiting = true;
+        self.pending_hide_after_unfullscreen = 0;
+        self.is_background_hidden = false;
+        self.is_window_visible = false;
+        #[cfg(windows)]
+        let _ = tray::hide_window_native();
+        self.on_exit(None);
+        if let Some(c) = ctx {
+            c.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        std::process::exit(0);
+    }
+
     fn play_explore_search_track(&mut self, trk: crate::streams::StreamTrack) {
         self.consecutive_stream_failures = 0;
         let req_id = self.player.switch_to_stream("deezer", Some(trk.clone()));
@@ -3891,7 +3942,12 @@ impl EclipseApp {
 }
 
 impl App for EclipseApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        #[cfg(windows)]
+        if tray::MAIN_HWND.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            let _ = tray::capture_main_hwnd_from_handle(frame);
+        }
+
         let palette = self.theme.bento_palette();
         let resize_state = handle_frameless_resize(
             ctx,
@@ -4390,10 +4446,7 @@ impl App for EclipseApp {
             suppress_global,
         );
         if shortcut.exit_app {
-            self.allow_exit = true;
-            self.is_exiting = true;
-            self.on_exit(None);
-            std::process::exit(0);
+            self.perform_clean_exit(Some(ctx));
         }
         if let Some(msg) = shortcut.status_message {
             self.set_status(&msg);
@@ -4440,6 +4493,7 @@ impl App for EclipseApp {
 
         // Secondary instance IPC signal: Re-open window if user launches Eclipse again
         if self.ipc_rx.try_recv().is_ok() {
+            self.pending_hide_after_unfullscreen = 0;
             self.is_window_visible = true;
             self.is_background_hidden = false;
             #[cfg(windows)]
@@ -4475,6 +4529,7 @@ impl App for EclipseApp {
             for action in pending_actions {
                 match action {
                     tray::TrayAction::Show => {
+                        self.pending_hide_after_unfullscreen = 0;
                         self.is_window_visible = true;
                         self.is_background_hidden = false;
                         #[cfg(windows)]
@@ -4536,10 +4591,7 @@ impl App for EclipseApp {
         }
 
         if exit_from_tray {
-            self.allow_exit = true;
-            self.is_exiting = true;
-            self.on_exit(None);
-            std::process::exit(0);
+            self.perform_clean_exit(Some(ctx));
         }
 
         // Display toast when audio engine encounters a seek error or output fallback/disconnect notice
@@ -4564,20 +4616,32 @@ impl App for EclipseApp {
             self.set_status(&format!("Scan finished: {} files found, {} updated", total, updated));
         }
 
-        // If the OS/user restored the hidden window externally, clear hidden flag and paint immediately
+        // Complete deferred hide-to-tray after exiting fullscreen cleanly (continues painting while unfullscreening)
+        if self.pending_hide_after_unfullscreen > 0 {
+            let still_fs =
+                self.is_cinematic_fullscreen || ctx.input(|i| i.viewport().fullscreen == Some(true));
+            if step_deferred_hide(&mut self.pending_hide_after_unfullscreen, still_fs) {
+                self.hide_to_tray_now(ctx);
+            } else {
+                ctx.request_repaint();
+            }
+        }
+
+        // Never skip painting while the OS window is actually visible (or HWND unknown)
         #[cfg(windows)]
-        if self.is_background_hidden
-            && tray::MAIN_HWND.load(std::sync::atomic::Ordering::SeqCst) != 0
-            && tray::is_window_visible_native()
-        {
+        let os_window_visible = tray::is_window_visible_native();
+        #[cfg(not(windows))]
+        let os_window_visible = !self.is_background_hidden;
+
+        if self.is_background_hidden && os_window_visible {
             self.is_background_hidden = false;
             self.is_window_visible = true;
             ctx.request_repaint();
         }
 
         // Hidden-in-tray fast path: keep lightweight audio/tray/IPC/scan ticking at 5Hz
-        // without laying out or painting full UI panels or spinning OpenGL SwapBuffers.
-        if self.is_background_hidden {
+        // ONLY when the OS window is verified hidden, so eframe never swaps a black frame onto a visible window.
+        if should_skip_background_paint(self.is_background_hidden, os_window_visible) {
             if let Some(refresh_at) = self.pending_library_refresh_at {
                 if Instant::now() >= refresh_at {
                     self.pending_library_refresh_at = None;
@@ -5719,9 +5783,7 @@ impl App for EclipseApp {
         // Handle window close & hide-to-tray logic
         if on_close || ctx.input(|i| i.viewport().close_requested()) {
             if self.allow_exit {
-                self.is_exiting = true;
-                self.on_exit(None);
-                std::process::exit(0);
+                self.perform_clean_exit(Some(ctx));
             }
 
             let is_playing = self.player.engine.is_playing()
@@ -5729,32 +5791,31 @@ impl App for EclipseApp {
                     && self.stream_controller.active_state.as_ref().map(|s| s.is_playing).unwrap_or(false));
 
             let tray_available = self.tray_manager.is_some() && self.cfg.appearance.close_to_tray;
+            let in_fullscreen =
+                self.is_cinematic_fullscreen || ctx.input(|i| i.viewport().fullscreen == Some(true));
 
-            if is_playing && tray_available {
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                self.is_window_visible = false;
-                self.is_background_hidden = true;
-
-                #[cfg(windows)]
-                let hide_success = tray::hide_window_native();
-                #[cfg(not(windows))]
-                let hide_success = false;
-
-                if !hide_success {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            match plan_close_request(is_playing, tray_available, in_fullscreen) {
+                CloseHideAction::ExitFullscreenThenHide => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    if self.is_cinematic_fullscreen {
+                        crate::ui::views::fullscreen::set_config_popover_open(ctx, false);
+                        crate::ui::views::fullscreen::reset_top_controls_hover_state(ctx);
+                        self.is_cinematic_fullscreen = false;
+                    }
+                    resize::exit_fullscreen_to_windowed(ctx);
+                    self.pending_hide_after_unfullscreen = 2;
+                    self.is_background_hidden = false;
+                    self.is_window_visible = true;
+                    ctx.request_repaint();
                 }
-
-                if self.status_msg.as_ref().map(|(m, _)| m.contains("playing in background")).unwrap_or(false) {
-                    self.status_msg = None;
+                CloseHideAction::HideNow => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    self.hide_to_tray_now(ctx);
                 }
-            } else {
-                // If audio is NOT playing, or hiding fails / tray is disabled:
-                // Cleanly exit application so the user is never stuck inside an uncloseable window!
-                self.allow_exit = true;
-                self.is_exiting = true;
-                self.on_exit(None);
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                std::process::exit(0);
+                CloseHideAction::ExitApp => {
+                    // Audio is NOT playing or close_to_tray is disabled: exit cleanly and promptly.
+                    self.perform_clean_exit(Some(ctx));
+                }
             }
         }
 
@@ -5800,6 +5861,44 @@ impl App for EclipseApp {
         let _ = self.cfg.save();
         self.db.checkpoint();
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloseHideAction {
+    ExitApp,
+    ExitFullscreenThenHide,
+    HideNow,
+}
+
+fn plan_close_request(is_playing: bool, tray_available: bool, in_fullscreen: bool) -> CloseHideAction {
+    if !(is_playing && tray_available) {
+        CloseHideAction::ExitApp
+    } else if in_fullscreen {
+        CloseHideAction::ExitFullscreenThenHide
+    } else {
+        CloseHideAction::HideNow
+    }
+}
+
+/// Steps the deferred unfullscreen-before-hide countdown.
+/// Returns `true` when it is safe to execute `SW_HIDE`, or `false` while the window
+/// should keep painting and wait for fullscreen exit to settle.
+fn step_deferred_hide(pending_frames: &mut u8, is_fullscreen: bool) -> bool {
+    if *pending_frames == 0 {
+        return false;
+    }
+    if !is_fullscreen {
+        *pending_frames = 0;
+        return true;
+    }
+    *pending_frames = pending_frames.saturating_sub(1);
+    *pending_frames == 0
+}
+
+/// Only allow skipping UI painting when the app requested hide-to-tray AND the OS window
+/// is confirmed not visible.
+fn should_skip_background_paint(is_background_hidden: bool, os_window_visible: bool) -> bool {
+    is_background_hidden && !os_window_visible
 }
 
 #[cfg(test)]
@@ -5918,6 +6017,7 @@ mod tests {
             tray_manager: None,
             is_window_visible: true,
             is_background_hidden: false,
+            pending_hide_after_unfullscreen: 0,
             is_cinematic_fullscreen: false,
             ambient_blur_cache: crate::ui::ambient_blur::AmbientBlurCache::new(),
             allow_exit: false,
@@ -6048,6 +6148,7 @@ mod tests {
             tray_manager: None,
             is_window_visible: true,
             is_background_hidden: false,
+            pending_hide_after_unfullscreen: 0,
             is_cinematic_fullscreen: false,
             ambient_blur_cache: crate::ui::ambient_blur::AmbientBlurCache::new(),
             allow_exit: false,
@@ -6109,6 +6210,40 @@ mod tests {
     }
 
     #[test]
+    fn test_close_hide_unfullscreen_and_visibility_paint_guard() {
+        // 1. Real exit when not playing or close_to_tray disabled
+        assert_eq!(plan_close_request(false, true, false), CloseHideAction::ExitApp);
+        assert_eq!(plan_close_request(false, true, true), CloseHideAction::ExitApp);
+        assert_eq!(plan_close_request(true, false, false), CloseHideAction::ExitApp);
+        assert_eq!(plan_close_request(true, false, true), CloseHideAction::ExitApp);
+
+        // 2. Playing + tray available: windowed hides immediately, fullscreen unfullscreens first
+        assert_eq!(plan_close_request(true, true, false), CloseHideAction::HideNow);
+        assert_eq!(
+            plan_close_request(true, true, true),
+            CloseHideAction::ExitFullscreenThenHide
+        );
+
+        // 3. Deferred hide waits while fullscreen, then fires once fullscreen exits (or fallback countdown finishes)
+        let mut pending = 2u8;
+        assert!(!step_deferred_hide(&mut pending, true));
+        assert_eq!(pending, 1);
+        assert!(step_deferred_hide(&mut pending, false));
+        assert_eq!(pending, 0);
+
+        let mut pending_fallback = 2u8;
+        assert!(!step_deferred_hide(&mut pending_fallback, true));
+        assert!(step_deferred_hide(&mut pending_fallback, true));
+        assert_eq!(pending_fallback, 0);
+
+        // 4. Never skip painting while the OS window is visibly on screen
+        assert!(!should_skip_background_paint(true, true));
+        assert!(!should_skip_background_paint(false, true));
+        assert!(!should_skip_background_paint(false, false));
+        assert!(should_skip_background_paint(true, false));
+    }
+
+    #[test]
     fn test_cinematic_fullscreen_state_and_cache_initialization() {
         let (scan_tx, scan_rx) = std::sync::mpsc::channel();
         let (_ipc_tx, ipc_rx) = std::sync::mpsc::channel();
@@ -6154,6 +6289,7 @@ mod tests {
             tray_manager: None,
             is_window_visible: true,
             is_background_hidden: false,
+            pending_hide_after_unfullscreen: 0,
             is_cinematic_fullscreen: false,
             ambient_blur_cache: crate::ui::ambient_blur::AmbientBlurCache::new(),
             allow_exit: false,
@@ -6229,6 +6365,7 @@ mod tests {
             tray_manager: None,
             is_window_visible: true,
             is_background_hidden: false,
+            pending_hide_after_unfullscreen: 0,
             is_cinematic_fullscreen: false,
             ambient_blur_cache: crate::ui::ambient_blur::AmbientBlurCache::new(),
             allow_exit: false,
@@ -6348,6 +6485,7 @@ mod tests {
             tray_manager: None,
             is_window_visible: true,
             is_background_hidden: false,
+            pending_hide_after_unfullscreen: 0,
             is_cinematic_fullscreen: false,
             ambient_blur_cache: crate::ui::ambient_blur::AmbientBlurCache::new(),
             allow_exit: false,
@@ -6654,6 +6792,7 @@ mod tests {
             tray_manager: None,
             is_window_visible: true,
             is_background_hidden: false,
+            pending_hide_after_unfullscreen: 0,
             is_cinematic_fullscreen: false,
             ambient_blur_cache: crate::ui::ambient_blur::AmbientBlurCache::new(),
             allow_exit: false,
@@ -6741,6 +6880,7 @@ mod tests {
             tray_manager: None,
             is_window_visible: true,
             is_background_hidden: false,
+            pending_hide_after_unfullscreen: 0,
             is_cinematic_fullscreen: false,
             ambient_blur_cache: crate::ui::ambient_blur::AmbientBlurCache::new(),
             allow_exit: false,
@@ -6835,6 +6975,7 @@ mod tests {
             tray_manager: None,
             is_window_visible: true,
             is_background_hidden: false,
+            pending_hide_after_unfullscreen: 0,
             is_cinematic_fullscreen: false,
             ambient_blur_cache: crate::ui::ambient_blur::AmbientBlurCache::new(),
             allow_exit: false,
@@ -6947,6 +7088,7 @@ mod tests {
             tray_manager: None,
             is_window_visible: true,
             is_background_hidden: false,
+            pending_hide_after_unfullscreen: 0,
             is_cinematic_fullscreen: false,
             ambient_blur_cache: crate::ui::ambient_blur::AmbientBlurCache::new(),
             allow_exit: false,
@@ -7122,6 +7264,7 @@ mod tests {
             tray_manager: None,
             is_window_visible: true,
             is_background_hidden: false,
+            pending_hide_after_unfullscreen: 0,
             is_cinematic_fullscreen: false,
             ambient_blur_cache: crate::ui::ambient_blur::AmbientBlurCache::new(),
             allow_exit: false,

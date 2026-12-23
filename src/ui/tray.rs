@@ -8,17 +8,44 @@ pub fn set_main_hwnd(hwnd: isize) {
     MAIN_HWND.store(hwnd, Ordering::SeqCst);
 }
 
+/// Captures the real Win32 `HWND` directly from `eframe::CreationContext` or `eframe::Frame`
+/// via `raw_window_handle`, avoiding ambiguous `EnumWindows` matches against tray/helper windows.
+#[cfg(windows)]
+pub fn capture_main_hwnd_from_handle<H: wry::raw_window_handle::HasWindowHandle>(
+    holder: &H,
+) -> Option<isize> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::IsWindow;
+    if let Ok(wh) = holder.window_handle() {
+        if let wry::raw_window_handle::RawWindowHandle::Win32(win32) = wh.as_raw() {
+            let hwnd = win32.hwnd.get();
+            if hwnd != 0 && unsafe { IsWindow(hwnd) != 0 } {
+                set_main_hwnd(hwnd);
+                return Some(hwnd);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(windows))]
+pub fn capture_main_hwnd_from_handle<H>(_holder: &H) -> Option<isize> {
+    None
+}
+
 #[cfg(windows)]
 pub fn get_main_hwnd() -> isize {
-    let current = MAIN_HWND.load(Ordering::SeqCst);
-    if current != 0 {
-        return current;
-    }
-
     use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetParent, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
+        EnumWindows, GetParent, GetWindowTextW, GetWindowThreadProcessId, IsWindow, IsWindowVisible,
     };
+
+    let current = MAIN_HWND.load(Ordering::SeqCst);
+    if current != 0 {
+        if unsafe { IsWindow(current) != 0 } {
+            return current;
+        }
+        MAIN_HWND.store(0, Ordering::SeqCst);
+    }
 
     let target_pid = std::process::id();
 
@@ -299,14 +326,21 @@ pub fn show_window_native() {
 #[cfg(not(windows))]
 pub fn show_window_native() {}
 
+/// Returns `true` if the main Win32 window is visibly on screen (or if `MAIN_HWND` is
+/// unset/invalid, failing safe so the UI never skips painting a visible window).
 #[cfg(windows)]
 pub fn is_window_visible_native() -> bool {
-    use windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IsWindow, IsWindowVisible};
     let hwnd = MAIN_HWND.load(Ordering::SeqCst);
-    if hwnd != 0 {
-        unsafe { IsWindowVisible(hwnd) != 0 }
-    } else {
-        true
+    if hwnd == 0 {
+        return true;
+    }
+    unsafe {
+        if IsWindow(hwnd) == 0 {
+            MAIN_HWND.store(0, Ordering::SeqCst);
+            return true;
+        }
+        IsWindowVisible(hwnd) != 0
     }
 }
 
@@ -315,17 +349,25 @@ pub fn is_window_visible_native() -> bool {
     true
 }
 
+/// Must be called from the main UI thread that owns `MAIN_HWND`.
+/// Verifies `IsWindowVisible(hwnd) == 0` after `ShowWindow(hwnd, SW_HIDE)` so callers
+/// never suppress painting if the OS window stayed visible.
 #[cfg(windows)]
 pub fn hide_window_native() -> bool {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        IsWindow, IsWindowVisible, ShowWindow, SW_HIDE,
+    };
     let hwnd = get_main_hwnd();
-    if hwnd != 0 {
-        unsafe {
-            ShowWindow(hwnd, SW_HIDE);
+    if hwnd == 0 {
+        return false;
+    }
+    unsafe {
+        if IsWindow(hwnd) == 0 {
+            MAIN_HWND.store(0, Ordering::SeqCst);
+            return false;
         }
-        true
-    } else {
-        false
+        ShowWindow(hwnd, SW_HIDE);
+        IsWindowVisible(hwnd) == 0
     }
 }
 
