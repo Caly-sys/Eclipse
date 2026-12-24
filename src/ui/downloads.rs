@@ -277,49 +277,10 @@ fn render_queue_tab(
                 card_frame.show(ui, |ui| {
                     ui.horizontal(|ui| {
                         render_icon(ui, Icon::Music, 16.0, palette.accent);
-                        ui.add_space(4.0);
+                        ui.add_space(6.0);
 
-                        let info_w = (ui.available_width() - 26.0).max(80.0);
-                        ui.allocate_ui_with_layout(
-                            vec2(info_w, 34.0),
-                            Layout::top_down(egui::Align::Min),
-                            |ui| {
-                                ui.set_clip_rect(ui.clip_rect().intersect(ui.max_rect()));
-                                ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
-                                ui.horizontal(|ui| {
-                                    let title_w = (info_w - 52.0).max(40.0);
-                                    ui.allocate_ui_with_layout(
-                                        vec2(title_w, 16.0),
-                                        Layout::left_to_right(egui::Align::Center),
-                                        |ui| {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(job.track.display_title())
-                                                        .size(12.5)
-                                                        .color(palette.text_primary)
-                                                        .strong(),
-                                                )
-                                                .truncate(),
-                                            );
-                                        },
-                                    );
-                                    pill_badge(
-                                        ui,
-                                        job.format.label(),
-                                        palette.accent_soft,
-                                        readable_accent_fg(palette.accent, palette.bg_sidebar),
-                                    );
-                                });
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(job.track.display_artist())
-                                            .size(11.0)
-                                            .color(palette.text_muted),
-                                    )
-                                    .truncate(),
-                                );
-                            },
-                        );
+                        let info_w = (ui.available_width() - 32.0).max(80.0);
+                        render_download_card_title_column(ui, job, info_w, &palette);
 
                         ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
                             if icon_button(ui, Icon::Close, 11.0, palette.text_muted).clicked() {
@@ -465,49 +426,12 @@ fn render_history_tab(
                             Color32::from_rgb(239, 68, 68)
                         };
                         render_icon(ui, icon, 16.0, icon_col);
-                        ui.add_space(4.0);
+                        ui.add_space(6.0);
 
-                        let info_w = (ui.available_width() - 26.0).max(80.0);
-                        ui.allocate_ui_with_layout(
-                            vec2(info_w, 34.0),
-                            Layout::top_down(egui::Align::Min),
-                            |ui| {
-                                ui.set_clip_rect(ui.clip_rect().intersect(ui.max_rect()));
-                                ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
-                                ui.horizontal(|ui| {
-                                    let title_w = (info_w - 52.0).max(40.0);
-                                    ui.allocate_ui_with_layout(
-                                        vec2(title_w, 16.0),
-                                        Layout::left_to_right(egui::Align::Center),
-                                        |ui| {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(job.track.display_title())
-                                                        .size(12.5)
-                                                        .color(palette.text_primary)
-                                                        .strong(),
-                                                )
-                                                .truncate(),
-                                            );
-                                        },
-                                    );
-                                    pill_badge(
-                                        ui,
-                                        job.format.label(),
-                                        palette.accent_soft,
-                                        readable_accent_fg(palette.accent, palette.bg_sidebar),
-                                    );
-                                });
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(job.track.display_artist())
-                                            .size(11.0)
-                                            .color(palette.text_muted),
-                                    )
-                                    .truncate(),
-                                );
-                            },
-                        );
+                        // Reserve full width for right-aligned status pill (`COMPLETED` / `FAILED`) so it never clips
+                        let status_reserve = if is_completed { 84.0 } else { 62.0 };
+                        let info_w = (ui.available_width() - status_reserve).max(80.0);
+                        render_download_card_title_column(ui, job, info_w, &palette);
 
                         ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
                             if is_completed {
@@ -571,14 +495,24 @@ fn render_history_tab(
                                 vec2(err_w, 18.0),
                                 Layout::left_to_right(egui::Align::Center),
                                 |ui| {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(err_msg)
-                                                .size(11.0)
-                                                .color(Color32::from_rgb(248, 113, 113)),
+                                    ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
+                                    let resp = ui
+                                        .add(
+                                            egui::Label::new(
+                                                RichText::new(err_msg)
+                                                    .size(11.0)
+                                                    .color(Color32::from_rgb(248, 113, 113)),
+                                            )
+                                            .truncate()
+                                            .sense(egui::Sense::click()),
                                         )
-                                        .truncate(),
-                                    );
+                                        .on_hover_text(format!("{err_msg}\n(Click to copy)"));
+                                    if resp.hovered() {
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                    if resp.clicked() {
+                                        ui.ctx().copy_text(err_msg.to_string());
+                                    }
                                 },
                             );
 
@@ -592,6 +526,64 @@ fn render_history_tab(
                 });
             }
         });
+}
+
+/// Render the track title + format pill (`M4A`/`MP3`) + artist column with clean ellipsis truncation
+/// and guaranteed spacing so the title never collides with the format pill or right-side status badge.
+fn render_download_card_title_column(
+    ui: &mut Ui,
+    job: &crate::streams::DownloadJob,
+    info_w: f32,
+    palette: &crate::ui::bento_theme::BentoPalette,
+) {
+    ui.allocate_ui_with_layout(
+        vec2(info_w, 36.0),
+        Layout::top_down(egui::Align::Min),
+        |ui| {
+            ui.set_clip_rect(ui.clip_rect().intersect(ui.max_rect()));
+            ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+            ui.allocate_ui_with_layout(
+                vec2(info_w, 18.0),
+                Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    // Reserve format pill width (~40px) + 6px breathing gap so title truncates cleanly with ellipsis
+                    let pill_reserve = 46.0;
+                    let title_w = (info_w - pill_reserve).max(40.0);
+                    ui.allocate_ui_with_layout(
+                        vec2(title_w, 18.0),
+                        Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(job.track.display_title())
+                                        .size(12.5)
+                                        .color(palette.text_primary)
+                                        .strong(),
+                                )
+                                .truncate(),
+                            );
+                        },
+                    );
+                    ui.add_space(6.0);
+                    pill_badge(
+                        ui,
+                        job.format.label(),
+                        palette.accent_soft,
+                        readable_accent_fg(palette.accent, palette.bg_sidebar),
+                    );
+                },
+            );
+            ui.add(
+                egui::Label::new(
+                    RichText::new(job.track.display_artist())
+                        .size(11.0)
+                        .color(palette.text_muted),
+                )
+                .truncate(),
+            );
+        },
+    );
 }
 
 #[cfg(test)]

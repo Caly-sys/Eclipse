@@ -427,7 +427,11 @@ fn json_value_to_youtube_match(
     fallback_title: &str,
 ) -> Option<YouTubeAlternativeMatch> {
     let video_id = val.get("id").and_then(|v| v.as_str())?.trim();
-    if video_id.is_empty() {
+    if video_id.is_empty()
+        || !video_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
         return None;
     }
     let matched_title = val
@@ -512,6 +516,7 @@ pub fn search_youtube_candidates_keyless(
     if let Some(yt_dlp) = find_yt_dlp() {
         let search_arg = format!("ytsearch{limit}:{trimmed}");
         let output = silent_command(yt_dlp)
+            .env("PYTHONUTF8", "1")
             .args([
                 "--flat-playlist",
                 "--dump-json",
@@ -1417,6 +1422,161 @@ pub fn index_downloaded_track_id(
     index_downloaded_track(db, path, track, format).map(|(id, _, _)| id)
 }
 
+const MAX_YTDLP_INLINE_ERROR_CHARS: usize = 140;
+const MAX_YTDLP_STDERR_CAPTURE_BYTES: usize = 64 * 1024;
+
+/// Strip ANSI escape sequences (CSI / OSC) from subprocess output.
+fn strip_ansi_codes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(next) = chars.next() {
+                        if next == '\x07' {
+                            break;
+                        }
+                        if next == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Truncate a string cleanly on a UTF-8 character boundary to at most `max_chars` characters.
+fn truncate_utf8_chars(s: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    if max_chars <= 3 {
+        return s.chars().take(max_chars).collect();
+    }
+    let mut out: String = s.chars().take(max_chars - 3).collect();
+    out.push_str("...");
+    out
+}
+
+/// Extract a concise, human-readable error line from `yt-dlp` `stderr`.
+///
+/// - Strips ANSI escape codes.
+/// - Prefers the last non-empty line starting with `ERROR:` (trimming the prefix).
+/// - Falls back to the last non-empty line of `stderr`.
+/// - Falls back to `yt-dlp exited with status <code>` only when `stderr` is empty.
+/// - Truncates cleanly on a UTF-8 char boundary (`<= 140` chars).
+pub fn extract_ytdlp_error(stderr: &str, code: Option<i32>) -> String {
+    let cleaned = strip_ansi_codes(stderr);
+    let lines: Vec<&str> = cleaned
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+
+    let chosen = lines
+        .iter()
+        .rev()
+        .find_map(|line| {
+            let trimmed = line
+                .strip_prefix("ERROR:")
+                .or_else(|| line.strip_prefix("error:"))
+                .map(str::trim);
+            trimmed.filter(|t| !t.is_empty()).map(str::to_string)
+        })
+        .or_else(|| lines.last().map(|l| (*l).to_string()))
+        .unwrap_or_else(|| match code {
+            Some(c) => format!("yt-dlp exited with status {c}"),
+            None => "yt-dlp exited with non-zero status".to_string(),
+        });
+
+    truncate_utf8_chars(&chosen, MAX_YTDLP_INLINE_ERROR_CHARS)
+}
+
+/// Validate a YouTube video ID before passing it to `yt-dlp` (standard 11-char `[A-Za-z0-9_-]`).
+pub fn validate_youtube_video_id(video_id: &str) -> Result<&str, String> {
+    let trimmed = video_id.trim();
+    if trimmed.len() != 11
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(format!(
+            "Invalid YouTube video ID: '{}'",
+            truncate_utf8_chars(trimmed, 32)
+        ));
+    }
+    Ok(trimmed)
+}
+
+/// Build the direct `yt-dlp` argument vector for audio extraction.
+pub fn build_ytdlp_download_args(
+    video_url: &str,
+    out_template: &str,
+    format: DownloadFormat,
+) -> Vec<String> {
+    let mut args = Vec::with_capacity(14);
+    if matches!(format, DownloadFormat::M4a) {
+        // Prefer native m4a when available, falling back to bestaudio + ffmpeg conversion to m4a.
+        args.push("-f".to_string());
+        args.push("bestaudio[ext=m4a]/bestaudio".to_string());
+    }
+    args.extend([
+        "-x".to_string(),
+        "--audio-format".to_string(),
+        format.ext().to_string(),
+        "--audio-quality".to_string(),
+        "0".to_string(),
+        "-o".to_string(),
+        out_template.to_string(),
+        "--no-playlist".to_string(),
+        "--no-warnings".to_string(),
+        "--".to_string(),
+        video_url.to_string(),
+    ]);
+    args
+}
+
+/// Drain a pipe reader until EOF on a worker thread while retaining at most `max_bytes`
+/// so the subprocess can never deadlock on a full OS pipe buffer.
+fn drain_pipe_bounded<R: std::io::Read>(mut reader: R, max_bytes: usize) -> String {
+    let mut captured = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if captured.len() < max_bytes {
+                    let take = n.min(max_bytes - captured.len());
+                    captured.extend_from_slice(&chunk[..take]);
+                }
+            }
+        }
+    }
+    String::from_utf8_lossy(&captured).into_owned()
+}
+
 /// Download audio stream via yt-dlp to destination path.
 pub fn download_audio_with_ytdlp(
     video_id: &str,
@@ -1432,11 +1592,12 @@ pub fn download_audio_with_ytdlp(
         return Err("Download cancelled by user".to_string());
     }
 
-    let video_url = format!("https://www.youtube.com/watch?v={video_id}");
+    let valid_id = validate_youtube_video_id(video_id)?;
+    let video_url = format!("https://www.youtube.com/watch?v={valid_id}");
     let stem = target_path
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| sanitize_filename(video_id));
+        .unwrap_or_else(|| sanitize_filename(valid_id));
     // Escape '%' as '%%' for yt-dlp output template syntax (which parses %(ext)s)
     let escaped_stem = stem.replace('%', "%%");
     let out_template = target_path
@@ -1445,49 +1606,58 @@ pub fn download_audio_with_ytdlp(
         .join(format!("{escaped_stem}.%(ext)s"));
 
     let ext = format.ext();
+    let out_template_str = out_template.to_string_lossy().to_string();
+    let args = build_ytdlp_download_args(&video_url, &out_template_str, format);
 
     let mut child = silent_command(yt_dlp)
-        .args([
-            "-x",
-            "--audio-format",
-            ext,
-            "--audio-quality",
-            "0",
-            "-o",
-            &out_template.to_string_lossy(),
-            &video_url,
-            "--no-playlist",
-            "--no-warnings",
-        ])
+        .env("PYTHONUTF8", "1")
+        .args(&args)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .spawn()
         .map_err(|e| format!("Failed to launch yt-dlp: {e}"))?;
 
+    // Drain stderr concurrently on a bounded reader thread so yt-dlp can never deadlock on a full pipe.
+    let stderr_handle = child.stderr.take().map(|pipe| {
+        thread::spawn(move || drain_pipe_bounded(pipe, MAX_YTDLP_STDERR_CAPTURE_BYTES))
+    });
+
     // Poll child process while checking cancellation token
     loop {
         if cancel_flag.load(Ordering::Relaxed) {
             let _ = child.kill();
+            let _ = child.wait();
+            if let Some(h) = stderr_handle {
+                let _ = h.join();
+            }
             return Err("Download cancelled by user".to_string());
         }
 
         match child.try_wait() {
             Ok(Some(status)) => {
+                let full_stderr = stderr_handle
+                    .and_then(|h| h.join().ok())
+                    .unwrap_or_default();
+
                 if !status.success() {
-                    let mut stderr_msg = String::new();
-                    if let Some(mut err_pipe) = child.stderr.take() {
-                        let _ = std::io::Read::read_to_string(&mut err_pipe, &mut stderr_msg);
+                    let trimmed_full = full_stderr.trim();
+                    if !trimmed_full.is_empty() {
+                        eprintln!(
+                            "[Eclipse][yt-dlp] failed (status={:?}, video_id={valid_id}):\n{trimmed_full}",
+                            status.code()
+                        );
                     }
-                    let trimmed = stderr_msg.trim();
-                    if trimmed.contains("ffmpeg") || trimmed.contains("ffprobe") {
-                        return Err(format!(
-                            "ffmpeg is required for audio extraction/conversion but was not found in PATH. Install via 'winget install Gyan.FFmpeg': {trimmed}"
+                    let summary = extract_ytdlp_error(&full_stderr, status.code());
+                    let lower_full = trimmed_full.to_lowercase();
+                    if lower_full.contains("ffmpeg") || lower_full.contains("ffprobe") {
+                        return Err(truncate_utf8_chars(
+                            &format!(
+                                "ffmpeg missing (winget install Gyan.FFmpeg): {summary}"
+                            ),
+                            MAX_YTDLP_INLINE_ERROR_CHARS,
                         ));
                     }
-                    if !trimmed.is_empty() {
-                        return Err(format!("yt-dlp exited with error: {trimmed}"));
-                    }
-                    return Err(format!("yt-dlp exited with non-zero status: {:?}", status.code()));
+                    return Err(summary);
                 }
                 break;
             }
@@ -1495,6 +1665,11 @@ pub fn download_audio_with_ytdlp(
                 thread::sleep(std::time::Duration::from_millis(250));
             }
             Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
                 return Err(format!("Error waiting for yt-dlp process: {e}"));
             }
         }
@@ -3465,5 +3640,89 @@ mod tests {
 
         // Keep dm used cleanly
         dm.shutdown();
+    }
+
+    #[test]
+    fn test_extract_ytdlp_error_ansi_prefix_fallback_and_utf8_truncation() {
+        // 1. ANSI-colored output with multiple lines -> prefers last ERROR: line, strips prefix & ANSI
+        let ansi_stderr = concat!(
+            "WARNING: [youtube] Falling back to generic extractor\n",
+            "\x1b[0;31mERROR:\x1b[0m [youtube] abc12345678: Video unavailable\n",
+            "\x1b[0;31mERROR:\x1b[0m [youtube] abc12345678: Sign in to confirm you\u{2019}re not a bot\n",
+            "Some trailing hint line\n"
+        );
+        assert_eq!(
+            extract_ytdlp_error(ansi_stderr, Some(1)),
+            "[youtube] abc12345678: Sign in to confirm you\u{2019}re not a bot"
+        );
+
+        // 2. No ERROR: line -> falls back to last non-empty stderr line
+        let plain_stderr = "line one\n   \nHTTP Error 403: Forbidden\n\n";
+        assert_eq!(
+            extract_ytdlp_error(plain_stderr, Some(1)),
+            "HTTP Error 403: Forbidden"
+        );
+
+        // 3. Empty / whitespace-only stderr -> falls back to status code
+        assert_eq!(
+            extract_ytdlp_error("   \n\t\n", Some(1)),
+            "yt-dlp exited with status 1"
+        );
+        assert_eq!(
+            extract_ytdlp_error("", None),
+            "yt-dlp exited with non-zero status"
+        );
+
+        // 4. Long multi-byte CJK + curly apostrophe string truncates safely on UTF-8 char boundary
+        let long_cjk = format!(
+            "ERROR: ダウンロード失敗\u{2019}テスト {}",
+            "廻廻奇譚".repeat(50)
+        );
+        let truncated = extract_ytdlp_error(&long_cjk, Some(1));
+        assert!(truncated.chars().count() <= MAX_YTDLP_INLINE_ERROR_CHARS);
+        assert!(truncated.ends_with("..."));
+    }
+
+    #[test]
+    fn test_validate_youtube_video_id_and_m4a_args() {
+        assert_eq!(validate_youtube_video_id("-tKVN2mAKRI").unwrap(), "-tKVN2mAKRI");
+        assert_eq!(validate_youtube_video_id(" dQw4w9WgXcQ ").unwrap(), "dQw4w9WgXcQ");
+        assert!(validate_youtube_video_id("").is_err());
+        assert!(validate_youtube_video_id("short").is_err());
+        assert!(validate_youtube_video_id("https://youtu.be/dQw4w9WgXcQ").is_err());
+        assert!(validate_youtube_video_id("abc&cmd=123").is_err());
+
+        let m4a_args = build_ytdlp_download_args(
+            "https://www.youtube.com/watch?v=-tKVN2mAKRI",
+            "C:\\Music\\It\u{2019}s.%(ext)s",
+            DownloadFormat::M4a,
+        );
+        assert_eq!(
+            m4a_args,
+            vec![
+                "-f",
+                "bestaudio[ext=m4a]/bestaudio",
+                "-x",
+                "--audio-format",
+                "m4a",
+                "--audio-quality",
+                "0",
+                "-o",
+                "C:\\Music\\It\u{2019}s.%(ext)s",
+                "--no-playlist",
+                "--no-warnings",
+                "--",
+                "https://www.youtube.com/watch?v=-tKVN2mAKRI",
+            ]
+        );
+
+        let mp3_args = build_ytdlp_download_args(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "C:\\Music\\track.%(ext)s",
+            DownloadFormat::Mp3,
+        );
+        assert!(!mp3_args.contains(&"-f".to_string()));
+        assert!(mp3_args.contains(&"mp3".to_string()));
+        assert_eq!(mp3_args[mp3_args.len() - 2], "--");
     }
 }
