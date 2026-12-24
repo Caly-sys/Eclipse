@@ -22,6 +22,7 @@ pub mod shortcuts;
 pub mod theme;
 pub mod titlebar;
 pub mod tray;
+pub mod version_switcher;
 pub mod views;
 
 pub use bento_player_bar::{
@@ -5452,6 +5453,11 @@ impl App for EclipseApp {
                 BentoPlayerDockAction::ToggleFavorite(track_id) => {
                     on_toggle_fav = Some(track_id);
                 },
+                BentoPlayerDockAction::OpenVersionSwitcher => {
+                    if let Some(ref st) = self.player.active_stream_track {
+                        version_switcher::open_version_switcher(ctx, &st.provider_cache_key());
+                    }
+                },
                 BentoPlayerDockAction::ToggleRightInspector => {
                     self.right_inspector_open = !self.right_inspector_open;
                 },
@@ -5754,6 +5760,16 @@ impl App for EclipseApp {
 
         // Render Manual Lyrics Candidate Picker Modal (Order::Foreground, works in both normal & fullscreen)
         crate::ui::lyrics_view::render_lyrics_picker_modal(ctx, &mut self.player, &self.theme);
+
+        // Render Switch Version Popover for active streamed track (Order::Foreground)
+        if let Some(status_msg) = version_switcher::render_version_switcher_modal(
+            ctx,
+            &mut self.player,
+            &mut self.stream_controller,
+            &self.theme,
+        ) {
+            self.set_status(&status_msg);
+        }
 
         // Render Software Update Modal (Order::Foreground)
         if self.updater.show_modal {

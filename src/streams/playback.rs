@@ -72,6 +72,8 @@ pub struct YouTubeAlternativeMatch {
     pub channel_title: String,
     pub duration_secs: f64,
     pub thumbnail_url: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
 }
 
 impl YouTubeAlternativeMatch {
@@ -88,7 +90,16 @@ impl YouTubeAlternativeMatch {
             channel_title: channel_title.into(),
             duration_secs,
             thumbnail_url,
+            description: None,
         }
+    }
+
+    pub fn with_description(mut self, description: impl Into<String>) -> Self {
+        let d = description.into();
+        if !d.trim().is_empty() {
+            self.description = Some(d);
+        }
+        self
     }
 
     /// Convert this match to a standard `StreamTrack`.
@@ -112,11 +123,11 @@ impl YouTubeAlternativeMatch {
 // YouTube Data API Search & Match Resolution
 // ---------------------------------------------------------------------------
 
-/// Batch-enrich video IDs with accurate durations (ISO 8601) and thumbnails.
-pub fn enrich_video_candidates(
+/// Batch-enrich video IDs with accurate durations (ISO 8601), thumbnails, and full descriptions.
+fn enrich_video_details(
     video_ids: &[&str],
     api_key: &str,
-) -> HashMap<String, (f64, Option<String>)> {
+) -> HashMap<String, (f64, Option<String>, Option<String>)> {
     let mut map = HashMap::new();
     if video_ids.is_empty() {
         return map;
@@ -147,7 +158,13 @@ pub fn enrich_video_candidates(
                             .as_ref()
                             .and_then(|s| s.thumbnails.as_ref())
                             .and_then(|t| t.best_url());
-                        map.insert(item.id, (duration, art_url));
+                        let description = item
+                            .snippet
+                            .as_ref()
+                            .and_then(|s| s.description.as_deref())
+                            .map(unescape_html)
+                            .filter(|d| !d.trim().is_empty());
+                        map.insert(item.id, (duration, art_url, description));
                     }
                 }
             }
@@ -155,6 +172,17 @@ pub fn enrich_video_candidates(
     }
 
     map
+}
+
+/// Batch-enrich video IDs with accurate durations (ISO 8601) and thumbnails.
+pub fn enrich_video_candidates(
+    video_ids: &[&str],
+    api_key: &str,
+) -> HashMap<String, (f64, Option<String>)> {
+    enrich_video_details(video_ids, api_key)
+        .into_iter()
+        .map(|(id, (dur, art, _))| (id, (dur, art)))
+        .collect()
 }
 
 /// Search YouTube Data API v3 for alternative video matches given a search query.
@@ -212,7 +240,7 @@ pub fn search_youtube_alternatives(
         .filter_map(|it| it.id.video_id.as_deref())
         .collect();
 
-    let details = enrich_video_candidates(&video_ids, trimmed_key);
+    let details = enrich_video_details(&video_ids, trimmed_key);
 
     let mut results = Vec::with_capacity(items.len());
     for item in items {
@@ -226,9 +254,17 @@ pub fn search_youtube_alternatives(
                         .as_deref()
                         .unwrap_or("YouTube Music"),
                 );
-                let (duration, enriched_art) = details.get(vid).cloned().unwrap_or((0.0, None));
+                let (duration, enriched_art, enriched_desc) =
+                    details.get(vid).cloned().unwrap_or((0.0, None, None));
                 let art = enriched_art.or_else(|| {
                     snippet.thumbnails.as_ref().and_then(|t| t.best_url())
+                });
+                let description = enriched_desc.or_else(|| {
+                    snippet
+                        .description
+                        .as_deref()
+                        .map(unescape_html)
+                        .filter(|d| !d.trim().is_empty())
                 });
 
                 results.push(YouTubeAlternativeMatch {
@@ -237,6 +273,7 @@ pub fn search_youtube_alternatives(
                     channel_title,
                     duration_secs: duration,
                     thumbnail_url: art,
+                    description,
                 });
             }
         }
@@ -245,17 +282,99 @@ pub fn search_youtube_alternatives(
     Ok(results)
 }
 
-/// Resolve a track via YouTube Data API v3 (`search` for `{artist} - {title}`),
-/// fetching up to 8 candidates and ranking them against the source `StreamTrack`.
+/// Run the studio-first two-stage query strategy against a candidate fetcher,
+/// merging & deduplicating candidates when a fallback search is needed.
+pub fn resolve_ranked_candidates_with<F>(
+    track: &StreamTrack,
+    mut fetch_query: F,
+) -> Result<Vec<crate::streams::version::ScoredVersionCandidate>, String>
+where
+    F: FnMut(&str, usize) -> Result<Vec<YouTubeAlternativeMatch>, String>,
+{
+    let plan = crate::streams::version::build_version_queries(
+        &track.artist,
+        &track.title,
+        &track.album,
+    );
+    if plan.primary.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let target = crate::streams::version::VersionTarget::from_stream_track(track);
+    let mut primary_err: Option<String> = None;
+    let mut combined = match fetch_query(&plan.primary, 10) {
+        Ok(list) => list,
+        Err(err) => {
+            primary_err = Some(err);
+            Vec::new()
+        }
+    };
+    let mut ranked = crate::streams::version::rank_version_candidates(&target, &combined);
+
+    if let Some(ref fb_query) = plan.fallback {
+        if crate::streams::version::should_fallback_version_search(&ranked) {
+            match fetch_query(fb_query, 10) {
+                Ok(extra) => {
+                    combined.extend(extra);
+                    ranked = crate::streams::version::rank_version_candidates(&target, &combined);
+                }
+                Err(err) if ranked.is_empty() => return Err(primary_err.unwrap_or(err)),
+                Err(_) => {}
+            }
+        }
+    } else if ranked.is_empty() {
+        if let Some(err) = primary_err {
+            return Err(err);
+        }
+    }
+
+    ranked.truncate(10);
+    Ok(ranked)
+}
+
+/// Search and rank up to 10 studio-scored candidates for a `StreamTrack` using YouTube Data API
+/// when an API key is configured, falling back to keyless search.
+pub fn search_ranked_version_candidates(
+    api_key: Option<&str>,
+    track: &StreamTrack,
+) -> Result<Vec<crate::streams::version::ScoredVersionCandidate>, String> {
+    if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
+        if let Ok(ranked) = resolve_ranked_candidates_with(track, |q, limit| {
+            search_youtube_alternatives(key, q, limit)
+        }) {
+            if !ranked.is_empty() {
+                return Ok(ranked);
+            }
+        }
+    }
+
+    resolve_ranked_candidates_with(track, |q, limit| {
+        crate::streams::downloader::search_youtube_candidates_keyless(
+            q,
+            &track.artist,
+            &track.title,
+            limit,
+        )
+    })
+}
+
+/// Resolve a track via YouTube Data API v3 using the studio-first two-stage query strategy
+/// and deterministic studio-version scorer.
 pub fn resolve_youtube_match_for_track(
     api_key: &str,
     track: &StreamTrack,
 ) -> Result<YouTubeAlternativeMatch, String> {
-    let query = build_match_query(&track.artist, &track.title);
-    let alternatives = search_youtube_alternatives(api_key, &query, 8)?;
-    crate::streams::matcher::select_best_youtube_candidate(track, &alternatives)
-        .cloned()
-        .ok_or_else(|| format!("No YouTube match found for query: '{query}'"))
+    let ranked = resolve_ranked_candidates_with(track, |q, limit| {
+        search_youtube_alternatives(api_key, q, limit)
+    })?;
+    ranked
+        .into_iter()
+        .next()
+        .map(|s| s.candidate)
+        .ok_or_else(|| {
+            let query = build_match_query(&track.artist, &track.title);
+            format!("No YouTube match found for query: '{query}'")
+        })
 }
 
 /// Resolve a track via YouTube Data API v3 (`search` for `{artist} - {title}`).
@@ -272,39 +391,70 @@ pub fn resolve_youtube_match(
         .ok_or_else(|| format!("No YouTube match found for query: '{query}'"))
 }
 
-/// Retrieve a cached pairing from SQLite (respecting TTL) or resolve it on-demand.
-pub fn resolve_or_cached_match(
+/// Outcome of resolving a stream track (including ranked candidates when freshly searched).
+#[derive(Debug, Clone)]
+pub struct ResolvedStreamMatch {
+    pub matched: YouTubeAlternativeMatch,
+    pub is_override: bool,
+    pub ranked_candidates: Option<Vec<crate::streams::version::ScoredVersionCandidate>>,
+}
+
+/// Retrieve a manual override, cached pairing from SQLite (respecting TTL), or resolve on-demand.
+pub fn resolve_or_cached_match_detailed(
     db: &Database,
     api_key: Option<&str>,
     track: &StreamTrack,
-) -> Result<YouTubeAlternativeMatch, String> {
-    // 1. Check SQLite match cache with TTL
+) -> Result<ResolvedStreamMatch, String> {
     let cache_key = track.provider_cache_key();
 
+    // 1. Check persistent manual version override FIRST
+    if let Ok(Some(ov)) = db.get_stream_version_override(&cache_key) {
+        return Ok(ResolvedStreamMatch {
+            matched: YouTubeAlternativeMatch {
+                video_id: ov.source_id,
+                title: ov.title,
+                channel_title: ov.channel,
+                duration_secs: ov.duration_sec.unwrap_or(0) as f64,
+                thumbnail_url: track.art_url.clone(),
+                description: None,
+            },
+            is_override: true,
+            ranked_candidates: None,
+        });
+    }
+
+    // 2. Check SQLite match cache with TTL
     if let Ok(Some(cached)) = db.get_cached_stream_match(
         &cache_key,
         Some(crate::library::db::DEFAULT_STREAM_MATCH_TTL_SECS),
     ) {
-        return Ok(YouTubeAlternativeMatch {
-            video_id: cached.youtube_id,
-            title: cached.matched_title,
-            channel_title: cached.channel,
-            duration_secs: cached.duration_secs as f64,
-            thumbnail_url: track.art_url.clone(),
+        return Ok(ResolvedStreamMatch {
+            matched: YouTubeAlternativeMatch {
+                video_id: cached.youtube_id,
+                title: cached.matched_title,
+                channel_title: cached.channel,
+                duration_secs: cached.duration_secs as f64,
+                thumbnail_url: track.art_url.clone(),
+                description: None,
+            },
+            is_override: false,
+            ranked_candidates: None,
         });
     }
 
-    // 2. Resolve on-demand: try YouTube Data API if key configured, else key-less fallback
-    let matched = if let Some(key) = api_key.map(|s| s.trim()).filter(|s| !s.is_empty()) {
-        match resolve_youtube_match_for_track(key, track) {
-            Ok(m) => m,
-            Err(_) => crate::streams::downloader::resolve_youtube_match_keyless_for_track(track)?,
-        }
-    } else {
-        crate::streams::downloader::resolve_youtube_match_keyless_for_track(track)?
-    };
+    // 3. Resolve on-demand using studio-version scorer & two-stage query strategy
+    let ranked = search_ranked_version_candidates(api_key, track)?;
+    let matched = ranked
+        .first()
+        .map(|s| s.candidate.clone())
+        .ok_or_else(|| {
+            format!(
+                "No YouTube match found for '{} - {}'",
+                track.artist, track.title
+            )
+        })?;
 
-    // 3. Cache pairing in SQLite for instant future plays
+    // 4. Cache pairing in SQLite for instant future plays
     let _ = db.upsert_stream_match(
         &cache_key,
         &matched.video_id,
@@ -313,7 +463,20 @@ pub fn resolve_or_cached_match(
         matched.duration_secs,
     );
 
-    Ok(matched)
+    Ok(ResolvedStreamMatch {
+        matched,
+        is_override: false,
+        ranked_candidates: Some(ranked),
+    })
+}
+
+/// Retrieve a cached pairing from SQLite (respecting TTL) or resolve it on-demand.
+pub fn resolve_or_cached_match(
+    db: &Database,
+    api_key: Option<&str>,
+    track: &StreamTrack,
+) -> Result<YouTubeAlternativeMatch, String> {
+    resolve_or_cached_match_detailed(db, api_key, track).map(|r| r.matched)
 }
 
 /// Pre-resolve the NEXT track in queue lazily in the background.
@@ -325,7 +488,10 @@ pub fn prefetch_next_track_match(
     thread::spawn(move || {
         let cache_key = next_track.provider_cache_key();
 
-        // If already in SQLite cache (and fresh), nothing to do
+        // If a manual version override or fresh SQLite cache already exists, nothing to do
+        if matches!(db.get_stream_version_override(&cache_key), Ok(Some(_))) {
+            return;
+        }
         if let Ok(Some(_)) = db.get_cached_stream_match(
             &cache_key,
             Some(crate::library::db::DEFAULT_STREAM_MATCH_TTL_SECS),
@@ -1021,5 +1187,88 @@ mod tests {
         assert_eq!(track.duration_secs, 243.0);
         assert_eq!(track.provider, "youtube");
         assert_eq!(track.uri, "https://www.youtube.com/watch?v=vid123");
+    }
+
+    #[test]
+    fn test_resolve_ranked_candidates_two_stage_fallback_and_dedup() {
+        let studio_track = StreamTrack::new(
+            "dz_100",
+            "Idol",
+            "YOASOBI",
+            "THE BOOK 3",
+            213.0,
+            None,
+            "deezer:100",
+            "deezer",
+        );
+
+        let mut queries_seen = Vec::new();
+        let ranked = resolve_ranked_candidates_with(&studio_track, |q, _limit| {
+            queries_seen.push(q.to_string());
+            if q.ends_with("official audio") {
+                // Primary returns only a mismatched Live video -> triggers fallback
+                Ok(vec![YouTubeAlternativeMatch::new(
+                    "vid_live",
+                    "YOASOBI - Idol (Live at Tokyo Dome)",
+                    "Concert Fan",
+                    260.0,
+                    None,
+                )])
+            } else {
+                // Fallback returns duplicate live + real Topic studio audio
+                Ok(vec![
+                    YouTubeAlternativeMatch::new(
+                        "vid_live",
+                        "YOASOBI - Idol (Live at Tokyo Dome)",
+                        "Concert Fan",
+                        260.0,
+                        None,
+                    ),
+                    YouTubeAlternativeMatch::new(
+                        "vid_topic",
+                        "Idol",
+                        "YOASOBI - Topic",
+                        213.0,
+                        None,
+                    ),
+                ])
+            }
+        })
+        .expect("resolution succeeds");
+
+        assert_eq!(
+            queries_seen,
+            vec![
+                "YOASOBI Idol official audio".to_string(),
+                "YOASOBI Idol".to_string()
+            ]
+        );
+        assert_eq!(ranked.len(), 2, "duplicate video_id must be deduplicated");
+        assert_eq!(ranked[0].candidate.video_id, "vid_topic");
+
+        // Explicit Live track skips `official audio` and executes single plain query
+        let live_track = StreamTrack::new(
+            "dz_101",
+            "Idol (Live)",
+            "YOASOBI",
+            "",
+            260.0,
+            None,
+            "deezer:101",
+            "deezer",
+        );
+        let mut live_queries = Vec::new();
+        let _ = resolve_ranked_candidates_with(&live_track, |q, _limit| {
+            live_queries.push(q.to_string());
+            Ok(vec![YouTubeAlternativeMatch::new(
+                "vid_live",
+                "YOASOBI - Idol (Live)",
+                "YOASOBI",
+                260.0,
+                None,
+            )])
+        })
+        .expect("live resolution succeeds");
+        assert_eq!(live_queries, vec!["YOASOBI Idol (Live)".to_string()]);
     }
 }

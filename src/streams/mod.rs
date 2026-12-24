@@ -7,6 +7,7 @@ pub mod playback;
 pub mod provider;
 pub mod spotify;
 pub mod spotify_public;
+pub mod version;
 pub mod youtube;
 
 pub use controller::{

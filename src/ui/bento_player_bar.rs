@@ -91,6 +91,7 @@ pub enum BentoPlayerDockAction {
     #[default]
     None,
     ToggleFavorite(i64),
+    OpenVersionSwitcher,
     ToggleRightInspector,
     JumpToLyrics,
     OpenPopoutPip,
@@ -163,7 +164,7 @@ pub fn render_bento_player_dock(
                 Layout::left_to_right(egui::Align::Center),
                 |ui| {
                     ui.set_clip_rect(ui.max_rect());
-                    render_zone1_metadata(ui, player, art_manager, &palette, left_w, total_w, &mut action);
+                    render_zone1_metadata(ui, player, stream_controller, art_manager, &palette, left_w, total_w, &mut action);
                 },
             );
 
@@ -210,9 +211,11 @@ pub fn render_bento_player_dock(
 // Zone 1: Metadata (46x46 Art, Title, Artist, Format Badge, Favorite Heart)
 // =============================================================================
 
+#[allow(clippy::too_many_arguments)]
 fn render_zone1_metadata(
     ui: &mut Ui,
     player: &PlayerController,
+    stream_controller: Option<&StreamController>,
     art_manager: &mut AlbumArtManager,
     palette: &BentoPalette,
     left_w: f32,
@@ -240,9 +243,53 @@ fn render_zone1_metadata(
 
             ui.add_space(8.0);
 
-            // Title and Artist column
-            let text_w = (left_w - 46.0 - 16.0).max(60.0);
+            // Title and Artist column (leaves 26px slot for Switch Version action, matching local Heart slot)
+            let text_w = (left_w - 46.0 - 8.0 - 26.0 - 12.0).max(50.0);
             render_title_artist_column(ui, track.display_title(), track.display_artist(), "STREAM", false, palette, text_w, show_badge);
+
+            ui.add_space(4.0);
+
+            // Compact Switch Version trigger (visible only for resolved/streamed tracks)
+            let track_key = track.provider_cache_key();
+            let is_override = stream_controller
+                .is_some_and(|sc| sc.version_cache.is_override(&track_key));
+            let (ver_rect, ver_resp) = ui.allocate_exact_size(vec2(26.0, 26.0), egui::Sense::click());
+            let is_hovered = ver_resp.hovered();
+            if is_hovered {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                ui.painter().rect_filled(ver_rect, Rounding::same(6.0), palette.bg_card_hover);
+            }
+            let ver_color = if is_override {
+                palette.accent
+            } else if is_hovered {
+                palette.text_primary
+            } else if palette.supports_cli_mode {
+                let fg = contrast_text_for(palette.bg_player_bar);
+                Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 180)
+            } else {
+                palette.text_muted
+            };
+            paint_icon(
+                ui.painter(),
+                Icon::Sliders,
+                Rect::from_center_size(ver_rect.center(), vec2(14.5, 14.5)),
+                ver_color,
+            );
+            if is_override {
+                ui.painter().circle_filled(
+                    pos2(ver_rect.max.x - 4.5, ver_rect.min.y + 4.5),
+                    2.5,
+                    palette.accent,
+                );
+            }
+            let tooltip = if is_override {
+                "Switch Version (Manual Override)"
+            } else {
+                "Switch Version"
+            };
+            if ver_resp.on_hover_text(tooltip).clicked() {
+                *action = BentoPlayerDockAction::OpenVersionSwitcher;
+            }
         } else {
             render_empty_track_zone(ui, palette);
         }

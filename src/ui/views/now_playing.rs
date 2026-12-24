@@ -1422,7 +1422,7 @@ fn render_stream_now_playing(
 
                 ui.columns(2, |cols| {
                     cols[0].set_clip_rect(cols[0].clip_rect().intersect(cols[0].max_rect()));
-                    top_rects[0] = render_stream_info_card(&mut cols[0], track, palette);
+                    top_rects[0] = render_stream_info_card(&mut cols[0], track, palette, stream_controller);
 
                     cols[1].set_clip_rect(cols[1].clip_rect().intersect(cols[1].max_rect()));
                     top_rects[1] = render_stream_lyrics_card(&mut cols[1], player, track, pos_ms, theme, palette, stream_controller);
@@ -1446,7 +1446,7 @@ fn render_stream_now_playing(
 
         ui.columns(3, |cols| {
             cols[0].set_clip_rect(cols[0].clip_rect().intersect(cols[0].max_rect()));
-            col_rects[0] = render_stream_info_card(&mut cols[0], track, palette);
+            col_rects[0] = render_stream_info_card(&mut cols[0], track, palette, stream_controller);
 
             cols[1].set_clip_rect(cols[1].clip_rect().intersect(cols[1].max_rect()));
             col_rects[1] = render_stream_lyrics_card(&mut cols[1], player, track, pos_ms, theme, palette, stream_controller);
@@ -1474,6 +1474,7 @@ fn render_stream_info_card(
     ui: &mut Ui,
     track: &StreamTrack,
     palette: &BentoPalette,
+    stream_controller: Option<&StreamController>,
 ) -> Option<Rect> {
     ui.spacing_mut().item_spacing = vec2(0.0, 12.0);
 
@@ -1583,6 +1584,51 @@ fn render_stream_info_card(
                     palette.text_secondary,
                 );
             });
+
+            ui.add_space(10.0);
+
+            // Compact Switch Version action for active streamed track
+            let track_key = track.provider_cache_key();
+            let is_override = stream_controller
+                .is_some_and(|sc| sc.version_cache.is_override(&track_key));
+            let label = if is_override {
+                "Switch Version (Custom)"
+            } else {
+                "Switch Version"
+            };
+            let btn_stroke = if is_override {
+                Stroke::new(
+                    1.0_f32,
+                    Color32::from_rgba_unmultiplied(
+                        palette.accent.r(),
+                        palette.accent.g(),
+                        palette.accent.b(),
+                        120,
+                    ),
+                )
+            } else {
+                Stroke::new(1.0_f32, Color32::from_white_alpha(24))
+            };
+            let ver_btn = egui::Button::new(
+                RichText::new(label)
+                    .size(12.0)
+                    .color(if is_override {
+                        palette.text_primary
+                    } else {
+                        palette.text_secondary
+                    }),
+            )
+            .fill(palette.bg_center)
+            .stroke(btn_stroke)
+            .rounding(Rounding::same(8.0))
+            .min_size(vec2(126.0, 28.0));
+            let ver_resp = ui.add(ver_btn);
+            if ver_resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if ver_resp.clicked() {
+                crate::ui::version_switcher::open_version_switcher(ui.ctx(), &track_key);
+            }
         });
     });
 

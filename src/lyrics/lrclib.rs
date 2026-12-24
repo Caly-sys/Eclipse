@@ -896,6 +896,27 @@ pub fn is_auto_selectable_synced(candidate: &LrclibCandidate, target_duration: f
     true
 }
 
+/// Returns true when an LRCLIB candidate carries a strong non-studio variant tag
+/// (`live`, `concert`, `acoustic`, `remix`, `cover`, `tv size`, `ライブ`, etc.)
+/// that was NOT requested in the target track's title/album.
+pub fn has_unrequested_lrclib_variant(
+    candidate: &LrclibCandidate,
+    target_title: &str,
+    target_album: &str,
+) -> bool {
+    let cand_album = candidate.album_name.as_deref().unwrap_or("");
+    let cand_variants = crate::streams::version::detect_strong_variants_in_pair(
+        candidate.display_title(),
+        cand_album,
+    );
+    if cand_variants.is_empty() {
+        return false;
+    }
+    let requested =
+        crate::streams::version::detect_strong_variants_in_pair(target_title, target_album);
+    cand_variants.iter().any(|v| !requested.contains(v))
+}
+
 pub fn score_candidate(
     candidate: &LrclibCandidate,
     query_title: &str,
@@ -941,6 +962,24 @@ pub fn score_candidate(
 
     score += text_similarity_score(&q_title_clean, &c_title_clean, 300, 250);
     score += text_similarity_score(&q_artist_clean, &c_artist_clean, 200, 120);
+
+    // 4. Shared studio-version variant-tag guard: heavily penalize unrequested strong variants
+    //    (e.g., Live, Cover, TV Size, ライブ) while keeping them in the ranked list for manual picking.
+    if !query_title.trim().is_empty() {
+        let cand_album = candidate.album_name.as_deref().unwrap_or("");
+        let cand_variants = crate::streams::version::detect_strong_variants_in_pair(
+            candidate.display_title(),
+            cand_album,
+        );
+        if !cand_variants.is_empty() {
+            let target_variants = crate::streams::version::detect_strong_variants(query_title);
+            if cand_variants.iter().any(|v| !target_variants.contains(v)) {
+                score -= 6_500;
+            } else {
+                score += 350;
+            }
+        }
+    }
 
     score
 }
@@ -1024,6 +1063,46 @@ pub fn select_best_auto_candidate(
         .iter()
         .find(|c| c.instrumental && is_duration_within_auto_limit(c, target_duration))
         .or_else(|| ranked.iter().find(|c| c.instrumental))
+}
+
+/// Variant-aware auto-selection: excludes candidates carrying an unrequested strong variant
+/// (such as `Live`, `Cover`, `TV Size`, or `ライブ`) from automatic picking while leaving
+/// them intact in `ranked` for manual selection in `Match Lyrics`.
+pub fn select_best_auto_candidate_for_target<'a>(
+    ranked: &'a [LrclibCandidate],
+    target_title: &str,
+    target_album: &str,
+    target_duration: f64,
+) -> Option<&'a LrclibCandidate> {
+    let variant_ok =
+        |c: &&LrclibCandidate| !has_unrequested_lrclib_variant(c, target_title, target_album);
+
+    if let Some(synced) = ranked
+        .iter()
+        .filter(variant_ok)
+        .find(|c| is_auto_selectable_synced(c, target_duration))
+    {
+        return Some(synced);
+    }
+    if let Some(plain_close) = ranked
+        .iter()
+        .filter(variant_ok)
+        .find(|c| c.has_plain_lyrics && is_duration_within_auto_limit(c, target_duration))
+    {
+        return Some(plain_close);
+    }
+    if let Some(plain_only) = ranked
+        .iter()
+        .filter(variant_ok)
+        .find(|c| c.has_plain_lyrics && !c.has_synced_lyrics)
+    {
+        return Some(plain_only);
+    }
+    ranked
+        .iter()
+        .filter(variant_ok)
+        .find(|c| c.instrumental && is_duration_within_auto_limit(c, target_duration))
+        .or_else(|| ranked.iter().filter(variant_ok).find(|c| c.instrumental))
 }
 
 pub fn pick_best_record(records: Vec<LrclibRecord>, target_duration: f64) -> Option<LrclibRecord> {
@@ -1128,18 +1207,19 @@ fn run_auto_lookup_cascade<B: LrclibBackend>(
         if let Some(rec) = backend.get_exact(&sanitized.artist, &sanitized.title, None, duration_secs)
         {
             let cand = LrclibCandidate::from_record(rec.clone());
-            let strong_synced = is_auto_selectable_synced(&cand, duration_secs);
+            let variant_ok = !has_unrequested_lrclib_variant(&cand, title, album);
+            let strong_synced = variant_ok && is_auto_selectable_synced(&cand, duration_secs);
             pool.push(cand);
             if strong_synced {
                 let mut candidates =
-                    rank_candidates(&pool, &sanitized.title, &sanitized.artist, duration_secs);
+                    rank_candidates(&pool, title, &sanitized.artist, duration_secs);
                 candidates.truncate(MAX_PICKER_CANDIDATES);
                 return AutoLookupResult {
                     winner: Some(rec),
                     candidates,
                 };
             }
-            if rec.has_plain() && best_plain.is_none() {
+            if variant_ok && rec.has_plain() && best_plain.is_none() {
                 best_plain = Some(rec);
             }
         }
@@ -1157,9 +1237,10 @@ fn run_auto_lookup_cascade<B: LrclibBackend>(
     }
 
     let has_good_synced = |items: &[LrclibCandidate]| {
-        items
-            .iter()
-            .any(|c| is_auto_selectable_synced(c, duration_secs))
+        items.iter().any(|c| {
+            !has_unrequested_lrclib_variant(c, title, album)
+                && is_auto_selectable_synced(c, duration_secs)
+        })
     };
 
     // 4. Keyword search fallback when structured search yields no acceptable synced candidate
@@ -1188,8 +1269,8 @@ fn run_auto_lookup_cascade<B: LrclibBackend>(
     }
 
     // 5. Rank candidates & hydrate winner (single /api/get/{id} if from v2)
-    let mut ranked = rank_candidates(&pool, &sanitized.title, &sanitized.artist, duration_secs);
-    let winner = match select_best_auto_candidate(&ranked, duration_secs) {
+    let mut ranked = rank_candidates(&pool, title, &sanitized.artist, duration_secs);
+    let winner = match select_best_auto_candidate_for_target(&ranked, title, album, duration_secs) {
         Some(chosen) if chosen.has_synced_lyrics => {
             hydrate_with_backend(backend, chosen).or(best_plain)
         }
@@ -1237,17 +1318,17 @@ pub fn fetch_smart_search(
             artist_name: (!sanitized.artist.is_empty()).then_some(sanitized.artist.as_str()),
         })
         .unwrap_or_default();
-    if !pool
-        .iter()
-        .any(|c| is_auto_selectable_synced(c, duration_secs))
-    {
+    if !pool.iter().any(|c| {
+        !has_unrequested_lrclib_variant(c, title, "")
+            && is_auto_selectable_synced(c, duration_secs)
+    }) {
         let q = format!("{} {}", sanitized.title, sanitized.artist);
         if let Ok(extra) = backend.search(&LrclibSearchParams::Keyword { q: q.trim() }) {
             pool.extend(extra);
         }
     }
-    let ranked = rank_candidates(&pool, &sanitized.title, &sanitized.artist, duration_secs);
-    let chosen = select_best_auto_candidate(&ranked, duration_secs)?;
+    let ranked = rank_candidates(&pool, title, &sanitized.artist, duration_secs);
+    let chosen = select_best_auto_candidate_for_target(&ranked, title, "", duration_secs)?;
     hydrate_with_backend(&backend, chosen)
 }
 
@@ -1782,6 +1863,35 @@ mod tests {
         assert!(ranked_tv.iter().any(|c| c.id == 10));
         let auto_pick = select_best_auto_candidate(&ranked_tv, 221.0).unwrap();
         assert_eq!(auto_pick.id, 11, ">30s synced must not be auto-selected; fall back to plain");
+
+        // Studio local track must not auto-pick a Live synced lyric over a studio lyric,
+        // while keeping the Live candidate visible in the ranked list for manual Match Lyrics picking.
+        let live_synced = mk(20, "Kaikai Kitan (Live at Budokan)", "Eve", 221.0, true, true, false);
+        let studio_synced = mk(21, "Kaikai Kitan", "Eve", 221.0, true, true, false);
+        let ranked_var = rank_candidates(
+            &[live_synced.clone(), studio_synced],
+            "Kaikai Kitan",
+            "Eve",
+            221.0,
+        );
+        assert_eq!(ranked_var.len(), 2, "live candidate must stay available for manual picking");
+        assert_eq!(ranked_var[0].id, 21, "studio synced must outrank unrequested live synced");
+        assert_eq!(
+            select_best_auto_candidate_for_target(&ranked_var, "Kaikai Kitan", "", 221.0)
+                .map(|c| c.id),
+            Some(21)
+        );
+
+        // Even when only a Live synced lyric and a Studio plain lyric exist, auto-pick avoids Live
+        let studio_plain = mk(22, "Kaikai Kitan", "Eve", 221.0, false, true, false);
+        let ranked_plain_vs_live =
+            rank_candidates(&[live_synced, studio_plain], "Kaikai Kitan", "Eve", 221.0);
+        assert_eq!(ranked_plain_vs_live[0].id, 22, "studio plain must outrank unrequested live synced");
+        assert_eq!(
+            select_best_auto_candidate_for_target(&ranked_plain_vs_live, "Kaikai Kitan", "", 221.0)
+                .map(|c| c.id),
+            Some(22)
+        );
     }
 
     struct MockBackend {

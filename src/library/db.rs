@@ -209,6 +209,15 @@ impl Database {
                 updated_at REAL NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS stream_version_overrides (
+                track_key TEXT PRIMARY KEY,
+                source_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                channel TEXT NOT NULL,
+                duration_sec INTEGER,
+                updated_at INTEGER NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS lyrics_cache (
                 track_key TEXT PRIMARY KEY,
                 raw_lyrics TEXT NOT NULL,
@@ -1224,6 +1233,66 @@ impl Database {
         Ok(())
     }
 
+    /// Retrieve a persisted manual version override for a resolved stream track.
+    pub fn get_stream_version_override(
+        &self,
+        track_key: &str,
+    ) -> Result<Option<StreamVersionOverride>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT track_key, source_id, title, channel, duration_sec, updated_at
+             FROM stream_version_overrides WHERE track_key = ?1",
+        )?;
+        let mut rows = stmt.query(params![track_key])?;
+        if let Some(row) = rows.next()? {
+            Ok(Some(StreamVersionOverride {
+                track_key: row.get(0)?,
+                source_id: row.get(1)?,
+                title: row.get(2)?,
+                channel: row.get(3)?,
+                duration_sec: row.get(4)?,
+                updated_at: row.get(5)?,
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Upsert a persistent manual version override for a resolved stream track.
+    pub fn upsert_stream_version_override(
+        &self,
+        track_key: &str,
+        source_id: &str,
+        title: &str,
+        channel: &str,
+        duration_sec: Option<i64>,
+    ) -> Result<()> {
+        let conn = self.lock_conn();
+        let now = now_unix_secs() as i64;
+        conn.execute(
+            "INSERT INTO stream_version_overrides (track_key, source_id, title, channel, duration_sec, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(track_key) DO UPDATE SET
+                 source_id = excluded.source_id,
+                 title = excluded.title,
+                 channel = excluded.channel,
+                 duration_sec = excluded.duration_sec,
+                 updated_at = excluded.updated_at;",
+            params![track_key, source_id, title, channel, duration_sec, now],
+        )?;
+        Ok(())
+    }
+
+    /// Delete a manual version override so the track returns to automatic studio-version resolution.
+    pub fn delete_stream_version_override(&self, track_key: &str) -> Result<()> {
+        let conn = self.lock_conn();
+        conn.execute(
+            "DELETE FROM stream_version_overrides WHERE track_key = ?1",
+            params![track_key],
+        )?;
+        Ok(())
+    }
+
     /// Look up cached raw lyrics (ELRC/LRC/plain) and source tag for `track_key`.
     pub fn get_cached_lyrics(&self, track_key: &str) -> Result<Option<(String, String)>> {
         let conn = self.lock_conn();
@@ -1933,6 +2002,17 @@ pub struct StreamMatchRecord {
     pub channel: String,
     pub duration_secs: f64,
     pub updated_at: f64,
+}
+
+/// Persisted manual stream version override stored in `stream_version_overrides`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StreamVersionOverride {
+    pub track_key: String,
+    pub source_id: String,
+    pub title: String,
+    pub channel: String,
+    pub duration_sec: Option<i64>,
+    pub updated_at: i64,
 }
 
 /// Persisted download job row stored in `download_jobs`.
@@ -3656,6 +3736,51 @@ mod tests {
         let map = db.get_plugin_settings("com.test.lastfm")?;
         assert_eq!(map.get("api_key").map(String::as_str), Some("k456"));
         assert_eq!(map.get("enabled_flag").map(String::as_str), Some("true"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_stream_version_overrides_roundtrip() -> Result<()> {
+        let db = Database::open_in_memory()?;
+        let key = "deezer:123456";
+
+        assert_eq!(db.get_stream_version_override(key)?, None);
+
+        db.upsert_stream_version_override(
+            key,
+            "vid_studio_1",
+            "Midnight City",
+            "M83 - Topic",
+            Some(243),
+        )?;
+
+        let loaded = db
+            .get_stream_version_override(key)?
+            .expect("override should exist");
+        assert_eq!(loaded.track_key, key);
+        assert_eq!(loaded.source_id, "vid_studio_1");
+        assert_eq!(loaded.title, "Midnight City");
+        assert_eq!(loaded.channel, "M83 - Topic");
+        assert_eq!(loaded.duration_sec, Some(243));
+        assert!(loaded.updated_at > 0);
+
+        // Overwrite existing override via upsert
+        db.upsert_stream_version_override(
+            key,
+            "vid_acoustic_2",
+            "Midnight City (Acoustic)",
+            "M83",
+            None,
+        )?;
+        let updated = db
+            .get_stream_version_override(key)?
+            .expect("updated override should exist");
+        assert_eq!(updated.source_id, "vid_acoustic_2");
+        assert_eq!(updated.duration_sec, None);
+
+        // Delete override (Reset to Auto)
+        db.delete_stream_version_override(key)?;
+        assert_eq!(db.get_stream_version_override(key)?, None);
         Ok(())
     }
 }

@@ -58,6 +58,18 @@ pub enum StreamCommand {
         spotify_id: String,
         query: String,
     },
+    FetchVersionCandidates {
+        track: StreamTrack,
+    },
+    SwitchStreamVersion {
+        req_id: u64,
+        track: StreamTrack,
+        candidate: YouTubeAlternativeMatch,
+    },
+    ResetStreamVersion {
+        req_id: u64,
+        track: StreamTrack,
+    },
     PrefetchNextTrack(StreamTrack),
     PrefetchStreamTracks(Vec<StreamTrack>),
     DownloadTrack {
@@ -166,6 +178,18 @@ pub enum StreamEvent {
     AlternativeSelected {
         spotify_id: String,
         matched: YouTubeAlternativeMatch,
+    },
+    VersionInfoUpdated {
+        track_key: String,
+        active_source_id: Option<String>,
+        is_override: bool,
+        candidates: Option<Vec<crate::streams::version::ScoredVersionCandidate>>,
+    },
+    VersionCandidatesLoaded {
+        track_key: String,
+        active_source_id: Option<String>,
+        is_override: bool,
+        result: Result<Vec<crate::streams::version::ScoredVersionCandidate>, String>,
     },
     DeezerGenresLoaded(Result<Vec<GenreItem>, String>),
     DeezerChartsLoaded {
@@ -338,6 +362,84 @@ fn apply_artist_all_tracks_event(
 
 pub type StreamAction = StreamCommand;
 
+/// Bounded in-memory LRU cache of studio-scored version candidates for `Switch Version`.
+pub const MAX_CACHED_VERSION_TRACKS: usize = 32;
+
+#[derive(Debug, Clone, Default)]
+pub struct VersionCandidateCache {
+    order: VecDeque<String>,
+    candidates: HashMap<String, Vec<crate::streams::version::ScoredVersionCandidate>>,
+    active_source_ids: HashMap<String, String>,
+    overridden_tracks: HashSet<String>,
+    pub loading_track_key: Option<String>,
+    pub error_by_track: HashMap<String, String>,
+}
+
+impl VersionCandidateCache {
+    pub fn get_candidates(
+        &self,
+        track_key: &str,
+    ) -> Option<&[crate::streams::version::ScoredVersionCandidate]> {
+        self.candidates.get(track_key).map(Vec::as_slice)
+    }
+
+    pub fn insert_candidates(
+        &mut self,
+        track_key: String,
+        list: Vec<crate::streams::version::ScoredVersionCandidate>,
+        active_track_key: Option<&str>,
+    ) {
+        self.order.retain(|k| k != &track_key);
+        self.order.push_back(track_key.clone());
+        self.candidates.insert(track_key.clone(), list);
+        self.error_by_track.remove(&track_key);
+
+        while self.order.len() > MAX_CACHED_VERSION_TRACKS {
+            if let Some(oldest) = self.order.pop_front() {
+                if active_track_key == Some(oldest.as_str()) {
+                    self.order.push_back(oldest);
+                    if self.order.len() <= MAX_CACHED_VERSION_TRACKS + 1 {
+                        break;
+                    }
+                } else {
+                    self.candidates.remove(&oldest);
+                    self.error_by_track.remove(&oldest);
+                }
+            }
+        }
+    }
+
+    pub fn set_version_info(
+        &mut self,
+        track_key: &str,
+        active_source_id: Option<String>,
+        is_override: bool,
+    ) {
+        if let Some(src) = active_source_id {
+            if !src.trim().is_empty() {
+                self.active_source_ids.insert(track_key.to_string(), src);
+            }
+        }
+        if is_override {
+            self.overridden_tracks.insert(track_key.to_string());
+        } else {
+            self.overridden_tracks.remove(track_key);
+        }
+    }
+
+    pub fn active_source_id(&self, track_key: &str) -> Option<&str> {
+        self.active_source_ids.get(track_key).map(String::as_str)
+    }
+
+    pub fn is_override(&self, track_key: &str) -> bool {
+        self.overridden_tracks.contains(track_key)
+    }
+
+    pub fn is_loading(&self, track_key: &str) -> bool {
+        self.loading_track_key.as_deref() == Some(track_key)
+    }
+}
+
 /// Controller managing the stream background worker thread and UI state.
 pub struct StreamController {
     cmd_tx: Sender<StreamCommand>,
@@ -353,6 +455,7 @@ pub struct StreamController {
     pub last_error: Option<String>,
     pub last_spotify_import: Option<Result<SpotifyImportResult, String>>,
     pub alternatives: HashMap<String, Vec<YouTubeAlternativeMatch>>,
+    pub version_cache: VersionCandidateCache,
     pub stream_queue: Vec<StreamTrack>,
     pub stream_queue_index: Option<usize>,
     pub download_jobs: Vec<DownloadJob>,
@@ -468,6 +571,7 @@ impl StreamController {
             last_error: None,
             last_spotify_import: None,
             alternatives: HashMap::new(),
+            version_cache: VersionCandidateCache::default(),
             stream_queue: Vec::new(),
             stream_queue_index: None,
             download_jobs: Vec::new(),
@@ -682,6 +786,47 @@ impl StreamController {
             spotify_id: spotify_id.to_string(),
             query: query.to_string(),
         });
+    }
+
+    /// Fetch ranked studio-version candidates for `Switch Version` on a background thread.
+    pub fn fetch_version_candidates(&mut self, track: StreamTrack) {
+        let key = track.provider_cache_key();
+        if self.version_cache.is_loading(&key) {
+            return;
+        }
+        self.version_cache.loading_track_key = Some(key.clone());
+        self.version_cache.error_by_track.remove(&key);
+        let _ = self.send(StreamCommand::FetchVersionCandidates { track });
+    }
+
+    /// Persist a manual version override for `track` and immediately reload playback on the worker.
+    pub fn switch_stream_version(
+        &mut self,
+        req_id: u64,
+        track: StreamTrack,
+        candidate: YouTubeAlternativeMatch,
+    ) {
+        self.latest_stream_req_id = req_id;
+        self.is_busy = true;
+        self.last_error = None;
+        let key = track.provider_cache_key();
+        self.version_cache
+            .set_version_info(&key, Some(candidate.video_id.clone()), true);
+        let _ = self.send(StreamCommand::SwitchStreamVersion {
+            req_id,
+            track,
+            candidate,
+        });
+    }
+
+    /// Delete any manual version override for `track` and re-resolve via studio-version scoring.
+    pub fn reset_stream_version(&mut self, req_id: u64, track: StreamTrack) {
+        self.latest_stream_req_id = req_id;
+        self.is_busy = true;
+        self.last_error = None;
+        let key = track.provider_cache_key();
+        self.version_cache.set_version_info(&key, None, false);
+        let _ = self.send(StreamCommand::ResetStreamVersion { req_id, track });
     }
 
     /// Lazily prefetch match for the next track in queue.
@@ -1538,6 +1683,56 @@ impl StreamController {
                     self.alternatives.remove(spotify_id);
                     self.is_busy = false;
                 }
+                StreamEvent::VersionInfoUpdated {
+                    ref track_key,
+                    ref active_source_id,
+                    is_override,
+                    ref candidates,
+                } => {
+                    self.version_cache.set_version_info(
+                        track_key,
+                        active_source_id.clone(),
+                        *is_override,
+                    );
+                    if let Some(list) = candidates {
+                        self.version_cache.insert_candidates(
+                            track_key.clone(),
+                            list.clone(),
+                            Some(track_key.as_str()),
+                        );
+                    }
+                }
+                StreamEvent::VersionCandidatesLoaded {
+                    ref track_key,
+                    ref active_source_id,
+                    is_override,
+                    ref result,
+                } => {
+                    if self.version_cache.loading_track_key.as_deref()
+                        == Some(track_key.as_str())
+                    {
+                        self.version_cache.loading_track_key = None;
+                    }
+                    self.version_cache.set_version_info(
+                        track_key,
+                        active_source_id.clone(),
+                        *is_override,
+                    );
+                    match result {
+                        Ok(list) => {
+                            self.version_cache.insert_candidates(
+                                track_key.clone(),
+                                list.clone(),
+                                Some(track_key.as_str()),
+                            );
+                        }
+                        Err(err) => {
+                            self.version_cache
+                                .error_by_track
+                                .insert(track_key.clone(), err.clone());
+                        }
+                    }
+                }
                 StreamEvent::Error { message, .. } => {
                     self.last_error = Some(message.clone());
                     self.is_busy = false;
@@ -1950,12 +2145,43 @@ fn run_stream_worker(
                     if let Some((spotify_id, cache_path)) =
                         crate::streams::downloader::get_cached_stream_path_in_dir(&worker_cache_dir, &track)
                     {
-                        let _ = event_tx.send(StreamEvent::StreamPlaybackReady {
-                            req_id,
-                            spotify_id,
-                            cache_path,
-                            track,
-                        });
+                        let track_key = track.provider_cache_key();
+                        let (active_source_id, is_override) = open_db_in_data_dir(data_dir.as_deref())
+                            .ok()
+                            .map(|db| {
+                                if let Ok(Some(ov)) = db.get_stream_version_override(&track_key) {
+                                    (Some(ov.source_id), true)
+                                } else if let Ok(Some(cached)) = db.get_cached_stream_match(&track_key, None) {
+                                    (Some(cached.youtube_id), false)
+                                } else if track.provider.eq_ignore_ascii_case("youtube")
+                                    && track.id.len() == 11
+                                {
+                                    (Some(track.id.clone()), false)
+                                } else {
+                                    (None, false)
+                                }
+                            })
+                            .unwrap_or((None, false));
+                        emit_event(
+                            &event_tx,
+                            &repaint_ctx,
+                            StreamEvent::VersionInfoUpdated {
+                                track_key,
+                                active_source_id,
+                                is_override,
+                                candidates: None,
+                            },
+                        );
+                        emit_event(
+                            &event_tx,
+                            &repaint_ctx,
+                            StreamEvent::StreamPlaybackReady {
+                                req_id,
+                                spotify_id,
+                                cache_path,
+                                track,
+                            },
+                        );
                         continue;
                     }
 
@@ -2027,6 +2253,7 @@ fn run_stream_worker(
                     }
 
                     let tx = event_tx.clone();
+                    let rc = repaint_ctx.clone();
                     let track_clone = track.clone();
                     let active_res = active_resolutions.clone();
                     let res_id = spotify_id.clone();
@@ -2041,25 +2268,44 @@ fn run_stream_worker(
                                 active_resolutions: active_res,
                             };
                             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                match crate::streams::downloader::cache_stream_track_in_dir(
+                                match crate::streams::downloader::cache_stream_track_with_resolution_in_dir(
                                     &worker_cache_dir,
                                     db_path.as_deref(),
                                     &track_clone,
                                 ) {
-                                    Ok((spotify_id, cache_path)) => {
-                                        let _ = tx.send(StreamEvent::StreamPlaybackReady {
-                                            req_id,
-                                            spotify_id,
-                                            cache_path,
-                                            track: track_clone,
-                                        });
+                                    Ok(resolved) => {
+                                        let track_key = track_clone.provider_cache_key();
+                                        emit_event(
+                                            &tx,
+                                            &rc,
+                                            StreamEvent::VersionInfoUpdated {
+                                                track_key,
+                                                active_source_id: resolved.source_id,
+                                                is_override: resolved.is_override,
+                                                candidates: resolved.ranked_candidates,
+                                            },
+                                        );
+                                        emit_event(
+                                            &tx,
+                                            &rc,
+                                            StreamEvent::StreamPlaybackReady {
+                                                req_id,
+                                                spotify_id: resolved.spotify_id,
+                                                cache_path: resolved.cache_path,
+                                                track: track_clone,
+                                            },
+                                        );
                                     }
                                     Err(err) => {
-                                        let _ = tx.send(StreamEvent::StreamPlaybackFailed {
-                                            req_id,
-                                            spotify_id: err_id.clone(),
-                                            message: err,
-                                        });
+                                        emit_event(
+                                            &tx,
+                                            &rc,
+                                            StreamEvent::StreamPlaybackFailed {
+                                                req_id,
+                                                spotify_id: err_id.clone(),
+                                                message: err,
+                                            },
+                                        );
                                     }
                                 }
                             }));
@@ -2195,6 +2441,190 @@ fn run_stream_worker(
                             }
                         }
                     });
+                }
+                StreamCommand::FetchVersionCandidates { track } => {
+                    let tx = event_tx.clone();
+                    let rc = repaint_ctx.clone();
+                    let data_dir_clone = data_dir.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("stream-version-search".to_string())
+                        .spawn(move || {
+                            let track_key = track.provider_cache_key();
+                            // Read override / cached source_id from SQLite BEFORE network call (never hold DB lock across I/O)
+                            let (active_source_id, is_override) =
+                                open_db_in_data_dir(data_dir_clone.as_deref())
+                                    .ok()
+                                    .map(|db| {
+                                        if let Ok(Some(ov)) =
+                                            db.get_stream_version_override(&track_key)
+                                        {
+                                            (Some(ov.source_id), true)
+                                        } else if let Ok(Some(cached)) =
+                                            db.get_cached_stream_match(&track_key, None)
+                                        {
+                                            (Some(cached.youtube_id), false)
+                                        } else if track.provider.eq_ignore_ascii_case("youtube")
+                                            && track.id.len() == 11
+                                        {
+                                            (Some(track.id.clone()), false)
+                                        } else {
+                                            (None, false)
+                                        }
+                                    })
+                                    .unwrap_or((None, false));
+
+                            let api_key = CredentialStore::get_youtube_api_key().ok().flatten();
+                            let result = crate::streams::playback::search_ranked_version_candidates(
+                                api_key.as_deref(),
+                                &track,
+                            );
+                            emit_event(
+                                &tx,
+                                &rc,
+                                StreamEvent::VersionCandidatesLoaded {
+                                    track_key,
+                                    active_source_id,
+                                    is_override,
+                                    result,
+                                },
+                            );
+                        });
+                }
+                StreamCommand::SwitchStreamVersion {
+                    req_id,
+                    track,
+                    candidate,
+                } => {
+                    let tx = event_tx.clone();
+                    let rc = repaint_ctx.clone();
+                    let worker_cache_dir = cache_dir_for_data_dir(data_dir.as_deref());
+                    let data_dir_clone = data_dir.clone();
+                    let spotify_id = crate::streams::downloader::extract_stream_track_id(&track);
+                    let _ = std::thread::Builder::new()
+                        .name("stream-version-switch".to_string())
+                        .spawn(move || {
+                            let track_key = track.provider_cache_key();
+                            let dur_opt = (candidate.duration_secs > 0.0)
+                                .then(|| candidate.duration_secs.round() as i64);
+                            // Persist manual override in SQLite before downloading new stream
+                            if let Ok(db) = open_db_in_data_dir(data_dir_clone.as_deref()) {
+                                let _ = db.upsert_stream_version_override(
+                                    &track_key,
+                                    &candidate.video_id,
+                                    &candidate.title,
+                                    &candidate.channel_title,
+                                    dur_opt,
+                                );
+                                let _ = db.upsert_stream_match(
+                                    &track_key,
+                                    &candidate.video_id,
+                                    &candidate.title,
+                                    &candidate.channel_title,
+                                    candidate.duration_secs,
+                                );
+                            }
+
+                            match crate::streams::downloader::cache_stream_track_for_source_id_in_dir(
+                                &worker_cache_dir,
+                                &track,
+                                &candidate.video_id,
+                            ) {
+                                Ok((resolved_id, cache_path)) => {
+                                    emit_event(
+                                        &tx,
+                                        &rc,
+                                        StreamEvent::VersionInfoUpdated {
+                                            track_key,
+                                            active_source_id: Some(candidate.video_id.clone()),
+                                            is_override: true,
+                                            candidates: None,
+                                        },
+                                    );
+                                    emit_event(
+                                        &tx,
+                                        &rc,
+                                        StreamEvent::StreamPlaybackReady {
+                                            req_id,
+                                            spotify_id: resolved_id,
+                                            cache_path,
+                                            track,
+                                        },
+                                    );
+                                }
+                                Err(err) => {
+                                    emit_event(
+                                        &tx,
+                                        &rc,
+                                        StreamEvent::StreamPlaybackFailed {
+                                            req_id,
+                                            spotify_id,
+                                            message: err,
+                                        },
+                                    );
+                                }
+                            }
+                        });
+                }
+                StreamCommand::ResetStreamVersion { req_id, track } => {
+                    let tx = event_tx.clone();
+                    let rc = repaint_ctx.clone();
+                    let worker_cache_dir = cache_dir_for_data_dir(data_dir.as_deref());
+                    let data_dir_clone = data_dir.clone();
+                    let db_path = data_dir.as_ref().map(|d| d.join("library.db"));
+                    let spotify_id = crate::streams::downloader::extract_stream_track_id(&track);
+                    let _ = std::thread::Builder::new()
+                        .name("stream-version-reset".to_string())
+                        .spawn(move || {
+                            let track_key = track.provider_cache_key();
+                            if let Ok(db) = open_db_in_data_dir(data_dir_clone.as_deref()) {
+                                let _ = db.delete_stream_version_override(&track_key);
+                                let _ = db.invalidate_stream_match(&track_key);
+                            }
+                            crate::streams::downloader::invalidate_cached_stream_file_in_dir(
+                                &worker_cache_dir,
+                                &track,
+                            );
+
+                            match crate::streams::downloader::cache_stream_track_with_resolution_in_dir(
+                                &worker_cache_dir,
+                                db_path.as_deref(),
+                                &track,
+                            ) {
+                                Ok(resolved) => {
+                                    emit_event(
+                                        &tx,
+                                        &rc,
+                                        StreamEvent::VersionInfoUpdated {
+                                            track_key,
+                                            active_source_id: resolved.source_id,
+                                            is_override: false,
+                                            candidates: resolved.ranked_candidates,
+                                        },
+                                    );
+                                    emit_event(
+                                        &tx,
+                                        &rc,
+                                        StreamEvent::StreamPlaybackReady {
+                                            req_id,
+                                            spotify_id: resolved.spotify_id,
+                                            cache_path: resolved.cache_path,
+                                            track,
+                                        },
+                                    );
+                                }
+                                Err(err) => {
+                                    emit_event(
+                                        &tx,
+                                        &rc,
+                                        StreamEvent::StreamPlaybackFailed {
+                                            req_id,
+                                            spotify_id,
+                                            message: err,
+                                        },
+                                    );
+                                }
+                            }
+                        });
                 }
                 StreamCommand::PrefetchNextTrack(next_track) => {
                     if let Ok(db) = open_db_in_data_dir(data_dir.as_deref()) {
@@ -3494,6 +3924,7 @@ mod tests {
             stream_queue: Vec::new(),
             stream_queue_index: None,
             alternatives: HashMap::new(),
+            version_cache: VersionCandidateCache::default(),
             download_jobs: Vec::new(),
             selected_download_format: DownloadFormat::default(),
             active_resolutions: Arc::new(Mutex::new(HashSet::new())),

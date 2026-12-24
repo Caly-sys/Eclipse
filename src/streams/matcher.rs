@@ -533,128 +533,10 @@ pub fn save_imported_playlist(
     })
 }
 
-const YOUTUBE_UNWANTED_KEYWORDS: &[&str] = &[
-    "live",
-    "cover",
-    "karaoke",
-    "nightcore",
-    "sped up",
-    "speed up",
-    "slowed",
-    "reverb",
-    "8d",
-    "instrumental",
-    "remix",
-    "1 hour",
-    "10 hours",
-    "loop",
-    "reaction",
-];
-
-/// Checks whether `keyword` appears in `haystack_lower` at alphanumeric word boundaries.
-fn contains_keyword_word_boundary(haystack_lower: &str, keyword: &str) -> bool {
-    for (idx, _) in haystack_lower.match_indices(keyword) {
-        let before_ok = haystack_lower[..idx]
-            .chars()
-            .next_back()
-            .is_none_or(|c| !c.is_alphanumeric());
-        let after_ok = haystack_lower[idx + keyword.len()..]
-            .chars()
-            .next()
-            .is_none_or(|c| !c.is_alphanumeric());
-        if before_ok && after_ok {
-            return true;
-        }
-    }
-    false
-}
-
-/// Scores a YouTube search candidate against a source `StreamTrack` for audio-first matching.
+/// Scores a YouTube search candidate against a source `StreamTrack` for studio-first matching.
 pub fn score_youtube_candidate(source: &StreamTrack, candidate: &YouTubeAlternativeMatch) -> f64 {
-    let s_title = normalize_string(&source.title);
-    let s_artist = normalize_string(&source.artist);
-    let s_primary = primary_artist(&source.artist);
-
-    let c_title = normalize_string(&candidate.title);
-    let c_channel = normalize_string(&candidate.channel_title);
-
-    let mut score = 0.0;
-
-    // 1. Base title match (+60 exact / +35 containment / token overlap)
-    if !s_title.is_empty() && !c_title.is_empty() {
-        if s_title == c_title {
-            score += 60.0;
-        } else if c_title.contains(&s_title) || s_title.contains(&c_title) {
-            score += 35.0;
-        } else {
-            let s_tokens: Vec<&str> = s_title.split_whitespace().collect();
-            let c_tokens: Vec<&str> = c_title.split_whitespace().collect();
-            if !s_tokens.is_empty() && !c_tokens.is_empty() {
-                let overlap = s_tokens.iter().filter(|t| c_tokens.contains(t)).count();
-                if overlap > 0 {
-                    score += (overlap as f64 / s_tokens.len() as f64) * 30.0;
-                }
-            }
-        }
-    }
-
-    // 2. Artist match (+35 if artist appears in channel or title)
-    let artist_matches = (!s_artist.is_empty()
-        && (c_channel.contains(&s_artist) || c_title.contains(&s_artist)))
-        || (!s_primary.is_empty()
-            && (c_channel.contains(&s_primary) || c_title.contains(&s_primary)))
-        || (s_primary.chars().count() >= 3
-            && (c_channel.replace(' ', "").contains(&s_primary.replace(' ', ""))
-                || c_title.replace(' ', "").contains(&s_primary.replace(' ', ""))));
-    if artist_matches {
-        score += 35.0;
-    }
-
-    // 3. Duration closeness when both durations are known
-    if source.duration_secs > 0.0 && candidate.duration_secs > 0.0 {
-        let delta = (source.duration_secs - candidate.duration_secs).abs();
-        if delta <= 5.0 {
-            score += 45.0 - delta * 4.0;
-        } else if delta <= 15.0 {
-            score += 10.0 - (delta - 5.0) * 2.0;
-        } else {
-            score += -60.0 - (delta - 15.0).min(120.0) * 1.5;
-        }
-    }
-
-    // 4. Channel & audio hygiene
-    let cand_channel_lower = candidate.channel_title.trim().to_lowercase();
-    let cand_title_lower = candidate.title.to_lowercase();
-    if cand_channel_lower.ends_with(" - topic") {
-        score += 35.0;
-    }
-    if cand_title_lower.contains("official audio") {
-        score += 18.0;
-    }
-    if cand_channel_lower.contains("vevo")
-        || (!s_artist.is_empty() && c_channel == s_artist)
-        || (!s_primary.is_empty() && c_channel == s_primary)
-    {
-        score += 15.0;
-    }
-    if cand_title_lower.contains("official music video")
-        || cand_title_lower.contains("official video")
-        || cand_title_lower.contains("(mv)")
-    {
-        score -= 8.0;
-    }
-
-    // 5. Unwanted keyword penalty unless explicitly present in source title
-    let src_title_lower = source.title.to_lowercase();
-    let cand_combined_lower = format!("{cand_title_lower} {cand_channel_lower}");
-    if YOUTUBE_UNWANTED_KEYWORDS.iter().any(|kw| {
-        contains_keyword_word_boundary(&cand_combined_lower, kw)
-            && !contains_keyword_word_boundary(&src_title_lower, kw)
-    }) {
-        score -= 55.0;
-    }
-
-    score
+    let target = crate::streams::version::VersionTarget::from_stream_track(source);
+    crate::streams::version::score_version_candidate(&target, candidate, 0).score
 }
 
 /// Selects the highest-scoring YouTube candidate for a source `StreamTrack`.
@@ -662,15 +544,11 @@ pub fn select_best_youtube_candidate<'a>(
     source: &StreamTrack,
     candidates: &'a [YouTubeAlternativeMatch],
 ) -> Option<&'a YouTubeAlternativeMatch> {
-    let mut best: Option<(&'a YouTubeAlternativeMatch, f64)> = None;
-    for cand in candidates {
-        let score = score_youtube_candidate(source, cand);
-        match best {
-            Some((_, best_score)) if best_score >= score => {}
-            _ => best = Some((cand, score)),
-        }
-    }
-    best.map(|(cand, _)| cand)
+    let target = crate::streams::version::VersionTarget::from_stream_track(source);
+    let ranked = crate::streams::version::rank_version_candidates(&target, candidates);
+    ranked
+        .first()
+        .and_then(|best| candidates.get(best.candidate_index))
 }
 
 #[cfg(test)]
