@@ -18,9 +18,55 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
+
+static GLOBAL_YTDLP_COOKIES_PATH: OnceLock<RwLock<Option<String>>> = OnceLock::new();
+static WARNED_MISSING_COOKIES_PATH: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+/// Update the active optional `cookies.txt` path used by `yt-dlp` helpers (download & stream cache).
+pub fn set_global_ytdlp_cookies_path(path: Option<String>) {
+    let normalized = path
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty());
+    let lock = GLOBAL_YTDLP_COOKIES_PATH.get_or_init(|| RwLock::new(None));
+    match lock.write() {
+        Ok(mut guard) => *guard = normalized,
+        Err(poisoned) => *poisoned.into_inner() = normalized,
+    }
+}
+
+/// Read the active optional `cookies.txt` path (poison-safe).
+pub fn get_global_ytdlp_cookies_path() -> Option<String> {
+    let lock = GLOBAL_YTDLP_COOKIES_PATH.get_or_init(|| RwLock::new(None));
+    match lock.read() {
+        Ok(guard) => guard.clone(),
+        Err(poisoned) => poisoned.into_inner().clone(),
+    }
+}
+
+/// Resolve an optional configured cookies.txt path to an existing file on disk.
+/// Never reads or logs file contents; warns once per missing path.
+pub fn resolve_ytdlp_cookies_file(configured: Option<&str>) -> Option<PathBuf> {
+    let trimmed = configured.map(str::trim).filter(|s| !s.is_empty())?;
+    let path = PathBuf::from(trimmed);
+    if path.is_file() {
+        return Some(path);
+    }
+    let warn_lock = WARNED_MISSING_COOKIES_PATH.get_or_init(|| Mutex::new(None));
+    let mut last_warned = match warn_lock.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    if last_warned.as_deref() != Some(trimmed) {
+        eprintln!(
+            "[WARN] Configured yt-dlp cookies file does not exist (skipping --cookies): {trimmed}"
+        );
+        *last_warned = Some(trimmed.to_string());
+    }
+    None
+}
 
 /// Helper to normalize text for title/artist comparison while preserving version tags
 /// (e.g. `(Slowed Down)`, `(English Version)`, `Remix`, `Live`, `Instrumental`).
@@ -515,16 +561,18 @@ pub fn search_youtube_candidates_keyless(
     // 1. Try yt-dlp multi-candidate JSON search if installed
     if let Some(yt_dlp) = find_yt_dlp() {
         let search_arg = format!("ytsearch{limit}:{trimmed}");
-        let output = silent_command(yt_dlp)
-            .env("PYTHONUTF8", "1")
-            .args([
-                "--flat-playlist",
-                "--dump-json",
-                "--no-warnings",
-                "--no-playlist",
-                &search_arg,
-            ])
-            .output();
+        let cookies_file = resolve_ytdlp_cookies_file(get_global_ytdlp_cookies_path().as_deref());
+        let mut cmd = silent_command(yt_dlp);
+        cmd.env("PYTHONUTF8", "1").args([
+            "--flat-playlist",
+            "--dump-json",
+            "--no-warnings",
+            "--no-playlist",
+        ]);
+        if let Some(ref cookies) = cookies_file {
+            cmd.arg("--cookies").arg(cookies);
+        }
+        let output = cmd.arg(&search_arg).output();
 
         if let Ok(out) = output {
             if out.status.success() {
@@ -1480,14 +1528,47 @@ fn truncate_utf8_chars(s: &str, max_chars: usize) -> String {
     out
 }
 
-/// Extract a concise, human-readable error line from `yt-dlp` `stderr`.
-///
-/// - Strips ANSI escape codes.
-/// - Prefers the last non-empty line starting with `ERROR:` (trimming the prefix).
-/// - Falls back to the last non-empty line of `stderr`.
-/// - Falls back to `yt-dlp exited with status <code>` only when `stderr` is empty.
-/// - Truncates cleanly on a UTF-8 char boundary (`<= 140` chars).
-pub fn extract_ytdlp_error(stderr: &str, code: Option<i32>) -> String {
+/// Actionable inline card summary shown when YouTube flags a download with a bot check.
+pub const YOUTUBE_BOT_CHECK_SUMMARY: &str =
+    "YouTube bot check — pause VPN/WARP, wait, or set cookies.txt in Settings.";
+
+/// Inline note assigned to remaining Retry Failed queue items when a bot check pauses the batch.
+pub const RETRY_PAUSED_BOT_CHECK_MSG: &str =
+    "Retry paused — YouTube bot check detected. Pause VPN/WARP, wait, or set cookies.txt in Settings.";
+
+/// Structured `yt-dlp` error preserving both a concise inline summary and the full untruncated `ERROR:` line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct YtdlpError {
+    pub inline: String,
+    pub full: String,
+    pub is_bot_check: bool,
+}
+
+impl YtdlpError {
+    fn plain(msg: impl Into<String>) -> Self {
+        let full = msg.into();
+        let is_bot_check = is_youtube_bot_check(&full);
+        let inline = if is_bot_check {
+            YOUTUBE_BOT_CHECK_SUMMARY.to_string()
+        } else {
+            truncate_utf8_chars(&full, MAX_YTDLP_INLINE_ERROR_CHARS)
+        };
+        Self {
+            inline,
+            full,
+            is_bot_check,
+        }
+    }
+}
+
+/// Case-insensitive detection for YouTube bot checks matching both straight `'` and curly `’` apostrophes.
+pub fn is_youtube_bot_check(text: &str) -> bool {
+    let normalized = text.replace(['\u{2019}', '\u{2018}'], "'").to_ascii_lowercase();
+    normalized.contains("sign in to confirm you")
+}
+
+/// Extract both a concise inline error summary and the full untruncated ANSI-stripped `ERROR:` line from `yt-dlp` `stderr`.
+pub fn extract_ytdlp_error_details(stderr: &str, code: Option<i32>) -> YtdlpError {
     let cleaned = strip_ansi_codes(stderr);
     let lines: Vec<&str> = cleaned
         .lines()
@@ -1495,7 +1576,7 @@ pub fn extract_ytdlp_error(stderr: &str, code: Option<i32>) -> String {
         .filter(|l| !l.is_empty())
         .collect();
 
-    let chosen = lines
+    let full = lines
         .iter()
         .rev()
         .find_map(|line| {
@@ -1511,7 +1592,30 @@ pub fn extract_ytdlp_error(stderr: &str, code: Option<i32>) -> String {
             None => "yt-dlp exited with non-zero status".to_string(),
         });
 
-    truncate_utf8_chars(&chosen, MAX_YTDLP_INLINE_ERROR_CHARS)
+    let is_bot_check = is_youtube_bot_check(&full) || is_youtube_bot_check(&cleaned);
+    let inline = if is_bot_check {
+        YOUTUBE_BOT_CHECK_SUMMARY.to_string()
+    } else {
+        truncate_utf8_chars(&full, MAX_YTDLP_INLINE_ERROR_CHARS)
+    };
+
+    YtdlpError {
+        inline,
+        full,
+        is_bot_check,
+    }
+}
+
+/// Extract a concise, human-readable error line from `yt-dlp` `stderr`.
+///
+/// - Strips ANSI escape codes.
+/// - Prefers the last non-empty line starting with `ERROR:` (trimming the prefix).
+/// - Detects YouTube bot checks (`sign in to confirm you...`, straight or curly apostrophe).
+/// - Falls back to the last non-empty line of `stderr`.
+/// - Falls back to `yt-dlp exited with status <code>` only when `stderr` is empty.
+/// - Truncates non-bot-check inline errors cleanly on a UTF-8 char boundary (`<= 140` chars).
+pub fn extract_ytdlp_error(stderr: &str, code: Option<i32>) -> String {
+    extract_ytdlp_error_details(stderr, code).inline
 }
 
 /// Validate a YouTube video ID before passing it to `yt-dlp` (standard 11-char `[A-Za-z0-9_-]`).
@@ -1531,12 +1635,14 @@ pub fn validate_youtube_video_id(video_id: &str) -> Result<&str, String> {
 }
 
 /// Build the direct `yt-dlp` argument vector for audio extraction.
+/// Includes `--cookies <path>` only when `cookies_path` points to an existing file on disk.
 pub fn build_ytdlp_download_args(
     video_url: &str,
     out_template: &str,
     format: DownloadFormat,
+    cookies_path: Option<&Path>,
 ) -> Vec<String> {
-    let mut args = Vec::with_capacity(14);
+    let mut args = Vec::with_capacity(18);
     if matches!(format, DownloadFormat::M4a) {
         // Prefer native m4a when available, falling back to bestaudio + ffmpeg conversion to m4a.
         args.push("-f".to_string());
@@ -1552,9 +1658,15 @@ pub fn build_ytdlp_download_args(
         out_template.to_string(),
         "--no-playlist".to_string(),
         "--no-warnings".to_string(),
-        "--".to_string(),
-        video_url.to_string(),
+        "--sleep-requests".to_string(),
+        "1".to_string(),
     ]);
+    if let Some(cookies) = cookies_path.filter(|p| p.is_file()) {
+        args.push("--cookies".to_string());
+        args.push(cookies.to_string_lossy().to_string());
+    }
+    args.push("--".to_string());
+    args.push(video_url.to_string());
     args
 }
 
@@ -1584,15 +1696,35 @@ pub fn download_audio_with_ytdlp(
     format: DownloadFormat,
     cancel_flag: &AtomicBool,
 ) -> Result<PathBuf, String> {
+    let configured = get_global_ytdlp_cookies_path();
+    download_audio_with_ytdlp_detailed(
+        video_id,
+        target_path,
+        format,
+        configured.as_deref(),
+        cancel_flag,
+    )
+    .map_err(|e| e.inline)
+}
+
+fn download_audio_with_ytdlp_detailed(
+    video_id: &str,
+    target_path: &Path,
+    format: DownloadFormat,
+    configured_cookies: Option<&str>,
+    cancel_flag: &AtomicBool,
+) -> Result<PathBuf, YtdlpError> {
     let yt_dlp = find_yt_dlp().ok_or_else(|| {
-        "yt-dlp is required to download and extract audio streams. Please install yt-dlp.".to_string()
+        YtdlpError::plain(
+            "yt-dlp is required to download and extract audio streams. Please install yt-dlp.",
+        )
     })?;
 
     if cancel_flag.load(Ordering::Relaxed) {
-        return Err("Download cancelled by user".to_string());
+        return Err(YtdlpError::plain("Download cancelled by user"));
     }
 
-    let valid_id = validate_youtube_video_id(video_id)?;
+    let valid_id = validate_youtube_video_id(video_id).map_err(YtdlpError::plain)?;
     let video_url = format!("https://www.youtube.com/watch?v={valid_id}");
     let stem = target_path
         .file_stem()
@@ -1607,7 +1739,13 @@ pub fn download_audio_with_ytdlp(
 
     let ext = format.ext();
     let out_template_str = out_template.to_string_lossy().to_string();
-    let args = build_ytdlp_download_args(&video_url, &out_template_str, format);
+    let cookies_file = resolve_ytdlp_cookies_file(configured_cookies);
+    let args = build_ytdlp_download_args(
+        &video_url,
+        &out_template_str,
+        format,
+        cookies_file.as_deref(),
+    );
 
     let mut child = silent_command(yt_dlp)
         .env("PYTHONUTF8", "1")
@@ -1615,7 +1753,7 @@ pub fn download_audio_with_ytdlp(
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .spawn()
-        .map_err(|e| format!("Failed to launch yt-dlp: {e}"))?;
+        .map_err(|e| YtdlpError::plain(format!("Failed to launch yt-dlp: {e}")))?;
 
     // Drain stderr concurrently on a bounded reader thread so yt-dlp can never deadlock on a full pipe.
     let stderr_handle = child.stderr.take().map(|pipe| {
@@ -1630,7 +1768,7 @@ pub fn download_audio_with_ytdlp(
             if let Some(h) = stderr_handle {
                 let _ = h.join();
             }
-            return Err("Download cancelled by user".to_string());
+            return Err(YtdlpError::plain("Download cancelled by user"));
         }
 
         match child.try_wait() {
@@ -1647,22 +1785,25 @@ pub fn download_audio_with_ytdlp(
                             status.code()
                         );
                     }
-                    let summary = extract_ytdlp_error(&full_stderr, status.code());
+                    let mut details = extract_ytdlp_error_details(&full_stderr, status.code());
                     let lower_full = trimmed_full.to_lowercase();
-                    if lower_full.contains("ffmpeg") || lower_full.contains("ffprobe") {
-                        return Err(truncate_utf8_chars(
+                    if !details.is_bot_check
+                        && (lower_full.contains("ffmpeg") || lower_full.contains("ffprobe"))
+                    {
+                        details.inline = truncate_utf8_chars(
                             &format!(
-                                "ffmpeg missing (winget install Gyan.FFmpeg): {summary}"
+                                "ffmpeg missing (winget install Gyan.FFmpeg): {}",
+                                details.inline
                             ),
                             MAX_YTDLP_INLINE_ERROR_CHARS,
-                        ));
+                        );
                     }
-                    return Err(summary);
+                    return Err(details);
                 }
                 break;
             }
             Ok(None) => {
-                thread::sleep(std::time::Duration::from_millis(250));
+                thread::sleep(Duration::from_millis(250));
             }
             Err(e) => {
                 let _ = child.kill();
@@ -1670,7 +1811,9 @@ pub fn download_audio_with_ytdlp(
                 if let Some(h) = stderr_handle {
                     let _ = h.join();
                 }
-                return Err(format!("Error waiting for yt-dlp process: {e}"));
+                return Err(YtdlpError::plain(format!(
+                    "Error waiting for yt-dlp process: {e}"
+                )));
             }
         }
     }
@@ -1707,24 +1850,48 @@ pub fn download_audio_with_ytdlp(
         return Ok(target_path.to_path_buf());
     }
 
-    Err(format!(
+    Err(YtdlpError::plain(format!(
         "Audio download completed but output file was not found at {:?}",
         target_path
-    ))
+    )))
 }
 
-/// Strict concurrency cap for parallel background downloads.
-pub const MAX_CONCURRENT_DOWNLOADS: usize = 2;
+/// Strict sequential cap for background downloads (at most 1 active `yt-dlp` process at a time).
+pub const MAX_CONCURRENT_DOWNLOADS: usize = 1;
+
+/// Pacing pause between consecutive queued downloads to avoid rapid-burst IP blocks.
+const INTER_DOWNLOAD_DELAY: Duration = Duration::from_millis(1750);
+
+/// Sleep up to `duration` on a background worker thread, exiting immediately on shutdown or cancellation.
+fn sleep_interruptible(duration: Duration, shutdown: &AtomicBool, cancel: &AtomicBool) -> bool {
+    if duration.is_zero() {
+        return !shutdown.load(Ordering::Relaxed) && !cancel.load(Ordering::Relaxed);
+    }
+    let deadline = Instant::now() + duration;
+    loop {
+        if shutdown.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
+            return false;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return true;
+        }
+        let step = (deadline - now).min(Duration::from_millis(50));
+        thread::sleep(step);
+    }
+}
 
 struct DownloadManagerInner {
     pending_queue: VecDeque<String>,
     running_jobs: HashMap<String, u64>,
+    retry_batch_jobs: HashSet<String>,
     next_gen: u64,
     jobs: HashMap<String, DownloadJob>,
     cancellations: HashMap<String, Arc<AtomicBool>>,
     data_dir: Option<PathBuf>,
     music_folders: Vec<String>,
     write_genre_tags: bool,
+    ytdlp_cookies_path: Option<String>,
     shutdown: Arc<AtomicBool>,
     repaint_ctx: Arc<Mutex<Option<egui::Context>>>,
 }
@@ -1734,15 +1901,47 @@ impl DownloadManagerInner {
         Self {
             pending_queue: VecDeque::new(),
             running_jobs: HashMap::new(),
+            retry_batch_jobs: HashSet::new(),
             next_gen: 0,
             jobs: HashMap::new(),
             cancellations: HashMap::new(),
             data_dir,
             music_folders: Vec::new(),
             write_genre_tags: false,
+            ytdlp_cookies_path: None,
             shutdown: Arc::new(AtomicBool::new(false)),
             repaint_ctx: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Stop remaining queued items from an active Retry Failed batch after a YouTube bot check.
+    fn pause_remaining_retry_batch_on_bot_check(
+        &mut self,
+        trigger_detail: Option<&str>,
+    ) -> Vec<DownloadJob> {
+        let mut paused = Vec::new();
+        if self.retry_batch_jobs.is_empty() {
+            return paused;
+        }
+        let retry_ids = std::mem::take(&mut self.retry_batch_jobs);
+        self.pending_queue.retain(|jid| {
+            if !retry_ids.contains(jid) {
+                return true;
+            }
+            if let Some(flag) = self.cancellations.remove(jid) {
+                flag.store(true, Ordering::Relaxed);
+            }
+            if let Some(job) = self.jobs.get_mut(jid) {
+                if job.is_active() {
+                    job.status = DownloadStatus::Failed(RETRY_PAUSED_BOT_CHECK_MSG.to_string());
+                    job.error = Some(RETRY_PAUSED_BOT_CHECK_MSG.to_string());
+                    job.error_detail = trigger_detail.map(str::to_string);
+                    paused.push(job.clone());
+                }
+            }
+            false
+        });
+        paused
     }
 
     /// Extract up to (MAX_CONCURRENT_DOWNLOADS - running_jobs.len()) tasks from the pending queue.
@@ -1871,6 +2070,7 @@ fn db_record_to_job(rec: DownloadJobRecord) -> DownloadJob {
         status,
         created_at_secs: rec.created_at.max(0) as u64,
         error: rec.error_msg,
+        error_detail: None,
     }
 }
 
@@ -1925,6 +2125,7 @@ fn is_current_generation(inner: &Arc<Mutex<DownloadManagerInner>>, job_id: &str,
     lock_inner(inner).running_jobs.get(job_id).copied() == Some(job_gen)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fail_job_if_current(
     inner: &Arc<Mutex<DownloadManagerInner>>,
     tx: &Sender<StreamEvent>,
@@ -1932,30 +2133,61 @@ fn fail_job_if_current(
     job_id: &str,
     job_gen: u64,
     error: String,
+    error_detail: Option<String>,
+    is_bot_check: bool,
     db_status: &str,
 ) {
     guard.completed = true;
-    let (is_current, data_dir, repaint_ctx) = {
+    let (is_current, paused_retry_jobs, data_dir, repaint_ctx) = {
         let mut lock = lock_inner(inner);
         let dir = lock.data_dir.clone();
         let rc = lock.repaint_ctx.clone();
-        let cur = if lock.running_jobs.get(job_id).copied() == Some(job_gen) {
+        let was_retry_batch = lock.retry_batch_jobs.remove(job_id);
+        let (cur, paused) = if lock.running_jobs.get(job_id).copied() == Some(job_gen) {
             if let Some(job) = lock.jobs.get_mut(job_id) {
                 job.status = DownloadStatus::Failed(error.clone());
                 job.error = Some(error.clone());
+                job.error_detail = error_detail.clone();
             }
-            true
+            let paused = if is_bot_check && was_retry_batch {
+                lock.pause_remaining_retry_batch_on_bot_check(error_detail.as_deref())
+            } else {
+                Vec::new()
+            };
+            (true, paused)
         } else {
-            false
+            (false, Vec::new())
         };
-        (cur, dir, rc)
+        (cur, paused, dir, rc)
     };
     if is_current {
         persist_job_status(data_dir.as_deref(), job_id, db_status, None, Some(&error));
         let _ = tx.send(StreamEvent::DownloadFailed {
             job_id: job_id.to_string(),
             error,
+            error_detail,
         });
+        for paused_job in paused_retry_jobs {
+            persist_job_status(
+                data_dir.as_deref(),
+                &paused_job.id,
+                "failed",
+                None,
+                paused_job.error.as_deref(),
+            );
+            let paused_err = paused_job
+                .error
+                .clone()
+                .unwrap_or_else(|| RETRY_PAUSED_BOT_CHECK_MSG.to_string());
+            let paused_detail = paused_job.error_detail.clone();
+            let paused_id = paused_job.id.clone();
+            let _ = tx.send(StreamEvent::DownloadUpdated(paused_job));
+            let _ = tx.send(StreamEvent::DownloadFailed {
+                job_id: paused_id,
+                error: paused_err,
+                error_detail: paused_detail,
+            });
+        }
         wake_ui(&repaint_ctx);
     }
 }
@@ -1981,16 +2213,19 @@ impl Drop for WorkerGuard {
             if is_current_gen {
                 lock.running_jobs.remove(&self.job_id);
                 lock.cancellations.remove(&self.job_id);
+                lock.retry_batch_jobs.remove(&self.job_id);
                 if !self.completed && !is_shutting_down {
                     if let Some(job) = lock.jobs.get_mut(&self.job_id) {
                         if job.is_active() {
                             let err = "Download worker terminated unexpectedly".to_string();
                             job.status = DownloadStatus::Failed(err.clone());
                             job.error = Some(err.clone());
+                            job.error_detail = Some(err.clone());
                             err_out = Some(err.clone());
                             let _ = self.event_tx.send(StreamEvent::DownloadFailed {
                                 job_id: self.job_id.clone(),
-                                error: err,
+                                error: err.clone(),
+                                error_detail: Some(err),
                             });
                         }
                     }
@@ -2018,11 +2253,13 @@ impl Drop for WorkerGuard {
                 flag,
                 self.inner.clone(),
                 self.event_tx.clone(),
+                INTER_DOWNLOAD_DELAY,
             );
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_download_worker(
     job_id: String,
     job_gen: u64,
@@ -2031,6 +2268,7 @@ fn spawn_download_worker(
     cancel_flag: Arc<AtomicBool>,
     inner: Arc<Mutex<DownloadManagerInner>>,
     tx: Sender<StreamEvent>,
+    start_delay: Duration,
 ) {
     thread::Builder::new()
         .name(format!("downloader-{job_id}"))
@@ -2043,16 +2281,50 @@ fn spawn_download_worker(
                 completed: false,
             };
 
-            let (data_dir, music_folders, write_genre_tags, shutdown_flag, repaint_ctx) = {
+            let (
+                data_dir,
+                music_folders,
+                write_genre_tags,
+                ytdlp_cookies_path,
+                shutdown_flag,
+                repaint_ctx,
+            ) = {
                 let lock = lock_inner(&inner);
                 (
                     lock.data_dir.clone(),
                     lock.music_folders.clone(),
                     lock.write_genre_tags,
+                    lock.ytdlp_cookies_path
+                        .clone()
+                        .or_else(get_global_ytdlp_cookies_path),
                     lock.shutdown.clone(),
                     lock.repaint_ctx.clone(),
                 )
             };
+
+            if !start_delay.is_zero()
+                && !sleep_interruptible(start_delay, &shutdown_flag, &cancel_flag)
+            {
+                guard.completed = true;
+                if !shutdown_flag.load(Ordering::Relaxed)
+                    && is_current_generation(&inner, &job_id, job_gen)
+                {
+                    persist_job_status(
+                        data_dir.as_deref(),
+                        &job_id,
+                        "canceled",
+                        None,
+                        Some("Download cancelled"),
+                    );
+                    let _ = tx.send(StreamEvent::DownloadFailed {
+                        job_id,
+                        error: "Download cancelled".to_string(),
+                        error_detail: None,
+                    });
+                    wake_ui(&repaint_ctx);
+                }
+                return;
+            }
 
             let update_job_status = |status: DownloadStatus, persist_downloading: bool| {
                 let updated_job = {
@@ -2093,6 +2365,7 @@ fn spawn_download_worker(
                     let _ = tx.send(StreamEvent::DownloadFailed {
                         job_id,
                         error: "Download cancelled".to_string(),
+                        error_detail: None,
                     });
                     wake_ui(&repaint_ctx);
                 }
@@ -2120,7 +2393,23 @@ fn spawn_download_worker(
             let matched_video = match matched {
                 Ok(m) => m,
                 Err(e) => {
-                    fail_job_if_current(&inner, &tx, &mut guard, &job_id, job_gen, e, "failed");
+                    let is_bot = is_youtube_bot_check(&e);
+                    let inline = if is_bot {
+                        YOUTUBE_BOT_CHECK_SUMMARY.to_string()
+                    } else {
+                        e.clone()
+                    };
+                    fail_job_if_current(
+                        &inner,
+                        &tx,
+                        &mut guard,
+                        &job_id,
+                        job_gen,
+                        inline,
+                        Some(e),
+                        is_bot,
+                        "failed",
+                    );
                     return;
                 }
             };
@@ -2139,6 +2428,7 @@ fn spawn_download_worker(
                     let _ = tx.send(StreamEvent::DownloadFailed {
                         job_id,
                         error: "Download cancelled".to_string(),
+                        error_detail: None,
                     });
                     wake_ui(&repaint_ctx);
                 }
@@ -2160,10 +2450,11 @@ fn spawn_download_worker(
             );
             let target_path = download_dir.join(filename);
 
-            let download_res = download_audio_with_ytdlp(
+            let download_res = download_audio_with_ytdlp_detailed(
                 &matched_video.video_id,
                 &target_path,
                 format,
+                ytdlp_cookies_path.as_deref(),
                 &cancel_flag,
             );
 
@@ -2180,7 +2471,17 @@ fn spawn_download_worker(
                     } else {
                         "failed"
                     };
-                    fail_job_if_current(&inner, &tx, &mut guard, &job_id, job_gen, e, db_status);
+                    fail_job_if_current(
+                        &inner,
+                        &tx,
+                        &mut guard,
+                        &job_id,
+                        job_gen,
+                        e.inline,
+                        Some(e.full),
+                        e.is_bot_check,
+                        db_status,
+                    );
                     return;
                 }
             };
@@ -2202,6 +2503,7 @@ fn spawn_download_worker(
                     let _ = tx.send(StreamEvent::DownloadFailed {
                         job_id,
                         error: "Download cancelled".to_string(),
+                        error_detail: None,
                     });
                     wake_ui(&repaint_ctx);
                 }
@@ -2268,7 +2570,17 @@ fn spawn_download_worker(
             let (local_track_id, sample_rate, bit_depth) = match index_res {
                 Ok(vals) => vals,
                 Err(err) => {
-                    fail_job_if_current(&inner, &tx, &mut guard, &job_id, job_gen, err, "failed");
+                    fail_job_if_current(
+                        &inner,
+                        &tx,
+                        &mut guard,
+                        &job_id,
+                        job_gen,
+                        err.clone(),
+                        Some(err),
+                        false,
+                        "failed",
+                    );
                     return;
                 }
             };
@@ -2281,6 +2593,7 @@ fn spawn_download_worker(
                     lock.jobs.get_mut(&job_id).map(|job| {
                         job.status = DownloadStatus::Completed(final_path.clone());
                         job.error = None;
+                        job.error_detail = None;
                         job.track.set_local_match(local_track_id, final_path.to_string_lossy());
                         job_to_db_record(job, "completed", Some(&final_path), None)
                     })
@@ -2330,6 +2643,14 @@ impl DownloadManager {
         lock_inner(&self.inner).write_genre_tags = enabled;
     }
 
+    pub fn set_ytdlp_cookies_path(&self, path: Option<String>) {
+        let normalized = path
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty());
+        set_global_ytdlp_cookies_path(normalized.clone());
+        lock_inner(&self.inner).ytdlp_cookies_path = normalized;
+    }
+
     pub fn set_repaint_ctx(&self, ctx: egui::Context) {
         let rc = lock_inner(&self.inner).repaint_ctx.clone();
         let mut guard = match rc.lock() {
@@ -2350,6 +2671,7 @@ impl DownloadManager {
         }
         lock.pending_queue.clear();
         lock.running_jobs.clear();
+        lock.retry_batch_jobs.clear();
     }
 
     /// Startup recovery: reset interrupted `'downloading'` rows to `'queued'`, clean partial temps, load up to 200 history items, and resume queued tasks.
@@ -2424,6 +2746,7 @@ impl DownloadManager {
                 flag,
                 self.inner.clone(),
                 self.event_tx.clone(),
+                Duration::ZERO,
             );
         }
     }
@@ -2479,6 +2802,7 @@ impl DownloadManager {
                 flag,
                 self.inner.clone(),
                 self.event_tx.clone(),
+                Duration::ZERO,
             );
         }
         true
@@ -2550,6 +2874,7 @@ impl DownloadManager {
                 flag,
                 self.inner.clone(),
                 self.event_tx.clone(),
+                Duration::ZERO,
             );
         }
 
@@ -2570,11 +2895,13 @@ impl DownloadManager {
                 flag.store(true, Ordering::Relaxed);
             }
             lock.running_jobs.remove(id);
+            lock.retry_batch_jobs.remove(id);
             lock.pending_queue.retain(|jid| jid != id);
             if let Some(job) = lock.jobs.get_mut(id) {
                 if job.is_active() {
                     job.status = DownloadStatus::Failed("Download cancelled".to_string());
                     job.error = Some("Download cancelled".to_string());
+                    job.error_detail = None;
                     event_to_send = Some(job.clone());
                 }
             }
@@ -2595,6 +2922,7 @@ impl DownloadManager {
         let _ = self.event_tx.send(StreamEvent::DownloadFailed {
             job_id: id.to_string(),
             error: "Download cancelled".to_string(),
+            error_detail: None,
         });
         wake_ui(&repaint_ctx);
 
@@ -2607,6 +2935,7 @@ impl DownloadManager {
                 flag,
                 self.inner.clone(),
                 self.event_tx.clone(),
+                Duration::ZERO,
             );
         }
     }
@@ -2621,10 +2950,12 @@ impl DownloadManager {
             }
             lock.running_jobs.clear();
             lock.pending_queue.clear();
+            lock.retry_batch_jobs.clear();
             for job in lock.jobs.values_mut() {
                 if job.is_active() {
                     job.status = DownloadStatus::Failed("Download cancelled".to_string());
                     job.error = Some("Download cancelled".to_string());
+                    job.error_detail = None;
                     cancelled_jobs.push(job.clone());
                 }
             }
@@ -2649,6 +2980,7 @@ impl DownloadManager {
             let _ = self.event_tx.send(StreamEvent::DownloadFailed {
                 job_id: job.id,
                 error: "Download cancelled".to_string(),
+                error_detail: None,
             });
         }
         wake_ui(&repaint_ctx);
@@ -2666,19 +2998,71 @@ impl DownloadManager {
         }
     }
 
-    /// Retry all failed downloads currently recorded.
+    /// Retry all failed downloads currently recorded, tracking them as a retry batch so
+    /// a YouTube bot check immediately pauses the remaining queued retry items.
     pub fn retry_all_failed(&self) {
-        let failed_jobs: Vec<(StreamTrack, DownloadFormat)> = {
-            let lock = lock_inner(&self.inner);
-            lock.jobs
+        let mut events = Vec::new();
+        let mut recs = Vec::new();
+
+        let (data_dir, next_tasks, repaint_ctx) = {
+            let mut lock = lock_inner(&self.inner);
+            let failed_ids: Vec<String> = lock
+                .jobs
                 .values()
                 .filter(|j| j.is_failed())
-                .map(|j| (j.track.clone(), j.format))
-                .collect()
+                .map(|j| j.id.clone())
+                .collect();
+
+            for job_id in failed_ids {
+                if lock.running_jobs.contains_key(&job_id) || lock.pending_queue.contains(&job_id) {
+                    continue;
+                }
+                if let Some(job) = lock.jobs.get_mut(&job_id) {
+                    job.status = DownloadStatus::Queued;
+                    job.error = None;
+                    job.error_detail = None;
+                    recs.push(job_to_db_record(job, "queued", None, None));
+                    events.push(job.clone());
+                } else {
+                    continue;
+                }
+                lock.cancellations
+                    .insert(job_id.clone(), Arc::new(AtomicBool::new(false)));
+                lock.pending_queue.push_back(job_id.clone());
+                lock.retry_batch_jobs.insert(job_id);
+            }
+
+            (
+                lock.data_dir.clone(),
+                lock.pop_next_tasks_to_start(),
+                lock.repaint_ctx.clone(),
+            )
         };
 
-        for (track, format) in failed_jobs {
-            self.start_download(track, format);
+        if !recs.is_empty() {
+            if let Some(db) = open_db_for_persistence(data_dir.as_deref()) {
+                for rec in &recs {
+                    let _ = db.upsert_download_job(rec);
+                }
+            }
+        }
+
+        for ev in events {
+            let _ = self.event_tx.send(StreamEvent::DownloadUpdated(ev));
+        }
+        wake_ui(&repaint_ctx);
+
+        for (jid, jgen, trk, fmt, flag) in next_tasks {
+            spawn_download_worker(
+                jid,
+                jgen,
+                trk,
+                fmt,
+                flag,
+                self.inner.clone(),
+                self.event_tx.clone(),
+                Duration::ZERO,
+            );
         }
     }
 
@@ -2899,7 +3283,7 @@ mod tests {
 
         let mut got_cancelled = false;
         while let Ok(ev) = rx.try_recv() {
-            if let StreamEvent::DownloadFailed { job_id, error } = ev {
+            if let StreamEvent::DownloadFailed { job_id, error, .. } = ev {
                 if job_id == "cancel_job_1" && error.contains("cancelled") {
                     got_cancelled = true;
                     break;
@@ -3037,11 +3421,11 @@ mod tests {
     }
 
     #[test]
-    fn test_bounded_concurrency_scheduler_max_2_and_batch() {
+    fn test_bounded_concurrency_scheduler_sequential_and_batch() {
         let (tx, rx) = std::sync::mpsc::channel();
         let manager = DownloadManager::new(tx);
 
-        assert_eq!(MAX_CONCURRENT_DOWNLOADS, 2);
+        assert_eq!(MAX_CONCURRENT_DOWNLOADS, 1);
 
         let tracks: Vec<StreamTrack> = (1..=5)
             .map(|i| {
@@ -3062,7 +3446,7 @@ mod tests {
         let queued = manager.start_download_batch(tracks, DownloadFormat::M4a);
         assert_eq!(queued, 5);
 
-        // Verify that running workers count does not exceed MAX_CONCURRENT_DOWNLOADS (2)
+        // Verify that running workers count does not exceed MAX_CONCURRENT_DOWNLOADS (1)
         let running = manager.running_count();
         assert!(running <= MAX_CONCURRENT_DOWNLOADS);
 
@@ -3644,26 +4028,42 @@ mod tests {
 
     #[test]
     fn test_extract_ytdlp_error_ansi_prefix_fallback_and_utf8_truncation() {
-        // 1. ANSI-colored output with multiple lines -> prefers last ERROR: line, strips prefix & ANSI
-        let ansi_stderr = concat!(
+        // 1. ANSI-colored output with curly apostrophe bot check -> concise actionable inline, full raw preserved
+        let curly_bot_stderr = concat!(
             "WARNING: [youtube] Falling back to generic extractor\n",
             "\x1b[0;31mERROR:\x1b[0m [youtube] abc12345678: Video unavailable\n",
-            "\x1b[0;31mERROR:\x1b[0m [youtube] abc12345678: Sign in to confirm you\u{2019}re not a bot\n",
+            "\x1b[0;31mERROR:\x1b[0m [youtube] sv1aHo-YQDw: Sign in to confirm you\u{2019}re not a bot. This helps protect our community. Use --cookies-from-browser or --cookies for the authentication.\n",
             "Some trailing hint line\n"
         );
+        let curly_details = extract_ytdlp_error_details(curly_bot_stderr, Some(1));
+        assert!(curly_details.is_bot_check);
+        assert_eq!(curly_details.inline, YOUTUBE_BOT_CHECK_SUMMARY);
+        assert_eq!(extract_ytdlp_error(curly_bot_stderr, Some(1)), YOUTUBE_BOT_CHECK_SUMMARY);
         assert_eq!(
-            extract_ytdlp_error(ansi_stderr, Some(1)),
-            "[youtube] abc12345678: Sign in to confirm you\u{2019}re not a bot"
+            curly_details.full,
+            "[youtube] sv1aHo-YQDw: Sign in to confirm you\u{2019}re not a bot. This helps protect our community. Use --cookies-from-browser or --cookies for the authentication."
+        );
+        assert!(!curly_details.full.ends_with("..."));
+
+        // 2. Straight apostrophe bot check (mixed case)
+        let straight_bot_stderr =
+            "ERROR: [youtube] dQw4w9WgXcQ: SIGN IN TO CONFIRM YOU'RE NOT A BOT. Please try again later.";
+        let straight_details = extract_ytdlp_error_details(straight_bot_stderr, Some(1));
+        assert!(straight_details.is_bot_check);
+        assert_eq!(straight_details.inline, YOUTUBE_BOT_CHECK_SUMMARY);
+        assert_eq!(
+            straight_details.full,
+            "[youtube] dQw4w9WgXcQ: SIGN IN TO CONFIRM YOU'RE NOT A BOT. Please try again later."
         );
 
-        // 2. No ERROR: line -> falls back to last non-empty stderr line
+        // 3. No ERROR: line -> falls back to last non-empty stderr line
         let plain_stderr = "line one\n   \nHTTP Error 403: Forbidden\n\n";
         assert_eq!(
             extract_ytdlp_error(plain_stderr, Some(1)),
             "HTTP Error 403: Forbidden"
         );
 
-        // 3. Empty / whitespace-only stderr -> falls back to status code
+        // 4. Empty / whitespace-only stderr -> falls back to status code
         assert_eq!(
             extract_ytdlp_error("   \n\t\n", Some(1)),
             "yt-dlp exited with status 1"
@@ -3673,18 +4073,20 @@ mod tests {
             "yt-dlp exited with non-zero status"
         );
 
-        // 4. Long multi-byte CJK + curly apostrophe string truncates safely on UTF-8 char boundary
-        let long_cjk = format!(
-            "ERROR: ダウンロード失敗\u{2019}テスト {}",
-            "廻廻奇譚".repeat(50)
-        );
-        let truncated = extract_ytdlp_error(&long_cjk, Some(1));
-        assert!(truncated.chars().count() <= MAX_YTDLP_INLINE_ERROR_CHARS);
-        assert!(truncated.ends_with("..."));
+        // 5. Long multi-byte CJK + curly apostrophe string truncates inline safely on UTF-8 char boundary
+        // while keeping the full raw ERROR: line untruncated for tooltip/copy.
+        let raw_payload = format!("ダウンロード失敗\u{2019}テスト {}", "廻廻奇譚".repeat(50));
+        let long_cjk = format!("ERROR: {raw_payload}");
+        let details = extract_ytdlp_error_details(&long_cjk, Some(1));
+        assert!(!details.is_bot_check);
+        assert!(details.inline.chars().count() <= MAX_YTDLP_INLINE_ERROR_CHARS);
+        assert!(details.inline.ends_with("..."));
+        assert_eq!(details.full, raw_payload);
+        assert!(details.full.chars().count() > MAX_YTDLP_INLINE_ERROR_CHARS);
     }
 
     #[test]
-    fn test_validate_youtube_video_id_and_m4a_args() {
+    fn test_validate_youtube_video_id_m4a_args_and_cookies_gating() {
         assert_eq!(validate_youtube_video_id("-tKVN2mAKRI").unwrap(), "-tKVN2mAKRI");
         assert_eq!(validate_youtube_video_id(" dQw4w9WgXcQ ").unwrap(), "dQw4w9WgXcQ");
         assert!(validate_youtube_video_id("").is_err());
@@ -3692,10 +4094,12 @@ mod tests {
         assert!(validate_youtube_video_id("https://youtu.be/dQw4w9WgXcQ").is_err());
         assert!(validate_youtube_video_id("abc&cmd=123").is_err());
 
+        // Without cookies
         let m4a_args = build_ytdlp_download_args(
             "https://www.youtube.com/watch?v=-tKVN2mAKRI",
             "C:\\Music\\It\u{2019}s.%(ext)s",
             DownloadFormat::M4a,
+            None,
         );
         assert_eq!(
             m4a_args,
@@ -3711,18 +4115,142 @@ mod tests {
                 "C:\\Music\\It\u{2019}s.%(ext)s",
                 "--no-playlist",
                 "--no-warnings",
+                "--sleep-requests",
+                "1",
                 "--",
                 "https://www.youtube.com/watch?v=-tKVN2mAKRI",
             ]
         );
+        assert!(!m4a_args.contains(&"--cookies".to_string()));
 
-        let mp3_args = build_ytdlp_download_args(
+        // Missing cookies file -> omitted
+        let temp_dir = crate::config::TestTempDir::new("ytdlp_cookies_args");
+        let missing_cookies = temp_dir.path().join("does_not_exist_cookies.txt");
+        let args_missing = build_ytdlp_download_args(
             "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
             "C:\\Music\\track.%(ext)s",
             DownloadFormat::Mp3,
+            Some(&missing_cookies),
         );
-        assert!(!mp3_args.contains(&"-f".to_string()));
-        assert!(mp3_args.contains(&"mp3".to_string()));
-        assert_eq!(mp3_args[mp3_args.len() - 2], "--");
+        assert!(!args_missing.contains(&"--cookies".to_string()));
+        assert!(!args_missing.contains(&"-f".to_string()));
+        assert!(args_missing.contains(&"--sleep-requests".to_string()));
+        assert_eq!(args_missing[args_missing.len() - 2], "--");
+
+        // Existing cookies file -> included via --cookies <path>
+        let existing_cookies = temp_dir.path().join("cookies.txt");
+        fs::write(&existing_cookies, "# Netscape HTTP Cookie File\n").expect("write temp cookies");
+        let args_with_cookies = build_ytdlp_download_args(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "C:\\Music\\track.%(ext)s",
+            DownloadFormat::M4a,
+            Some(&existing_cookies),
+        );
+        let cookies_idx = args_with_cookies
+            .iter()
+            .position(|a| a == "--cookies")
+            .expect("--cookies must be passed when file exists");
+        assert_eq!(
+            args_with_cookies[cookies_idx + 1],
+            existing_cookies.to_string_lossy()
+        );
+    }
+
+    #[test]
+    fn test_retry_failed_batch_pauses_remaining_jobs_on_bot_check() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let inner = Arc::new(Mutex::new(DownloadManagerInner::new(None)));
+
+        // Seed 3 jobs belonging to a Retry Failed batch: job_1 running, job_2 & job_3 queued, plus 1 normal queued job
+        {
+            let mut lock = lock_inner(&inner);
+            for i in 1..=3 {
+                let id = format!("retry_{i}");
+                let track = StreamTrack::new(
+                    &id,
+                    format!("Retry Song {i}"),
+                    "Artist",
+                    "Album",
+                    180.0,
+                    None,
+                    format!("spotify:track:{id}"),
+                    "spotify",
+                );
+                let job = DownloadJob::with_format(&id, track, DownloadFormat::M4a);
+                lock.jobs.insert(id.clone(), job);
+                lock.cancellations
+                    .insert(id.clone(), Arc::new(AtomicBool::new(false)));
+                lock.retry_batch_jobs.insert(id.clone());
+                if i == 1 {
+                    lock.running_jobs.insert(id, 1);
+                } else {
+                    lock.pending_queue.push_back(id);
+                }
+            }
+            // Also seed a non-retry queued job to prove only retry-batch items are paused
+            let normal_track = StreamTrack::new(
+                "normal_1",
+                "Normal Song",
+                "Artist",
+                "Album",
+                180.0,
+                None,
+                "spotify:track:normal_1",
+                "spotify",
+            );
+            lock.jobs.insert(
+                "normal_1".to_string(),
+                DownloadJob::with_format("normal_1", normal_track, DownloadFormat::M4a),
+            );
+            lock.pending_queue.push_back("normal_1".to_string());
+        }
+
+        let mut guard = WorkerGuard {
+            inner: inner.clone(),
+            event_tx: tx.clone(),
+            job_id: "retry_1".to_string(),
+            job_gen: 1,
+            completed: false,
+        };
+        let raw_bot_err = "[youtube] sv1aHo-YQDw: Sign in to confirm you\u{2019}re not a bot.";
+        fail_job_if_current(
+            &inner,
+            &tx,
+            &mut guard,
+            "retry_1",
+            1,
+            YOUTUBE_BOT_CHECK_SUMMARY.to_string(),
+            Some(raw_bot_err.to_string()),
+            true,
+            "failed",
+        );
+        // Prevent Drop from spawning a live worker for normal_1 during this unit test
+        {
+            let lock = lock_inner(&inner);
+            lock.shutdown.store(true, Ordering::SeqCst);
+            assert_eq!(lock.pending_queue.len(), 1);
+            assert_eq!(lock.pending_queue.front().map(String::as_str), Some("normal_1"));
+            assert!(lock.retry_batch_jobs.is_empty());
+
+            for paused_id in ["retry_2", "retry_3"] {
+                let job = lock.jobs.get(paused_id).expect("paused retry job present");
+                assert_eq!(
+                    job.status,
+                    DownloadStatus::Failed(RETRY_PAUSED_BOT_CHECK_MSG.to_string())
+                );
+                assert_eq!(job.error_detail.as_deref(), Some(raw_bot_err));
+            }
+        }
+        drop(guard);
+
+        let mut failed_ids = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let StreamEvent::DownloadFailed { job_id, .. } = ev {
+                failed_ids.push(job_id);
+            }
+        }
+        assert!(failed_ids.contains(&"retry_1".to_string()));
+        assert!(failed_ids.contains(&"retry_2".to_string()));
+        assert!(failed_ids.contains(&"retry_3".to_string()));
     }
 }

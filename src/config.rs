@@ -575,6 +575,9 @@ pub struct StreamingSettings {
     pub show_spotify: bool,
     pub enable_streaming: bool,
     pub preferred_download_format: String,
+    /// Optional path to a Netscape-format `cookies.txt` file passed to `yt-dlp --cookies`.
+    #[serde(default)]
+    pub ytdlp_cookies_path: Option<String>,
 }
 
 impl Default for StreamingSettings {
@@ -583,6 +586,7 @@ impl Default for StreamingSettings {
             show_spotify: true,
             enable_streaming: false,
             preferred_download_format: "M4A".to_string(),
+            ytdlp_cookies_path: None,
         }
     }
 }
@@ -2063,11 +2067,24 @@ mod tests {
     fn test_streaming_settings_preferred_download_format() {
         let default_cfg = AppConfig::default();
         assert_eq!(default_cfg.streaming.preferred_download_format, "M4A");
+        assert!(default_cfg.streaming.ytdlp_cookies_path.is_none());
 
         let json = r#"{"show_spotify":true,"show_youtube_music":true,"enable_streaming":false}"#;
         let streaming: StreamingSettings = serde_json::from_str(json).expect("deserialize legacy streaming settings");
         assert!(streaming.show_spotify);
         assert_eq!(streaming.preferred_download_format, "M4A");
+        assert!(streaming.ytdlp_cookies_path.is_none());
+
+        let with_cookies = StreamingSettings {
+            ytdlp_cookies_path: Some("C:\\Users\\demo\\cookies.txt".to_string()),
+            ..StreamingSettings::default()
+        };
+        let encoded = serde_json::to_string(&with_cookies).expect("serialize cookies setting");
+        let decoded: StreamingSettings = serde_json::from_str(&encoded).expect("deserialize cookies setting");
+        assert_eq!(
+            decoded.ytdlp_cookies_path.as_deref(),
+            Some("C:\\Users\\demo\\cookies.txt")
+        );
     }
 
     #[test]

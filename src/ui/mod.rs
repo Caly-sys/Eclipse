@@ -456,6 +456,7 @@ impl EclipseApp {
         stream_controller.set_download_format(fmt);
         stream_controller.set_music_folders(cfg.music_folders.clone());
         stream_controller.set_write_genre_tags(cfg.library.write_genre_tags_to_files);
+        stream_controller.set_ytdlp_cookies_path(cfg.streaming.ytdlp_cookies_path.clone());
 
         let music_roots: Vec<std::path::PathBuf> = cfg.music_folders.iter().map(std::path::PathBuf::from).collect();
         let library_watcher = if !cfg.music_folders.is_empty() {
@@ -5289,6 +5290,7 @@ impl App for EclipseApp {
                                     let old_spectrum = self.cfg.appearance.show_spectrum_default;
                                     let old_folders = self.cfg.music_folders.clone();
                                     let old_write_genre = self.cfg.library.write_genre_tags_to_files;
+                                    let old_cookies_path = self.cfg.streaming.ytdlp_cookies_path.clone();
                                     let old_term_colors = self.cfg.appearance.terminal_colors.clone();
                                     let old_lyric_colors = self.cfg.lyrics.lyrics_colors.clone();
                                     let old_global_offset = self.cfg.lyrics.global_lyrics_offset_ms;
@@ -5338,6 +5340,11 @@ impl App for EclipseApp {
                                     if self.cfg.library.write_genre_tags_to_files != old_write_genre {
                                         self.stream_controller
                                             .set_write_genre_tags(self.cfg.library.write_genre_tags_to_files);
+                                    }
+                                    if self.cfg.streaming.ytdlp_cookies_path != old_cookies_path {
+                                        self.stream_controller.set_ytdlp_cookies_path(
+                                            self.cfg.streaming.ytdlp_cookies_path.clone(),
+                                        );
                                     }
                                     if self.cfg.audio != old_audio {
                                         self.player.apply_audio_settings(&self.cfg.audio);

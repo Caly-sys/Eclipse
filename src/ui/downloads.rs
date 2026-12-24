@@ -489,6 +489,12 @@ fn render_history_tab(
                             } else {
                                 err.as_str()
                             };
+                            let full_err = job
+                                .error_detail
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(err_msg);
 
                             let err_w = (ui.available_width() - 78.0).max(60.0);
                             ui.allocate_ui_with_layout(
@@ -496,22 +502,35 @@ fn render_history_tab(
                                 Layout::left_to_right(egui::Align::Center),
                                 |ui| {
                                     ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
-                                    let resp = ui
-                                        .add(
-                                            egui::Label::new(
-                                                RichText::new(err_msg)
-                                                    .size(11.0)
-                                                    .color(Color32::from_rgb(248, 113, 113)),
-                                            )
-                                            .truncate()
-                                            .sense(egui::Sense::click()),
-                                        )
-                                        .on_hover_text(format!("{err_msg}\n(Click to copy)"));
+                                    // Paint truncated error directly instead of egui::Label::truncate(),
+                                    // which unconditionally attaches its own elided-text hover tooltip in egui 0.29.
+                                    let text_color = Color32::from_rgb(248, 113, 113);
+                                    let mut layout_job = egui::text::LayoutJob::single_section(
+                                        err_msg.to_string(),
+                                        egui::TextFormat::simple(
+                                            egui::FontId::proportional(11.0),
+                                            text_color,
+                                        ),
+                                    );
+                                    layout_job.wrap =
+                                        egui::text::TextWrapping::truncate_at_width(err_w);
+                                    let galley = ui.fonts(|f| f.layout_job(layout_job));
+                                    let (rect, resp) = ui
+                                        .allocate_exact_size(vec2(err_w, 18.0), egui::Sense::click());
+                                    if ui.is_rect_visible(rect) {
+                                        let text_pos = egui::pos2(
+                                            rect.min.x,
+                                            rect.center().y - galley.size().y * 0.5,
+                                        );
+                                        ui.painter().galley(text_pos, galley, text_color);
+                                    }
+                                    let resp =
+                                        resp.on_hover_text(format!("{full_err}\n(Click to copy)"));
                                     if resp.hovered() {
                                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                                     }
                                     if resp.clicked() {
-                                        ui.ctx().copy_text(err_msg.to_string());
+                                        ui.ctx().copy_text(full_err.to_string());
                                     }
                                 },
                             );
@@ -763,5 +782,38 @@ mod tests {
                 clipped.clip_rect
             );
         }
+    }
+
+    #[test]
+    fn test_failed_download_card_renders_bot_check_summary_and_full_detail() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(520.0, 620.0));
+        let mut controller = StreamController::default();
+        let mut job = DownloadJob::new("failed_bot_1", sample_track("t_bot", "Bot Checked Song"));
+        job.status = DownloadStatus::Failed(
+            crate::streams::downloader::YOUTUBE_BOT_CHECK_SUMMARY.to_string(),
+        );
+        job.error = Some(crate::streams::downloader::YOUTUBE_BOT_CHECK_SUMMARY.to_string());
+        job.error_detail = Some(
+            "[youtube] sv1aHo-YQDw: Sign in to confirm you\u{2019}re not a bot. Use --cookies for authentication.".to_string(),
+        );
+        controller.download_jobs.push(job);
+
+        let cfg = AppConfig::default();
+        let mut player = PlayerController::new(&cfg);
+        let theme = Theme::from_name("Eclipse", None);
+
+        let full_output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_history_tab(ui, &mut controller, &mut player, &theme, 400.0);
+                });
+            },
+        );
+        assert!(!full_output.shapes.is_empty());
     }
 }

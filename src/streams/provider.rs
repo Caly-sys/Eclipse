@@ -263,6 +263,9 @@ pub struct DownloadJob {
     pub status: DownloadStatus,
     pub created_at_secs: u64,
     pub error: Option<String>,
+    /// Full, untruncated error line for hover tooltip and clipboard copy.
+    #[serde(default)]
+    pub error_detail: Option<String>,
 }
 
 impl DownloadJob {
@@ -282,6 +285,7 @@ impl DownloadJob {
             status: DownloadStatus::Queued,
             created_at_secs: now,
             error: None,
+            error_detail: None,
         }
     }
 

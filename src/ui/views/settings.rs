@@ -10,6 +10,9 @@ use egui::{
 struct StreamingTabCache {
     stream_tracks_count: usize,
     cache_size_bytes: u64,
+    cookies_checked_path: Option<String>,
+    configured_cookies_exists: bool,
+    default_cookies_exists: bool,
     needs_refresh: bool,
 }
 
@@ -18,6 +21,9 @@ impl Default for StreamingTabCache {
         Self {
             stream_tracks_count: 0,
             cache_size_bytes: 0,
+            cookies_checked_path: None,
+            configured_cookies_exists: false,
+            default_cookies_exists: false,
             needs_refresh: true,
         }
     }
@@ -1795,12 +1801,32 @@ fn render_streaming_tab(
         .data(|d| d.get_temp(cache_state_id))
         .unwrap_or_default();
 
+    let default_cookies_path = crate::config::app_data_dir().join("cookies.txt");
+
     if tab_cache.needs_refresh {
         tab_cache.stream_tracks_count = db
             .and_then(|d| d.get_stream_tracks_count().ok())
             .unwrap_or(0);
         tab_cache.cache_size_bytes = crate::streams::downloader::get_stream_cache_size();
+        tab_cache.default_cookies_exists = default_cookies_path.is_file();
+        tab_cache.cookies_checked_path = cfg.streaming.ytdlp_cookies_path.clone();
+        tab_cache.configured_cookies_exists = cfg
+            .streaming
+            .ytdlp_cookies_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .is_some_and(|p| std::path::Path::new(p).is_file());
         tab_cache.needs_refresh = false;
+    } else if tab_cache.cookies_checked_path != cfg.streaming.ytdlp_cookies_path {
+        tab_cache.cookies_checked_path = cfg.streaming.ytdlp_cookies_path.clone();
+        tab_cache.configured_cookies_exists = cfg
+            .streaming
+            .ytdlp_cookies_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .is_some_and(|p| std::path::Path::new(p).is_file());
     }
 
     let stream_tracks_count = tab_cache.stream_tracks_count;
@@ -1828,6 +1854,108 @@ fn render_streaming_tab(
         "Display Explore & Spotify integration shortcut in the left navigation sidebar.",
         |ui| {
             pill_toggle_switch(ui, &mut cfg.streaming.show_spotify, theme);
+        },
+    );
+
+    section_header(ui, "DOWNLOADS", theme);
+
+    let configured_cookies = cfg
+        .streaming
+        .ytdlp_cookies_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(str::to_string);
+    let has_cookies_path = configured_cookies.is_some();
+    let palette = theme.bento_palette();
+
+    setting_row_card(
+        ui,
+        theme,
+        "Cookies file (cookies.txt)",
+        "Optional — only needed for YouTube bot checks. Keep outside any Git repo.",
+        |ui| {
+            ui.with_layout(Layout::top_down(egui::Align::RIGHT), |ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+
+                // Status pill + path display
+                ui.horizontal(|ui| {
+                    let (status_label, badge_bg, badge_fg) = if !has_cookies_path {
+                        ("Not set", palette.bg_card_hover, palette.text_muted)
+                    } else if tab_cache.configured_cookies_exists {
+                        (
+                            "Active",
+                            Color32::from_rgba_unmultiplied(34, 197, 94, 28),
+                            Color32::from_rgb(74, 222, 128),
+                        )
+                    } else {
+                        (
+                            "Missing",
+                            Color32::from_rgba_unmultiplied(245, 158, 11, 28),
+                            Color32::from_rgb(251, 191, 36),
+                        )
+                    };
+
+                    pill_badge(ui, status_label, badge_bg, badge_fg);
+
+                    let display_path = configured_cookies
+                        .as_deref()
+                        .unwrap_or("Not set");
+                    let path_w = (ui.available_width() - 74.0).clamp(110.0, 240.0);
+                    ui.add_sized(
+                        vec2(path_w, 18.0),
+                        egui::Label::new(
+                            RichText::new(display_path)
+                                .size(11.5)
+                                .color(if has_cookies_path {
+                                    palette.text_secondary
+                                } else {
+                                    palette.text_muted
+                                }),
+                        )
+                        .truncate(),
+                    );
+                });
+
+                // Action buttons
+                ui.horizontal(|ui| {
+                    if !has_cookies_path
+                        && tab_cache.default_cookies_exists
+                        && dark_pill_button(ui, "Use detected file", None).clicked()
+                    {
+                        cfg.streaming.ytdlp_cookies_path =
+                            Some(default_cookies_path.to_string_lossy().to_string());
+                        tab_cache.cookies_checked_path = cfg.streaming.ytdlp_cookies_path.clone();
+                        tab_cache.configured_cookies_exists = default_cookies_path.is_file();
+                    }
+
+                    if dark_pill_button(ui, "Browse", Some(Icon::Folder)).clicked() {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .add_filter("Cookies file", &["txt"])
+                            .pick_file()
+                        {
+                            let path_str = path.to_string_lossy().to_string();
+                            tab_cache.configured_cookies_exists = path.is_file();
+                            cfg.streaming.ytdlp_cookies_path = Some(path_str);
+                            tab_cache.cookies_checked_path =
+                                cfg.streaming.ytdlp_cookies_path.clone();
+                        }
+                    }
+
+                    if ui
+                        .add_enabled_ui(has_cookies_path, |ui| {
+                            dark_pill_button(ui, "Clear", Some(Icon::Close))
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        cfg.streaming.ytdlp_cookies_path = None;
+                        tab_cache.cookies_checked_path = None;
+                        tab_cache.configured_cookies_exists = false;
+                        tab_cache.default_cookies_exists = default_cookies_path.is_file();
+                    }
+                });
+            });
         },
     );
 

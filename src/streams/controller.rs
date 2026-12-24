@@ -88,6 +88,7 @@ pub enum StreamCommand {
     ClearDownloadHistory,
     SetMusicFolders(Vec<String>),
     SetWriteGenreTags(bool),
+    SetYtdlpCookiesPath(Option<String>),
     LoadDeezerGenres,
     LoadDeezerCharts { req_id: u64, genre_id: u64 },
     SearchDeezer { req_id: u64, query: String },
@@ -170,6 +171,7 @@ pub enum StreamEvent {
     DownloadFailed {
         job_id: String,
         error: String,
+        error_detail: Option<String>,
     },
     AlternativesLoaded {
         spotify_id: String,
@@ -1140,6 +1142,12 @@ impl StreamController {
         let _ = self.send(StreamCommand::SetWriteGenreTags(enabled));
     }
 
+    /// Sync optional `yt-dlp` cookies.txt path into the download manager and stream cache helpers.
+    pub fn set_ytdlp_cookies_path(&self, path: Option<String>) {
+        crate::streams::downloader::set_global_ytdlp_cookies_path(path.clone());
+        let _ = self.send(StreamCommand::SetYtdlpCookiesPath(path));
+    }
+
     /// Queue a stream track for background download with an explicit audio format without setting `is_busy`.
     pub fn download_track_with_format(&mut self, track: StreamTrack, format: DownloadFormat) {
         if self
@@ -1250,6 +1258,7 @@ impl StreamController {
         if let Some(job) = self.download_jobs.iter_mut().find(|j| j.id == id) {
             job.status = DownloadStatus::Queued;
             job.error = None;
+            job.error_detail = None;
             let _ = self.send(StreamCommand::RetryDownload(id.to_string()));
         }
     }
@@ -1261,6 +1270,7 @@ impl StreamController {
             if job.is_failed() {
                 job.status = DownloadStatus::Queued;
                 job.error = None;
+                job.error_detail = None;
             }
         }
         let _ = self.send(StreamCommand::RetryAllFailedDownloads);
@@ -1662,10 +1672,15 @@ impl StreamController {
                     }
                 }
                 StreamEvent::StreamTrackAddedToPlaylist { .. } => {}
-                StreamEvent::DownloadFailed { job_id, error } => {
+                StreamEvent::DownloadFailed {
+                    job_id,
+                    error,
+                    error_detail,
+                } => {
                     if let Some(job) = self.download_jobs.iter_mut().find(|j| j.id == *job_id || j.track.id == *job_id) {
                         job.status = DownloadStatus::Failed(error.clone());
                         job.error = Some(error.clone());
+                        job.error_detail = error_detail.clone();
                     }
                 }
                 StreamEvent::AlternativesLoaded {
@@ -3010,6 +3025,9 @@ fn run_stream_worker(
                 }
                 StreamCommand::SetWriteGenreTags(enabled) => {
                     download_manager.set_write_genre_tags(enabled);
+                }
+                StreamCommand::SetYtdlpCookiesPath(path) => {
+                    download_manager.set_ytdlp_cookies_path(path);
                 }
                 StreamCommand::LoadDeezerGenres => {
                     let client = deezer_client.clone();
