@@ -416,8 +416,142 @@ pub fn get_default_download_dir() -> PathBuf {
     get_download_dir_for_folders(&folders)
 }
 
-/// Locate yt-dlp executable on the system PATH or common installation directories.
+fn tool_filename(name: &str) -> String {
+    #[cfg(windows)]
+    {
+        if name.to_ascii_lowercase().ends_with(".exe") {
+            name.to_string()
+        } else {
+            format!("{name}.exe")
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        name.to_string()
+    }
+}
+
+fn user_tools_bin_dir() -> PathBuf {
+    crate::config::app_data_dir().join("bin")
+}
+
+fn exe_tools_bin_dir() -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("bin")))
+}
+
+/// Resolve an external tool binary with deterministic directory injection for testing.
+///
+/// Priority order:
+/// 1. Explicit user-configured path (if present and points to an existing file).
+/// 2. User-writable `%APPDATA%\Eclipse\bin\<name>` (allows non-admin updates).
+/// 3. Bundled `<current_exe_dir>\bin\<name>` (next to installed `eclipse.exe`).
+/// 4. Bare `<name>` (falls back to system `PATH`).
+pub fn resolve_tool_with_dirs(
+    name: &str,
+    configured_path: Option<&Path>,
+    user_bin_dir: Option<&Path>,
+    exe_bin_dir: Option<&Path>,
+) -> PathBuf {
+    if let Some(cfg) = configured_path.filter(|p| p.is_file()) {
+        return cfg.to_path_buf();
+    }
+
+    let filename = tool_filename(name);
+    if let Some(dir) = user_bin_dir {
+        let candidate = dir.join(&filename);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+
+    if let Some(dir) = exe_bin_dir {
+        let candidate = dir.join(&filename);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+
+    PathBuf::from(name)
+}
+
+/// Resolve an external CLI tool (`yt-dlp`, `ffmpeg`, `ffprobe`, etc.) across
+/// user override, `%APPDATA%\Eclipse\bin`, bundled `<exe_dir>\bin`, or bare `PATH`.
+pub fn resolve_tool(name: &str) -> PathBuf {
+    let user_bin = user_tools_bin_dir();
+    let exe_bin = exe_tools_bin_dir();
+    resolve_tool_with_dirs(name, None, Some(&user_bin), exe_bin.as_deref())
+}
+
+/// Extract a concrete parent directory for `yt-dlp --ffmpeg-location` when `ffmpeg`
+/// resolved to an existing file on disk (e.g. `<exe_dir>\bin\ffmpeg.exe`).
+pub fn resolve_ffmpeg_location_from_path(ffmpeg_path: &Path) -> Option<PathBuf> {
+    if !ffmpeg_path.is_file() {
+        return None;
+    }
+    ffmpeg_path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty() && dir.is_dir())
+        .map(Path::to_path_buf)
+}
+
+/// Resolve the directory containing bundled or user-overridden `ffmpeg`, if any.
+pub fn resolve_ffmpeg_location() -> Option<PathBuf> {
+    let resolved = resolve_tool("ffmpeg");
+    resolve_ffmpeg_location_from_path(&resolved)
+}
+
+/// Build a child-process `PATH` value with existing Eclipse tool directories prepended
+/// (user bin first, then bundled exe bin) so `yt-dlp` also discovers bundled `deno.exe`
+/// without mutating the system `PATH`.
+pub fn build_ytdlp_child_path(
+    user_bin_dir: Option<&Path>,
+    exe_bin_dir: Option<&Path>,
+    inherited_path: Option<&std::ffi::OsStr>,
+) -> Option<std::ffi::OsString> {
+    let mut entries: Vec<PathBuf> = Vec::new();
+    for dir in [user_bin_dir, exe_bin_dir].into_iter().flatten() {
+        if dir.is_dir() && !entries.iter().any(|existing| existing == dir) {
+            entries.push(dir.to_path_buf());
+        }
+    }
+    if entries.is_empty() {
+        return None;
+    }
+    if let Some(inherited) = inherited_path {
+        for existing in std::env::split_paths(inherited) {
+            if !existing.as_os_str().is_empty() && !entries.iter().any(|e| e == &existing) {
+                entries.push(existing);
+            }
+        }
+    }
+    std::env::join_paths(entries).ok()
+}
+
+/// Construct a direct `yt-dlp` subprocess with `PYTHONUTF8=1` and Eclipse's local tool
+/// `bin` directories prepended to the child's `PATH`.
+fn configure_ytdlp_command(yt_dlp: &Path) -> std::process::Command {
+    let mut cmd = silent_command(yt_dlp);
+    cmd.env("PYTHONUTF8", "1");
+    let user_bin = user_tools_bin_dir();
+    let exe_bin = exe_tools_bin_dir();
+    let inherited = std::env::var_os("PATH");
+    if let Some(child_path) =
+        build_ytdlp_child_path(Some(&user_bin), exe_bin.as_deref(), inherited.as_deref())
+    {
+        cmd.env("PATH", child_path);
+    }
+    cmd
+}
+
+/// Locate yt-dlp executable via Eclipse's local tool resolution first, then system PATH.
 pub fn find_yt_dlp() -> Option<PathBuf> {
+    let resolved = resolve_tool("yt-dlp");
+    if resolved.is_file() {
+        return Some(resolved);
+    }
+
     // Check PATH via where.exe (Windows) or which (Unix)
     #[cfg(windows)]
     {
@@ -562,8 +696,8 @@ pub fn search_youtube_candidates_keyless(
     if let Some(yt_dlp) = find_yt_dlp() {
         let search_arg = format!("ytsearch{limit}:{trimmed}");
         let cookies_file = resolve_ytdlp_cookies_file(get_global_ytdlp_cookies_path().as_deref());
-        let mut cmd = silent_command(yt_dlp);
-        cmd.env("PYTHONUTF8", "1").args([
+        let mut cmd = configure_ytdlp_command(&yt_dlp);
+        cmd.args([
             "--flat-playlist",
             "--dump-json",
             "--no-warnings",
@@ -1642,7 +1776,19 @@ pub fn build_ytdlp_download_args(
     format: DownloadFormat,
     cookies_path: Option<&Path>,
 ) -> Vec<String> {
-    let mut args = Vec::with_capacity(18);
+    build_ytdlp_download_args_with_ffmpeg(video_url, out_template, format, cookies_path, None)
+}
+
+/// Build the direct `yt-dlp` argument vector for audio extraction, optionally passing
+/// `--ffmpeg-location <dir>` when a concrete local `ffmpeg` directory is resolved.
+pub fn build_ytdlp_download_args_with_ffmpeg(
+    video_url: &str,
+    out_template: &str,
+    format: DownloadFormat,
+    cookies_path: Option<&Path>,
+    ffmpeg_location: Option<&Path>,
+) -> Vec<String> {
+    let mut args = Vec::with_capacity(20);
     if matches!(format, DownloadFormat::M4a) {
         // Prefer native m4a when available, falling back to bestaudio + ffmpeg conversion to m4a.
         args.push("-f".to_string());
@@ -1661,6 +1807,15 @@ pub fn build_ytdlp_download_args(
         "--sleep-requests".to_string(),
         "1".to_string(),
     ]);
+    if let Some(ffmpeg_dir) = ffmpeg_location.filter(|p| p.is_dir()) {
+        if !args
+            .iter()
+            .any(|a| a == "--ffmpeg-location" || a.starts_with("--ffmpeg-location="))
+        {
+            args.push("--ffmpeg-location".to_string());
+            args.push(ffmpeg_dir.to_string_lossy().to_string());
+        }
+    }
     if let Some(cookies) = cookies_path.filter(|p| p.is_file()) {
         args.push("--cookies".to_string());
         args.push(cookies.to_string_lossy().to_string());
@@ -1740,15 +1895,16 @@ fn download_audio_with_ytdlp_detailed(
     let ext = format.ext();
     let out_template_str = out_template.to_string_lossy().to_string();
     let cookies_file = resolve_ytdlp_cookies_file(configured_cookies);
-    let args = build_ytdlp_download_args(
+    let ffmpeg_location = resolve_ffmpeg_location();
+    let args = build_ytdlp_download_args_with_ffmpeg(
         &video_url,
         &out_template_str,
         format,
         cookies_file.as_deref(),
+        ffmpeg_location.as_deref(),
     );
 
-    let mut child = silent_command(yt_dlp)
-        .env("PYTHONUTF8", "1")
+    let mut child = configure_ytdlp_command(&yt_dlp)
         .args(&args)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
@@ -4252,5 +4408,134 @@ mod tests {
         assert!(failed_ids.contains(&"retry_1".to_string()));
         assert!(failed_ids.contains(&"retry_2".to_string()));
         assert!(failed_ids.contains(&"retry_3".to_string()));
+    }
+
+    #[test]
+    fn test_resolve_tool_priority_and_fallback() {
+        let temp_dir = crate::config::TestTempDir::new("resolve_tool_priority");
+        let custom_dir = temp_dir.path().join("custom");
+        let user_bin = temp_dir.path().join("appdata_bin");
+        let exe_bin = temp_dir.path().join("exe_bin");
+        fs::create_dir_all(&custom_dir).expect("create custom dir");
+        fs::create_dir_all(&user_bin).expect("create user bin dir");
+        fs::create_dir_all(&exe_bin).expect("create exe bin dir");
+
+        let tool_file = tool_filename("yt-dlp");
+        let custom_tool = custom_dir.join(&tool_file);
+        let user_tool = user_bin.join(&tool_file);
+        let exe_tool = exe_bin.join(&tool_file);
+
+        // 4. Fallback to bare name when neither user bin nor exe bin has the tool
+        assert_eq!(
+            resolve_tool_with_dirs("yt-dlp", None, Some(&user_bin), Some(&exe_bin)),
+            PathBuf::from("yt-dlp")
+        );
+
+        // 3. Bundled <exe_dir>\bin\ selected when user bin is absent
+        fs::write(&exe_tool, b"bundled").expect("write bundled tool");
+        assert_eq!(
+            resolve_tool_with_dirs("yt-dlp", None, Some(&user_bin), Some(&exe_bin)),
+            exe_tool
+        );
+
+        // 2. %APPDATA%\Eclipse\bin\ overrides <exe_dir>\bin\
+        fs::write(&user_tool, b"user-override").expect("write user tool");
+        assert_eq!(
+            resolve_tool_with_dirs("yt-dlp", None, Some(&user_bin), Some(&exe_bin)),
+            user_tool
+        );
+
+        // 1. Explicit configured path overrides both when present; falls through when missing
+        assert_eq!(
+            resolve_tool_with_dirs(
+                "yt-dlp",
+                Some(&custom_tool),
+                Some(&user_bin),
+                Some(&exe_bin)
+            ),
+            user_tool
+        );
+        fs::write(&custom_tool, b"configured").expect("write configured tool");
+        assert_eq!(
+            resolve_tool_with_dirs(
+                "yt-dlp",
+                Some(&custom_tool),
+                Some(&user_bin),
+                Some(&exe_bin)
+            ),
+            custom_tool
+        );
+    }
+
+    #[test]
+    fn test_ffmpeg_location_passed_when_resolved_locally() {
+        let temp_dir = crate::config::TestTempDir::new("ffmpeg_location_args");
+        let exe_bin = temp_dir.path().join("bin");
+        fs::create_dir_all(&exe_bin).expect("create bin dir");
+
+        // Bare fallback -> no --ffmpeg-location
+        let bare = resolve_tool_with_dirs("ffmpeg", None, None, Some(&exe_bin));
+        assert_eq!(bare, PathBuf::from("ffmpeg"));
+        assert_eq!(resolve_ffmpeg_location_from_path(&bare), None);
+
+        // Local bin\ffmpeg.exe -> passes --ffmpeg-location <bin_dir> before `--`
+        let bundled_ffmpeg = exe_bin.join(tool_filename("ffmpeg"));
+        fs::write(&bundled_ffmpeg, b"ffmpeg").expect("write dummy ffmpeg");
+        let resolved = resolve_tool_with_dirs("ffmpeg", None, None, Some(&exe_bin));
+        assert_eq!(resolved, bundled_ffmpeg);
+
+        let ffmpeg_dir =
+            resolve_ffmpeg_location_from_path(&resolved).expect("ffmpeg parent dir resolved");
+        assert_eq!(ffmpeg_dir, exe_bin);
+
+        let args = build_ytdlp_download_args_with_ffmpeg(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "C:\\Music\\track.%(ext)s",
+            DownloadFormat::M4a,
+            None,
+            Some(&ffmpeg_dir),
+        );
+        let flag_idx = args
+            .iter()
+            .position(|a| a == "--ffmpeg-location")
+            .expect("--ffmpeg-location flag must be present");
+        let sep_idx = args
+            .iter()
+            .position(|a| a == "--")
+            .expect("-- separator must be present");
+        assert!(flag_idx + 1 < sep_idx);
+        assert_eq!(args[flag_idx + 1], exe_bin.to_string_lossy());
+    }
+
+    #[test]
+    fn test_build_ytdlp_child_path_prepends_existing_bin_dirs() {
+        let temp_dir = crate::config::TestTempDir::new("ytdlp_child_path");
+        let user_bin = temp_dir.path().join("user_bin");
+        let exe_bin = temp_dir.path().join("exe_bin");
+        let missing_bin = temp_dir.path().join("missing_bin");
+        let existing_sys = temp_dir.path().join("sys_bin");
+        fs::create_dir_all(&user_bin).expect("create user_bin");
+        fs::create_dir_all(&exe_bin).expect("create exe_bin");
+        fs::create_dir_all(&existing_sys).expect("create sys_bin");
+
+        let inherited = std::env::join_paths([&existing_sys]).expect("join inherited path");
+        let combined = build_ytdlp_child_path(
+            Some(&user_bin),
+            Some(&exe_bin),
+            Some(inherited.as_os_str()),
+        )
+        .expect("combined PATH");
+        let parts: Vec<PathBuf> = std::env::split_paths(&combined).collect();
+        assert_eq!(parts[0], user_bin);
+        assert_eq!(parts[1], exe_bin);
+        assert_eq!(parts[2], existing_sys);
+
+        // Missing directories return None so inherited PATH is untouched
+        assert!(build_ytdlp_child_path(
+            Some(&missing_bin),
+            None,
+            Some(inherited.as_os_str())
+        )
+        .is_none());
     }
 }

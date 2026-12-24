@@ -27,7 +27,8 @@ pub use deezer::{
 pub use downloader::{
     cache_stream_track, get_stream_cache_dir, index_downloaded_track, job_matches_stream_track,
     lookup_track_download_state, normalize_match_title, partition_batch_download_tracks,
-    probe_track_audio_specs, silent_command, BatchDownloadPartition, DownloadJob, DownloadManager,
+    probe_track_audio_specs, resolve_ffmpeg_location, resolve_tool, silent_command,
+    BatchDownloadPartition, DownloadJob, DownloadManager,
     DownloadStatus, IndexedLocalTrack, LibraryDownloadIndex, StreamTrackStatus,
 };
 pub use matcher::*;

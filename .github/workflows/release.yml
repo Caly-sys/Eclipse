@@ -1,0 +1,157 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    name: Build & Publish Windows Release (Velopack + Standalone)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify tag matches Cargo.toml version
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $tagVersion = $tag -replace '^v', ''
+          $cargoToml = Get-Content Cargo.toml -Raw
+          if ($cargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            throw "Could not find package version in Cargo.toml"
+          }
+          $cargoVersion = $Matches[1]
+          if ($tagVersion -ne $cargoVersion) {
+            throw "Tag version '$tagVersion' does not match Cargo.toml version '$cargoVersion'"
+          }
+          "RELEASE_VERSION=$cargoVersion" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Verified release version: $cargoVersion"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run tests
+        run: cargo test
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Setup .NET 8 SDK for Velopack
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Install Velopack CLI (vpk 1.2.161)
+        run: |
+          dotnet tool install -g vpk --version 1.2.161
+          "$env:USERPROFILE\.dotnet\tools" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Fetch bundled yt-dlp and FFmpeg binaries
+        run: |
+          pwsh -NoProfile -ExecutionPolicy Bypass -File ./scripts/fetch-bundled-tools.ps1
+
+      - name: Stage clean publish folder
+        run: |
+          if (Test-Path ./publish) {
+            Remove-Item -Path ./publish -Recurse -Force
+          }
+          New-Item -ItemType Directory -Force -Path ./publish, ./publish/bin, ./releases, ./dist | Out-Null
+          Copy-Item -Path ./target/release/eclipse.exe -Destination ./publish/eclipse.exe -Force
+          Copy-Item -Path ./THIRD_PARTY_LICENSES.txt -Destination ./publish/THIRD_PARTY_LICENSES.txt -Force
+          foreach ($tool in @("yt-dlp.exe", "ffmpeg.exe", "ffprobe.exe")) {
+            $src = Join-Path ./packaging/bin $tool
+            if (-not (Test-Path -LiteralPath $src -PathType Leaf)) {
+              throw "Missing required staged tool: $src"
+            }
+            Copy-Item -LiteralPath $src -Destination (Join-Path ./publish/bin $tool) -Force
+          }
+          foreach ($optional in @("deno.exe", "FFMPEG_LICENSE.txt")) {
+            $src = Join-Path ./packaging/bin $optional
+            if (Test-Path -LiteralPath $src -PathType Leaf) {
+              Copy-Item -LiteralPath $src -Destination (Join-Path ./publish/bin $optional) -Force
+            }
+          }
+
+      - name: Download previous release metadata for delta generation
+        continue-on-error: true
+        run: |
+          vpk download github --repoUrl "https://github.com/${{ github.repository }}" --token "${{ secrets.GITHUB_TOKEN }}" --outputDir ./releases
+
+      - name: Pack Velopack installer and delta packages
+        run: |
+          $ver = $env:RELEASE_VERSION
+          $packArgs = @(
+            "pack",
+            "--packId", "Eclipse",
+            "--packVersion", $ver,
+            "--runtime", "win-x64",
+            "--packDir", "./publish",
+            "--mainExe", "eclipse.exe",
+            "--outputDir", "./releases",
+            "--noPortable"
+          )
+          if (Test-Path ./assets/eclipse.ico) {
+            $packArgs += @("--icon", "./assets/eclipse.ico")
+          }
+          $notesFile = "release_notes_v$ver.md"
+          if (Test-Path $notesFile) {
+            $packArgs += @("--releaseNotes", $notesFile)
+          }
+          & vpk @packArgs
+          if ($LASTEXITCODE -ne 0) {
+            throw "vpk pack failed with exit code $LASTEXITCODE"
+          }
+
+          # Remove prior-version .nupkg files downloaded for delta diffing so only this release's assets are uploaded
+          Get-ChildItem ./releases -Filter "*.nupkg" | Where-Object {
+            $_.Name -notlike "*-$ver-*.nupkg"
+          } | Remove-Item -Force
+
+      - name: Prepare standalone executable and SHA256SUMS.txt
+        run: |
+          $standaloneName = "Eclipse-windows-x86_64-standalone.exe"
+          $standalonePath = "./dist/$standaloneName"
+          Copy-Item -Path ./publish/eclipse.exe -Destination $standalonePath -Force
+          $hash = (Get-FileHash -Path $standalonePath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $manifestContent = "$hash  $standaloneName`n"
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllText((Resolve-Path ./dist).Path + "\SHA256SUMS.txt", $manifestContent, $utf8NoBom)
+          Get-Content ./dist/SHA256SUMS.txt
+
+      - name: Publish GitHub Release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $ver = $env:RELEASE_VERSION
+          $files = @()
+          $files += (Get-ChildItem ./releases -File | Select-Object -ExpandProperty FullName)
+          $files += (Resolve-Path ./dist/Eclipse-windows-x86_64-standalone.exe).Path
+          $files += (Resolve-Path ./dist/SHA256SUMS.txt).Path
+
+          $releaseExists = $false
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            $releaseExists = $true
+          }
+
+          if ($releaseExists) {
+            gh release upload $tag @files --clobber
+          } else {
+            $notesFile = "release_notes_v$ver.md"
+            if (Test-Path $notesFile) {
+              gh release create $tag @files --title "Eclipse $tag" --notes-file $notesFile
+            } else {
+              gh release create $tag @files --title "Eclipse $tag" --generate-notes
+            }
+          }

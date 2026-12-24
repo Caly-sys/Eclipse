@@ -2,7 +2,9 @@
 /releases
 /publish
 /dist
+/packaging/bin
 *.exe
+*.dll
 *.old
 *.pdb
 *.log

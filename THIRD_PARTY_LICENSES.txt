@@ -1,0 +1,28 @@
+Eclipse Third-Party Bundled Tools & Licenses
+============================================
+
+Desktop Eclipse installer builds bundle the following third-party command-line
+tools alongside the application in the `bin\` directory. Each tool remains
+subject to its own upstream license.
+
+1. yt-dlp (`bin\yt-dlp.exe`)
+   - License: The Unlicense (Public Domain)
+   - Upstream repository: https://github.com/yt-dlp/yt-dlp
+   - Binary release: https://github.com/yt-dlp/yt-dlp/releases
+
+2. FFmpeg (`bin\ffmpeg.exe`, `bin\ffprobe.exe`)
+   - License: GNU General Public License v3.0 (GPL-3.0)
+     (matching the Gyan.dev Windows x64 `ffmpeg-release-essentials` build;
+      full license text is included in `bin\FFMPEG_LICENSE.txt` when staged)
+   - Upstream project & source: https://ffmpeg.org
+   - Windows build repository & build scripts:
+     https://www.gyan.dev/ffmpeg/builds/
+     https://github.com/GyanD/codexffmpeg
+
+3. Deno (`bin\deno.exe`, optional - included only when staged with `-IncludeDeno`)
+   - License: MIT License
+   - Upstream project & source: https://deno.com
+   - Upstream repository: https://github.com/denoland/deno
+
+For Rust crate dependencies compiled into `eclipse.exe`, see
+`THIRD_PARTY_LICENSES.md` in the Eclipse source repository.
