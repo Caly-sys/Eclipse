@@ -1342,11 +1342,11 @@ fn render_hero_banner(
     let hero_w = ui.available_width().max(260.0);
     let hero_h = 252.0_f32;
     let rounding = Rounding::same(12.0);
-    let (hero_rect, hero_hover_resp) = ui.allocate_exact_size(vec2(hero_w, hero_h), Sense::hover());
+    let (hero_rect, _hero_hover_resp) = ui.allocate_exact_size(vec2(hero_w, hero_h), Sense::hover());
     let hero_clip = ui.clip_rect().intersect(hero_rect);
 
-    // Gentle 7s carousel rotation outside tests, paused when hovered
-    if cfg!(not(test)) && hero_count > 1 && !hero_hover_resp.hovered() {
+    // Gentle 7s carousel rotation outside tests, paused when pointer is anywhere over the hero card (including its buttons)
+    if cfg!(not(test)) && hero_count > 1 && !ui.rect_contains_pointer(hero_rect) {
         let now = Instant::now();
         let elapsed = state
             .hero_last_advance
@@ -3498,7 +3498,9 @@ fn render_stream_track_list(
         let row_height = 48.0;
         let (row_rect, row_resp) =
             ui.allocate_exact_size(vec2(total_width, row_height), Sense::click());
-        let is_row_hovered = row_resp.hovered();
+        // Use rect_contains_pointer (not row_resp.hovered()) so hover-only child buttons
+        // inside overlay_ui do not steal hover from the row and oscillate/unmount mid-click.
+        let is_row_hovered = ui.rect_contains_pointer(row_rect);
 
         if is_current {
             ui.painter()
@@ -3670,40 +3672,42 @@ fn render_stream_track_list(
             |aui| {
                 aui.spacing_mut().item_spacing = vec2(4.0, 0.0);
 
-                if is_row_hovered || is_plus_open {
-                    let (p_rect, p_resp) =
-                        aui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
-                    plus_btn_rect = Some(p_rect);
-                    if p_resp.hovered() {
-                        aui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                aui.push_id(("explore_track_actions", playlist_ctx, idx, &track.id), |aui| {
+                    if is_row_hovered || is_plus_open {
+                        let (p_rect, p_resp) =
+                            aui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
+                        plus_btn_rect = Some(p_rect);
+                        if p_resp.hovered() {
+                            aui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        let fg = if p_resp.hovered() || is_plus_open {
+                            palette.text_primary
+                        } else {
+                            palette.text_muted
+                        };
+                        paint_icon(
+                            aui.painter(),
+                            Icon::Plus,
+                            Rect::from_center_size(p_rect.center(), vec2(12.0, 12.0)),
+                            fg,
+                        );
+                        if p_resp.on_hover_text("Queue / Add to Playlist").clicked() {
+                            action_clicked = true;
+                            aui.memory_mut(|m| m.toggle_popup(plus_popup_id));
+                        }
                     }
-                    let fg = if p_resp.hovered() || is_plus_open {
-                        palette.text_primary
-                    } else {
-                        palette.text_muted
-                    };
-                    paint_icon(
-                        aui.painter(),
-                        Icon::Plus,
-                        Rect::from_center_size(p_rect.center(), vec2(12.0, 12.0)),
-                        fg,
-                    );
-                    if p_resp.on_hover_text("Queue / Add to Playlist").clicked() {
-                        action_clicked = true;
-                        aui.memory_mut(|m| m.toggle_popup(plus_popup_id));
-                    }
-                }
 
-                if render_track_download_cell(
-                    aui,
-                    track,
-                    &state.download_index,
-                    stream_controller,
-                    palette,
-                    is_row_hovered,
-                ) {
-                    action_clicked = true;
-                }
+                    if render_track_download_cell(
+                        aui,
+                        track,
+                        &state.download_index,
+                        stream_controller,
+                        palette,
+                        is_row_hovered,
+                    ) {
+                        action_clicked = true;
+                    }
+                });
             },
         );
 
@@ -3723,14 +3727,6 @@ fn render_stream_track_list(
                 );
             },
         );
-
-        let hover_text = format!(
-            "{} — {} ({})",
-            track.display_title(),
-            track.display_artist(),
-            track.display_album()
-        );
-        let row_resp = row_resp.on_hover_text(hover_text);
 
         if is_row_hovered && !action_clicked {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -4071,25 +4067,28 @@ fn render_track_download_cell(
         }
         StreamTrackStatus::NotDownloaded => {
             if is_row_hovered {
-                let (btn_rect, btn_resp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
-                let btn_color = if btn_resp.hovered() {
-                    palette.text_primary
-                } else {
-                    palette.text_muted
-                };
-                let icon_r = Rect::from_center_size(btn_rect.center(), vec2(12.0, 12.0));
-                paint_icon(ui.painter(), Icon::Download, icon_r, btn_color);
+                ui.push_id(("track_download_btn", &track.id), |ui| {
+                    let (btn_rect, btn_resp) =
+                        ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
+                    let btn_color = if btn_resp.hovered() {
+                        palette.text_primary
+                    } else {
+                        palette.text_muted
+                    };
+                    let icon_r = Rect::from_center_size(btn_rect.center(), vec2(12.0, 12.0));
+                    paint_icon(ui.painter(), Icon::Download, icon_r, btn_color);
 
-                let current_fmt = stream_controller.selected_download_format.label();
-                let btn_resp = btn_resp.on_hover_text(format!("Download as {current_fmt}"));
+                    let current_fmt = stream_controller.selected_download_format.label();
+                    let btn_resp = btn_resp.on_hover_text(format!("Download as {current_fmt}"));
 
-                if btn_resp.hovered() {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                }
-                if btn_resp.clicked() {
-                    download_clicked = true;
-                    stream_controller.download_track(track.clone());
-                }
+                    if btn_resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if btn_resp.clicked() {
+                        download_clicked = true;
+                        stream_controller.download_track(track.clone());
+                    }
+                });
             }
         }
     }
@@ -4660,7 +4659,9 @@ fn render_imported_track_table(
         let row_height = 48.0;
         let (row_rect, row_resp) =
             ui.allocate_exact_size(vec2(total_width, row_height), Sense::click());
-        let is_row_hovered = row_resp.hovered();
+        // Use rect_contains_pointer (not row_resp.hovered()) so hover-only child buttons
+        // inside overlay_ui do not steal hover from the row and oscillate/unmount mid-click.
+        let is_row_hovered = ui.rect_contains_pointer(row_rect);
 
         if is_current {
             ui.painter()
@@ -4861,7 +4862,7 @@ fn render_imported_track_table(
             },
         );
 
-        if row_resp.hovered() && !download_clicked {
+        if is_row_hovered && !download_clicked {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
 
@@ -5974,5 +5975,152 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(format_album_discog_subtitle(&alb), "2024 · EP");
+    }
+
+    #[test]
+    fn test_explore_row_download_button_stable_hover_and_click_without_cursor_flicker() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, 400.0));
+        let theme = Theme::from_name("Eclipse", None);
+        let palette = theme.bento_palette();
+        let cfg = crate::config::AppConfig::default();
+        let mut player = PlayerController::new(&cfg);
+        let mut ctrl = StreamController::default();
+        let mut state = StreamsViewState::default();
+        let mut art_manager = AlbumArtManager::default();
+
+        let tracks = vec![
+            StreamTrack::new(
+                "dl_hover_1",
+                "Track One",
+                "Artist One",
+                "Album One",
+                195.0,
+                None,
+                "deezer:track:dl_hover_1",
+                "deezer",
+            ),
+            StreamTrack::new(
+                "dl_hover_2",
+                "Track Two",
+                "Artist Two",
+                "Album Two",
+                210.0,
+                None,
+                "deezer:track:dl_hover_2",
+                "deezer",
+            ),
+        ];
+
+        // Frame 0: measure row layout so we can target the exact Download button coordinates on row 0.
+        let mut row0_rect = Rect::NOTHING;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let top_left = ui.cursor().min;
+                    let avail_w = ui.available_width();
+                    render_stream_track_list(
+                        ui,
+                        "deezer:chart:0",
+                        &tracks,
+                        &mut player,
+                        &mut ctrl,
+                        &mut state,
+                        &theme,
+                        &palette,
+                        &mut art_manager,
+                        &[],
+                    );
+                    row0_rect = Rect::from_min_size(top_left, vec2(avail_w, 48.0));
+                });
+            },
+        );
+
+        // In render_stream_track_list:
+        // x_time_end = row_rect.max.x - 6.0, col_time_w = 46.0, actions_rect ends at x_time_end - 46.0.
+        // Right-to-left inside actions_rect: Plus button (24px) then 4px gap then Download button (24px).
+        let dl_btn_pos = pos2(row0_rect.max.x - 6.0 - 46.0 - 24.0 - 4.0 - 12.0, row0_rect.center().y);
+
+        // Hover over the Download button across 4 consecutive frames: cursor must stay PointingHand on EVERY frame (no oscillation).
+        for frame_idx in 0..4 {
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events: vec![egui::Event::PointerMoved(dl_btn_pos)],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_stream_track_list(
+                            ui,
+                            "deezer:chart:0",
+                            &tracks,
+                            &mut player,
+                            &mut ctrl,
+                            &mut state,
+                            &theme,
+                            &palette,
+                            &mut art_manager,
+                            &[],
+                        );
+                    });
+                },
+            );
+            assert_eq!(
+                out.platform_output.cursor_icon,
+                egui::CursorIcon::PointingHand,
+                "cursor flickered off PointingHand on hover frame {frame_idx}"
+            );
+        }
+
+        // Click the Download button (press frame + release frame).
+        for pressed in [true, false] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events: vec![
+                        egui::Event::PointerMoved(dl_btn_pos),
+                        egui::Event::PointerButton {
+                            pos: dl_btn_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_stream_track_list(
+                            ui,
+                            "deezer:chart:0",
+                            &tracks,
+                            &mut player,
+                            &mut ctrl,
+                            &mut state,
+                            &theme,
+                            &palette,
+                            &mut art_manager,
+                            &[],
+                        );
+                    });
+                },
+            );
+        }
+
+        assert_eq!(
+            ctrl.download_jobs.len(),
+            1,
+            "clicking the Explore Download button must enqueue the track"
+        );
+        assert_eq!(ctrl.download_jobs[0].id, "dl_hover_1");
+        assert!(
+            state.selected_track_id.is_none(),
+            "clicking the Download button must not trigger row click playback"
+        );
     }
 }
