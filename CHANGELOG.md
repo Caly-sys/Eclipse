@@ -2,6 +2,17 @@
 
 All notable changes to Eclipse are documented in this file.
 
+## [v1.5.3] - 2026-12-24
+
+### Added
+- **LRCLIB Search Fallback & Manual Lyrics Picker**: Added search-based LRCLIB candidate fallback, deterministic ranking, and an in-app manual candidate picker with viewport-clipped rows.
+- **Studio-Version Scoring & Manual Version Switcher**: Added deterministic studio-version candidate ranking for stream playback/downloads plus a manual version switcher in the UI.
+- **Optional `cookies.txt` Support for `yt-dlp`**: Added an optional `ytdlp_cookies_path` setting (Settings -> Streaming -> Downloads) with `Active` / `Missing` / `Not set` status, `.txt` file picker, Clear, and one-click detected file selection.
+
+### Fixed
+- **Explore Hover Oscillation & Download Button Clicks**: Switched `render_stream_track_list` and `render_imported_track_table` hover detection from `row_resp.hovered()` to `ui.rect_contains_pointer(row_rect)` with stable button IDs so hover-only Download and `+` buttons no longer flicker or unmount mid-click, removed the oversized full-row tooltip covering the track below, and paused Hero Banner rotation while hovering its buttons.
+- **YouTube Bot-Check Handling, Queue Pacing & Download Errors**: Captured `yt-dlp` stderr with ANSI stripping and actionable YouTube bot-check detection (straight and curly apostrophes), serialized background downloads (`MAX_CONCURRENT_DOWNLOADS = 1`) with an interruptible 1.75s inter-download pause and `--sleep-requests 1`, paused remaining **Retry Failed** items on bot checks, hardened M4A fallback args (`bestaudio[ext=m4a]/bestaudio`), and consolidated duplicate hover tooltips on failed download cards into a single click-to-copy tooltip showing the full error line.
+
 ## [v1.5.2] - 2026-12-23
 
 ### Fixed
