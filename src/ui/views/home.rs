@@ -212,7 +212,6 @@ pub fn render_home_with_ascii(
     let palette = theme.bento_palette();
     let ascii_pal = (ascii_style == crate::config::AsciiStyle::Subtle)
         .then(|| crate::ui::ascii::AsciiPalette::from_theme(theme));
-    let ascii_theme_key = ascii_pal.map(|_| crate::ui::ascii::AsciiThemeKey::from_theme(theme));
 
     // 1. Full-Bleed Edge-to-Edge Top Ambient Gradient (Zero Dark Gutters)
     // Painted FIRST on the background layer across the entire width of the center pane.
@@ -286,8 +285,8 @@ pub fn render_home_with_ascii(
                     // =================================================================
                     // 2. ROW 1 — MAIN BENTO GRID (2-COLUMN ASYMMETRIC SPLIT)
                     // =================================================================
-                    let row1_ascii = match (ascii_pal, ascii_theme_key, ascii_cache) {
-                        (Some(ap), Some(tk), Some(cache)) => Some((ap, tk, cache)),
+                    let row1_ascii = match (ascii_pal, ascii_cache) {
+                        (Some(ap), Some(cache)) => Some((ap, cache)),
                         _ => None,
                     };
                     render_row1_bento(
@@ -450,7 +449,6 @@ fn render_row1_bento(
     on_trigger_scan: &mut bool,
     ascii_ctx: Option<(
         crate::ui::ascii::AsciiPalette,
-        crate::ui::ascii::AsciiThemeKey,
         &mut crate::ui::ascii::AsciiCache,
     )>,
 ) {
@@ -547,7 +545,6 @@ fn render_pick_up_card(
     on_trigger_scan: &mut bool,
     ascii_ctx: Option<(
         crate::ui::ascii::AsciiPalette,
-        crate::ui::ascii::AsciiThemeKey,
         &mut crate::ui::ascii::AsciiCache,
     )>,
 ) {
@@ -692,8 +689,8 @@ fn render_pick_up_card(
         ui.add_space(8.0);
         let (line_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 3.0), Sense::hover());
 
-        // Real-FFT ASCII spectrum tucked into the open right half above the progress bar
-        if let (Some((spec_left, spec_top)), Some((ascii_pal, theme_key, cache))) =
+        // Real-FFT dot-matrix spectrum tucked into the open right half above the progress bar
+        if let (Some((spec_left, spec_top)), Some((ascii_pal, cache))) =
             (spec_bounds, ascii_ctx)
         {
             let spec_rect = Rect::from_min_max(
@@ -708,7 +705,6 @@ fn render_pick_up_card(
                     &player.visualizer.band_values,
                     player.engine.is_playing(),
                     &ascii_pal,
-                    theme_key,
                     &mut cache.spectrum,
                     time_sec,
                 );

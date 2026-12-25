@@ -5,8 +5,8 @@
 //!   (dark, light, tinted, flat/OLED, and adaptive cover-art themes).
 //! - White-alpha mask textures uploaded once and GPU-tinted per frame so theme
 //!   switches never re-upload textures.
-//! - Stepped, cached `Arc<egui::Galley>` rendering for the real-FFT ASCII
-//!   spectrum and the bottom player bar erosion seam.
+//! - Pixel-snapped dot-matrix rendering for the real-FFT spectrum and cached
+//!   `Arc<egui::Galley>` rendering for the bottom player bar erosion seam.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,9 +19,6 @@ use egui::{
 
 use crate::config::AsciiStyle;
 use crate::ui::theme::{contrast_text_for, Theme};
-
-/// Strict ASCII ramp for spectrum intensity cells (index 0 = silent, 8 = peak).
-pub const SPECTRUM_RAMP: [char; 9] = [' ', '.', ':', '-', '=', '+', '*', '#', '@'];
 
 /// Strict ASCII glyph set for the sparse stepped seam divider.
 const SEAM_GLYPHS: [char; 6] = ['.', ':', '-', '=', '+', '*'];
@@ -37,10 +34,10 @@ const CORONA_DISC_NORM_RADIUS: f32 = 0.42;
 const FLAT_SEAM_LUM_EPSILON: f32 = 0.03;
 
 /// Minimum perceptual luminance separation between `spectrum_body` and `card_bg`.
-const MIN_SPECTRUM_LUM_DELTA: f32 = 0.28;
+const MIN_SPECTRUM_LUM_DELTA: f32 = 0.24;
 
-/// Repaint interval (ms) for active Home ASCII spectrum updates (~16.6 fps).
-pub const SPECTRUM_STEP_MS: u64 = 60;
+/// Repaint interval (ms) for active Home dot-matrix spectrum updates (~30 fps).
+pub const SPECTRUM_STEP_MS: u64 = 33;
 
 /// Repaint interval (ms) for calm idle seam divider stepping (~8.3 fps).
 pub const SEAM_STEP_MS: u64 = 120;
@@ -244,9 +241,9 @@ impl AsciiPalette {
             reticle,
             dot_grid,
             index_prefix: with_alpha(safe_prefix, 210),
-            spectrum_body: with_alpha(safe_spectrum, 224),
+            spectrum_body: with_alpha(safe_spectrum, 232),
             spectrum_peak: text_primary,
-            spectrum_idle: with_alpha(text_muted, 72), // ~28% alpha
+            spectrum_idle: with_alpha(text_muted, 66), // ~26% alpha
             bracket,
             seam_top,
             seam_bottom,
@@ -315,17 +312,16 @@ pub fn generate_dithered_eclipse_image(size: usize) -> ColorImage {
     }
 }
 
-/// Persistent state for the Home ASCII spectrum grid and its cached `Galley`.
+/// Persistent zero-allocation state for the Home dot-matrix spectrum.
 #[derive(Default)]
 pub struct AsciiSpectrumState {
-    levels: Vec<f32>,
+    smoothed: Vec<f32>,
     peaks: Vec<f32>,
+    peak_hold_ticks: Vec<u8>,
+    raw_scratch: Vec<f32>,
+    spatial_scratch: Vec<f32>,
     last_tick: u64,
-    last_grid: (usize, usize),
-    last_theme_key: AsciiThemeKey,
-    last_playing: bool,
-    settled_idle: bool,
-    cached_galley: Option<Arc<Galley>>,
+    initialized: bool,
 }
 
 /// Cached stepped seam cells & glyph `Galley` for the bottom playback bar seam.
@@ -561,161 +557,254 @@ pub fn paint_corner_brackets(painter: &Painter, rect: Rect, palette: &AsciiPalet
     painter.line_segment([br, pos2(br.x, br.y - arm)], stroke);
 }
 
-/// Paints a real-FFT ASCII spectrum grid strictly inside `rect`.
-/// Never synthesizes fake waves: decays cleanly to a flat `.` idle floor when paused or empty.
-#[allow(clippy::too_many_arguments)]
+#[inline]
+fn sanitize_band(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Resamples real FFT/spectrum `bands` into `cols` smoothed dot-matrix columns with
+/// asymmetric attack/release dynamics and brief peak-hold hang.
+fn update_spectrum_columns(
+    state: &mut AsciiSpectrumState,
+    cols: usize,
+    bands: &[f32],
+    is_playing: bool,
+    tick: u64,
+) {
+    if state.smoothed.len() != cols {
+        state.smoothed.resize(cols, 0.0);
+        state.peaks.resize(cols, 0.0);
+        state.peak_hold_ticks.resize(cols, 0);
+        state.raw_scratch.resize(cols, 0.0);
+        state.spatial_scratch.resize(cols, 0.0);
+    }
+
+    let steps = if !state.initialized {
+        state.initialized = true;
+        state.last_tick = tick;
+        1usize
+    } else if tick > state.last_tick {
+        let delta = (tick - state.last_tick).min(6) as usize;
+        state.last_tick = tick;
+        delta
+    } else {
+        0usize
+    };
+
+    if steps == 0 {
+        return;
+    }
+
+    if is_playing && !bands.is_empty() {
+        let n = bands.len();
+        if n <= 64 {
+            // Smooth linear interpolation across already-binned bands
+            let max_idx = (n - 1) as f32;
+            for col in 0..cols {
+                let u = if cols > 1 {
+                    col as f32 / (cols - 1) as f32
+                } else {
+                    0.0
+                };
+                let pos = u * max_idx;
+                let i0 = (pos.floor() as usize).min(n - 1);
+                let i1 = (i0 + 1).min(n - 1);
+                let frac = pos - i0 as f32;
+                let v0 = sanitize_band(bands[i0]);
+                let v1 = sanitize_band(bands[i1]);
+                let interp = v0 + (v1 - v0) * frac;
+                state.raw_scratch[col] = interp.clamp(0.0, 1.0).powf(0.68);
+            }
+        } else {
+            // Logarithmic frequency binning for raw linear FFT arrays (> 64 bins)
+            let ratio = n as f32;
+            for col in 0..cols {
+                let t0 = col as f32 / cols as f32;
+                let t1 = (col + 1) as f32 / cols as f32;
+                let b0 = ((ratio.powf(t0) - 1.0).floor() as usize).min(n - 1);
+                let b1 = ((ratio.powf(t1) - 1.0).ceil() as usize).clamp(b0 + 1, n);
+                let mut max_v = 0.0_f32;
+                let mut sum_v = 0.0_f32;
+                for &v in &bands[b0..b1] {
+                    let s = sanitize_band(v);
+                    if s > max_v {
+                        max_v = s;
+                    }
+                    sum_v += s;
+                }
+                let avg_v = sum_v / (b1 - b0) as f32;
+                let combined = (max_v * 0.65 + avg_v * 0.35).clamp(0.0, 1.0);
+                state.raw_scratch[col] = combined.powf(0.68);
+            }
+        }
+
+        // Light 3-tap spatial smoothing [0.15, 0.70, 0.15] + 3-column edge taper
+        for col in 0..cols {
+            let left = state.raw_scratch[col.saturating_sub(1)];
+            let mid = state.raw_scratch[col];
+            let right = state.raw_scratch[(col + 1).min(cols - 1)];
+            let blended = 0.15 * left + 0.70 * mid + 0.15 * right;
+            let dist_edge = col.min(cols - 1 - col);
+            let taper = match dist_edge {
+                0 => 0.45,
+                1 => 0.75,
+                _ => 1.0,
+            };
+            state.spatial_scratch[col] = (blended * taper).clamp(0.0, 1.0);
+        }
+    } else {
+        state.spatial_scratch.fill(0.0);
+    }
+
+    const ATTACK: f32 = 0.55;
+    const RELEASE: f32 = 0.20;
+    const PEAK_HOLD_TICKS: u8 = 4;
+    const PEAK_DECAY_PER_TICK: f32 = 0.035;
+
+    for _ in 0..steps {
+        for col in 0..cols {
+            let target = state.spatial_scratch[col];
+            let prev = state.smoothed[col];
+            let next = if target >= prev {
+                prev + (target - prev) * ATTACK
+            } else {
+                let decayed = prev + (target - prev) * RELEASE;
+                if target == 0.0 && decayed < 0.004 {
+                    0.0
+                } else {
+                    decayed
+                }
+            };
+            state.smoothed[col] = next.clamp(0.0, 1.0);
+
+            if next >= state.peaks[col] {
+                state.peaks[col] = next;
+                state.peak_hold_ticks[col] = PEAK_HOLD_TICKS;
+            } else if state.peak_hold_ticks[col] > 0 {
+                state.peak_hold_ticks[col] -= 1;
+            } else {
+                let next_peak = (state.peaks[col] - PEAK_DECAY_PER_TICK).max(next);
+                state.peaks[col] = if next == 0.0 && next_peak < 0.004 {
+                    0.0
+                } else {
+                    next_peak
+                };
+            }
+        }
+    }
+}
+
+/// Paints a crisp, pixel-snapped dot-matrix spectrum strictly inside `rect`.
+/// Never synthesizes fake waves: decays cleanly to a single quiet baseline row of dots.
 pub fn paint_ascii_spectrum(
     painter: &Painter,
     rect: Rect,
     bands: &[f32],
     is_playing: bool,
     palette: &AsciiPalette,
-    theme_key: AsciiThemeKey,
     state: &mut AsciiSpectrumState,
     time_sec: f64,
 ) {
-    if rect.width() < 80.0 || rect.height() < 36.0 {
+    const CELL_W: f32 = 4.0;
+    const CELL_H: f32 = 4.0;
+    const DOT_W: f32 = 2.0;
+    const DOT_H: f32 = 2.0;
+    const IDLE_DOT_W: f32 = 1.5;
+    const IDLE_DOT_H: f32 = 1.5;
+
+    if rect.width() < CELL_W * 16.0 || rect.height() < CELL_H * 5.0 {
         return;
     }
 
-    let font_size = 9.0_f32;
-    let char_w = 5.5_f32;
-    let row_h = 8.8_f32;
-    let cols = ((rect.width() / char_w).floor() as usize).clamp(16, 40);
-    let rows = ((rect.height() / row_h).floor() as usize).clamp(5, 10);
-    let grid = (cols, rows);
+    let cols = ((rect.width() / CELL_W).floor() as usize).clamp(16, 80);
+    let rows = ((rect.height() / CELL_H).floor() as usize).clamp(5, 16);
     let tick = (time_sec.max(0.0) / (SPECTRUM_STEP_MS as f64 / 1000.0)).floor() as u64;
 
-    let active_signal = is_playing && !bands.is_empty();
-    let needs_rebuild = state.cached_galley.is_none()
-        || grid != state.last_grid
-        || theme_key != state.last_theme_key
-        || is_playing != state.last_playing
-        || (tick != state.last_tick && (active_signal || !state.settled_idle));
+    update_spectrum_columns(state, cols, bands, is_playing, tick);
 
-    if needs_rebuild {
-        if state.levels.len() != cols {
-            state.levels.resize(cols, 0.0);
-            state.peaks.resize(cols, 0.0);
-        }
+    let clip = painter.clip_rect().intersect(rect);
+    if clip.width() <= 1.0 || clip.height() <= 1.0 {
+        return;
+    }
+    let p = painter.with_clip_rect(clip);
 
-        let tick_delta = tick.saturating_sub(state.last_tick).clamp(1, 4);
-        let dt = (tick_delta as f32) * (SPECTRUM_STEP_MS as f32 / 1000.0);
+    let ppp = painter.ctx().pixels_per_point().max(1.0);
+    let snap = |v: f32| (v * ppp).round() / ppp;
+    let snap_size = |s: f32| (s * ppp).round().max(1.0) / ppp;
 
-        if is_playing && !bands.is_empty() {
-            let n_bands = bands.len();
-            for col in 0..cols {
-                let start = (col * n_bands) / cols;
-                let end = (((col + 1) * n_bands) / cols).max(start + 1).min(n_bands);
-                let mut sum = 0.0_f32;
-                let mut count = 0usize;
-                for &v in &bands[start..end] {
-                    if v.is_finite() {
-                        sum += v.clamp(0.0, 1.0);
-                        count += 1;
-                    }
-                }
-                let target = if count > 0 { sum / count as f32 } else { 0.0 };
-                let prev = state.levels[col];
-                let next = if target >= prev {
-                    prev + (target - prev) * 0.72
-                } else {
-                    (prev - dt * 2.4).max(target)
-                };
-                state.levels[col] = next.clamp(0.0, 1.0);
-                if next >= state.peaks[col] {
-                    state.peaks[col] = next;
-                } else {
-                    state.peaks[col] = (state.peaks[col] - dt * 0.75).max(next);
-                }
-            }
+    let dot_w = snap_size(DOT_W);
+    let dot_h = snap_size(DOT_H);
+    let idle_w = snap_size(IDLE_DOT_W);
+    let idle_h = snap_size(IDLE_DOT_H);
+
+    // Anchor strictly to the bottom-right of `rect`, stacking rows upward with zero clipping.
+    let grid_w = cols as f32 * CELL_W;
+    let right_x = snap(rect.right());
+    let left_x = snap((right_x - grid_w).max(rect.left()));
+    let bottom_y = snap(rect.bottom());
+    let body_rgb = opaque_rgb(palette.spectrum_body);
+    let peak_rgb = opaque_rgb(palette.spectrum_peak);
+
+    for col in 0..cols {
+        let cell_left = left_x + col as f32 * CELL_W;
+        let dot_x = snap(cell_left + (CELL_W - dot_w) * 0.5);
+        let idle_x = snap(cell_left + (CELL_W - idle_w) * 0.5);
+
+        let level = state.smoothed[col];
+        let peak = state.peaks[col];
+        let lit_rows = if level >= 0.03 {
+            ((level * rows as f32).round() as usize).clamp(1, rows)
         } else {
-            for col in 0..cols {
-                state.levels[col] = (state.levels[col] - dt * 2.8).max(0.0);
-                state.peaks[col] = (state.peaks[col] - dt * 1.6).max(state.levels[col]);
-            }
-        }
-
-        let font_id = FontId::new(font_size, FontFamily::Monospace);
-        let mut job = LayoutJob::default();
-        let mut run_buf = String::with_capacity(cols + 1);
-        let mut run_color: Option<Color32> = None;
-
-        let flush_run = |job: &mut LayoutJob, buf: &mut String, color: Option<Color32>| {
-            if !buf.is_empty() {
-                if let Some(c) = color {
-                    job.append(
-                        buf,
-                        0.0,
-                        TextFormat {
-                            font_id: font_id.clone(),
-                            color: c,
-                            ..Default::default()
-                        },
-                    );
-                }
-                buf.clear();
-            }
+            0
         };
 
-        for row_from_top in 0..rows {
-            let row = rows - 1 - row_from_top;
-            for col in 0..cols {
-                let level = state.levels[col];
-                let peak = state.peaks[col];
-                let level_rows = level * rows as f32;
-                let filled_rows = level_rows.floor() as usize;
-                let peak_row = ((peak * rows as f32).floor() as usize).min(rows - 1);
+        // Row 0 baseline: always drawn so the meter stays grounded when paused or silent.
+        if lit_rows == 0 {
+            let idle_y = snap(bottom_y - idle_h);
+            let idle_rect = Rect::from_min_size(pos2(idle_x, idle_y), vec2(idle_w, idle_h));
+            p.rect_filled(idle_rect, egui::Rounding::ZERO, palette.spectrum_idle);
+        }
 
-                let (ch, color) = if row == 0 && level < 0.03 && peak < 0.03 {
-                    ('.', palette.spectrum_idle)
-                } else if peak >= 0.06 && row == peak_row && row >= filled_rows {
-                    let peak_ch = if peak > 0.35 { '-' } else { '.' };
-                    (peak_ch, palette.spectrum_peak)
-                } else if row < filled_rows {
-                    let height_ratio = (row + 1) as f32 / rows as f32;
-                    let energy = (level * 0.65 + height_ratio * 0.35).clamp(0.0, 1.0);
-                    let idx = 1 + ((energy * 7.0).round() as usize).min(7);
-                    (SPECTRUM_RAMP[idx], palette.spectrum_body)
-                } else if row == filled_rows && level_rows - (filled_rows as f32) >= 0.25 {
-                    let frac = (level_rows - filled_rows as f32).clamp(0.0, 1.0);
-                    let idx = 1 + ((frac * 4.0).round() as usize).min(4);
-                    (SPECTRUM_RAMP[idx], palette.spectrum_body)
-                } else {
-                    (' ', palette.spectrum_idle)
-                };
-
-                if run_color != Some(color) {
-                    flush_run(&mut job, &mut run_buf, run_color);
-                    run_color = Some(color);
-                }
-                run_buf.push(ch);
+        // Lit body dots: bottom-to-top alpha & subtle luminance gradient in theme accent.
+        for row in 0..lit_rows {
+            let cell_bottom = bottom_y - row as f32 * CELL_H;
+            let dot_y = snap(cell_bottom - dot_h);
+            if dot_y < rect.top() {
+                break;
             }
-            if row_from_top + 1 < rows {
-                run_buf.push('\n');
+            let v_t = if rows > 1 {
+                row as f32 / (rows - 1) as f32
+            } else {
+                1.0
+            };
+            let alpha = (96.0 + 136.0 * v_t).round() as u8;
+            let peak_lift = ((v_t - 0.55) / 0.45).clamp(0.0, 1.0) * 0.28;
+            let color = with_alpha(blend_rgb(body_rgb, peak_rgb, peak_lift), alpha);
+            let dot_rect = Rect::from_min_size(pos2(dot_x, dot_y), vec2(dot_w, dot_h));
+            p.rect_filled(dot_rect, egui::Rounding::ZERO, color);
+        }
+
+        // Crisp peak-hold dot floating cleanly above active body dots.
+        if peak >= 0.05 {
+            let peak_row = ((peak * rows as f32).floor() as usize).min(rows - 1);
+            if peak_row >= lit_rows || (peak_row == rows - 1 && lit_rows == rows) {
+                let cell_bottom = bottom_y - peak_row as f32 * CELL_H;
+                let dot_y = snap(cell_bottom - dot_h);
+                if dot_y >= rect.top() {
+                    let peak_alpha = ((peak / 0.14).clamp(0.0, 1.0) * 232.0).round() as u8;
+                    let peak_rect = Rect::from_min_size(pos2(dot_x, dot_y), vec2(dot_w, dot_h));
+                    p.rect_filled(
+                        peak_rect,
+                        egui::Rounding::ZERO,
+                        with_alpha(peak_rgb, peak_alpha),
+                    );
+                }
             }
         }
-        flush_run(&mut job, &mut run_buf, run_color);
-
-        state.cached_galley = Some(painter.layout_job(job));
-        state.last_tick = tick;
-        state.last_grid = grid;
-        state.last_theme_key = theme_key;
-        state.last_playing = is_playing;
-        state.settled_idle = !active_signal
-            && state.levels.iter().all(|&v| v == 0.0)
-            && state.peaks.iter().all(|&v| v == 0.0);
-    }
-
-    if let Some(ref galley) = state.cached_galley {
-        let galley_size = galley.size();
-        let origin = pos2(
-            (rect.right() - galley_size.x).max(rect.left()),
-            (rect.bottom() - galley_size.y).max(rect.top()),
-        );
-        painter
-            .with_clip_rect(painter.clip_rect().intersect(rect))
-            .galley(origin, Arc::clone(galley), palette.spectrum_body);
     }
 }
 
@@ -1037,7 +1126,6 @@ mod tests {
                     &[0.2, 0.6, 0.9, 0.4, 0.1],
                     true,
                     &pal1,
-                    key1,
                     &mut cache.spectrum,
                     1.0,
                 );
@@ -1048,7 +1136,6 @@ mod tests {
                     &[],
                     false,
                     &pal1,
-                    key1,
                     &mut cache.spectrum,
                     2.0,
                 );
@@ -1084,5 +1171,105 @@ mod tests {
             corona_id_1, corona_id_2,
             "DitheredEclipse texture must not re-upload on theme switch"
         );
+    }
+
+    #[test]
+    fn test_dot_matrix_spectrum_linear_and_log_binning_and_taper() {
+        // 1. <= 64 bands: smooth linear interpolation + edge taper (no flat stair-step jumps)
+        let mut state_lin = AsciiSpectrumState::default();
+        let ramp_48: Vec<f32> = (0..48).map(|i| i as f32 / 47.0).collect();
+        update_spectrum_columns(&mut state_lin, 40, &ramp_48, true, 1);
+        assert_eq!(state_lin.smoothed.len(), 40);
+        // Edge columns must be tapered below their inner neighbors on flat energy
+        let mut state_flat = AsciiSpectrumState::default();
+        let flat_48 = vec![0.8_f32; 48];
+        update_spectrum_columns(&mut state_flat, 32, &flat_48, true, 1);
+        assert!(
+            state_flat.smoothed[0] < state_flat.smoothed[1]
+                && state_flat.smoothed[1] < state_flat.smoothed[2],
+            "left 3-column edge taper must sculpt smoothly: {:?}",
+            &state_flat.smoothed[0..4]
+        );
+        assert!(
+            state_flat.smoothed[31] < state_flat.smoothed[30]
+                && state_flat.smoothed[30] < state_flat.smoothed[29],
+            "right 3-column edge taper must sculpt smoothly"
+        );
+
+        // 2. > 64 bands: logarithmic binning spreads low-bin energy across multiple bass columns
+        let mut state_log = AsciiSpectrumState::default();
+        let mut raw_fft = vec![0.0_f32; 256];
+        for v in raw_fft.iter_mut().take(8) {
+            *v = 1.0;
+        }
+        update_spectrum_columns(&mut state_log, 32, &raw_fft, true, 1);
+        let active_bass_cols = state_log
+            .smoothed
+            .iter()
+            .take(12)
+            .filter(|&&v| v > 0.15)
+            .count();
+        assert!(
+            active_bass_cols >= 6,
+            "log binning must distribute bass across multiple columns, got {active_bass_cols}"
+        );
+    }
+
+    #[test]
+    fn test_dot_matrix_spectrum_peak_hold_and_idle_decay() {
+        let mut state = AsciiSpectrumState::default();
+        let loud = vec![0.9_f32; 48];
+        // Drive up to a strong peak
+        for t in 1..=6 {
+            update_spectrum_columns(&mut state, 24, &loud, true, t);
+        }
+        let peak_mid = state.peaks[12];
+        assert!(peak_mid > 0.7, "expected strong peak after attack, got {peak_mid}");
+
+        // Pause playback: peak must hold briefly while smoothed decays, then both reach 0.0
+        update_spectrum_columns(&mut state, 24, &loud, false, 7);
+        assert!(
+            state.smoothed[12] < peak_mid,
+            "smoothed level must release immediately on pause"
+        );
+        assert!(
+            (state.peaks[12] - peak_mid).abs() < 1e-5,
+            "peak must hold during initial hang ticks"
+        );
+
+        // Advance well past hold + decay -> must settle strictly to 0.0 (no fake waves)
+        for t in 8..=60 {
+            update_spectrum_columns(&mut state, 24, &[], false, t);
+        }
+        assert!(
+            state.smoothed.iter().all(|&v| v == 0.0) && state.peaks.iter().all(|&v| v == 0.0),
+            "paused/empty spectrum must decay strictly to 0.0"
+        );
+    }
+
+    #[test]
+    fn test_dot_matrix_spectrum_dpi_snapping_and_zero_reallocation() {
+        let theme = Theme::eclipse_dark(None);
+        let pal = AsciiPalette::from_theme(&theme);
+        let bands = vec![0.45_f32; 48];
+        let mut state = AsciiSpectrumState::default();
+
+        for ppp in [1.0_f32, 1.25, 1.5, 2.0] {
+            let ctx = egui::Context::default();
+            ctx.set_pixels_per_point(ppp);
+            let _ = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let rect = Rect::from_min_size(pos2(12.3, 40.7), vec2(215.0, 58.0));
+                    paint_ascii_spectrum(ui.painter(), rect, &bands, true, &pal, &mut state, 1.0);
+                    let cap_before = state.smoothed.capacity();
+                    paint_ascii_spectrum(ui.painter(), rect, &bands, true, &pal, &mut state, 1.2);
+                    assert_eq!(
+                        state.smoothed.capacity(),
+                        cap_before,
+                        "steady-width spectrum must not reallocate buffers"
+                    );
+                });
+            });
+        }
     }
 }
