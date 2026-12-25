@@ -488,10 +488,11 @@ pub fn render_artists(
                                 }
                                 if resp.hovered() || is_playing_artist {
                                     if let Some(ref ap) = ascii_pal {
-                                        crate::ui::ascii::paint_corner_brackets(
+                                        crate::ui::ascii::paint_corner_brackets_with_offset(
                                             ui.painter(),
                                             art_rect,
                                             ap,
+                                            4.0,
                                         );
                                     }
                                 }

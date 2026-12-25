@@ -270,25 +270,19 @@ fn render_track_info_card(
         ui.set_clip_rect(ui.clip_rect().intersect(ui.max_rect()));
 
         ui.vertical_centered(|ui| {
+            // Ensure >= 10px clearance on all sides when Subtle ASCII corner brackets are active
+            if ascii_pal.is_some() {
+                ui.add_space(10.0);
+            }
             let avail_w = ui.available_width();
             let avail_h = ui.available_height();
-            let max_h_card = (avail_h - 170.0).max(160.0);
-            let card_width = (avail_w - 10.0).clamp(180.0, 260.0).min(max_h_card);
+            let max_h_card = (avail_h - 170.0).max(150.0);
+            let side_pad = if ascii_pal.is_some() { 20.0 } else { 10.0 };
+            let card_width = (avail_w - side_pad).clamp(160.0, 250.0).min(max_h_card);
             let art_size = vec2(card_width, card_width);
 
             // Ambient glow behind album art card matching active accent
             let (rect, _) = ui.allocate_exact_size(art_size, egui::Sense::hover());
-
-            // Faint polar reticle rings behind artwork (no corona/disc, strictly clipped to card)
-            if let Some(ap) = ascii_pal {
-                crate::ui::ascii::paint_polar_reticle(
-                    ui.painter(),
-                    rect.center(),
-                    card_width * 0.44,
-                    ap,
-                    false,
-                );
-            }
 
             // Soft dark ambient shadow translated downward
             let shadow_rect = rect.translate(vec2(0.0, 4.0));
@@ -1614,26 +1608,20 @@ fn render_stream_info_card(
         ui.set_clip_rect(ui.clip_rect().intersect(ui.max_rect()));
 
         ui.vertical_centered(|ui| {
-            let avail_w = ui.available_width();
-            let avail_h = ui.available_height();
-            let max_h_card = (avail_h - 170.0).max(160.0);
-            let card_width = (avail_w - 10.0).clamp(180.0, 260.0).min(max_h_card);
-            let art_size = vec2(card_width, card_width);
-
-            let (rect, _) = ui.allocate_exact_size(art_size, egui::Sense::hover());
             let stream_ascii_pal =
                 (crate::ui::ascii::active_style(ui.ctx()) == crate::config::AsciiStyle::Subtle)
                     .then(|| crate::ui::ascii::AsciiPalette::from_bento_palette(palette));
-
-            if let Some(ref ap) = stream_ascii_pal {
-                crate::ui::ascii::paint_polar_reticle(
-                    ui.painter(),
-                    rect.center(),
-                    card_width * 0.44,
-                    ap,
-                    false,
-                );
+            if stream_ascii_pal.is_some() {
+                ui.add_space(10.0);
             }
+            let avail_w = ui.available_width();
+            let avail_h = ui.available_height();
+            let max_h_card = (avail_h - 170.0).max(150.0);
+            let side_pad = if stream_ascii_pal.is_some() { 20.0 } else { 10.0 };
+            let card_width = (avail_w - side_pad).clamp(160.0, 250.0).min(max_h_card);
+            let art_size = vec2(card_width, card_width);
+
+            let (rect, _) = ui.allocate_exact_size(art_size, egui::Sense::hover());
 
             let prov_color = match track.provider.to_lowercase().as_str() {
                 "spotify" => Color32::from_rgb(30, 215, 96),

@@ -1747,6 +1747,7 @@ fn render_frameless_album_tile_with_meta(
     let subtitle_text = subtitle_override.unwrap_or_else(|| default_artist.to_string());
 
     let tile_h = card_size + 46.0;
+    let mut hovered_art_rect: Option<Rect> = None;
     ui.allocate_ui_with_layout(
         vec2(card_size, tile_h),
         Layout::top_down(egui::Align::Min),
@@ -1787,10 +1788,7 @@ fn render_frameless_album_tile_with_meta(
                     ic_rect,
                     contrast_text_for(palette.accent),
                 );
-                if crate::ui::ascii::active_style(tui.ctx()) == crate::config::AsciiStyle::Subtle {
-                    let bracket_pal = crate::ui::ascii::AsciiPalette::from_bento_palette(palette);
-                    crate::ui::ascii::paint_corner_brackets(tui.painter(), art_rect, &bracket_pal);
-                }
+                hovered_art_rect = Some(art_rect);
             }
 
             tui.allocate_ui_with_layout(
@@ -1829,6 +1827,18 @@ fn render_frameless_album_tile_with_meta(
             }
         },
     );
+
+    if let Some(art_rect) = hovered_art_rect {
+        if crate::ui::ascii::active_style(ui.ctx()) == crate::config::AsciiStyle::Subtle {
+            let bracket_pal = crate::ui::ascii::AsciiPalette::from_bento_palette(palette);
+            crate::ui::ascii::paint_corner_brackets_with_offset(
+                ui.painter(),
+                art_rect,
+                &bracket_pal,
+                4.0,
+            );
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2687,8 +2697,14 @@ fn render_collection_detail_view(
 
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing = vec2(0.0, 14.0);
+        if ascii_pal.is_some() {
+            ui.add_space(4.0);
+        }
 
         ui.horizontal(|ui| {
+            if ascii_pal.is_some() {
+                ui.add_space(4.0);
+            }
             let (cover_rect, _) = ui.allocate_exact_size(egui::Vec2::splat(112.0), Sense::hover());
             paint_cover_art_cropped(
                 ui,

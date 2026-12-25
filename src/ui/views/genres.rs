@@ -159,7 +159,12 @@ pub fn render_genres(
                                     Stroke::new(1.2_f32, theme.accent),
                                 );
                                 if let Some(ref ap) = ascii_pal {
-                                    crate::ui::ascii::paint_corner_brackets(ui.painter(), rect, ap);
+                                    crate::ui::ascii::paint_corner_brackets_with_offset(
+                                        ui.painter(),
+                                        rect,
+                                        ap,
+                                        4.0,
+                                    );
                                 }
                             }
 

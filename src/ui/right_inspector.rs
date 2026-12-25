@@ -344,7 +344,11 @@ fn render_now_playing_card(
         art_resp.on_hover_text("Click to enter Fullscreen mode");
     });
 
-    ui.add_space(8.0_f32);
+    ui.add_space(if ctx.ascii_style == crate::config::AsciiStyle::Subtle {
+        11.0_f32
+    } else {
+        8.0_f32
+    });
 
     // 2. Track Title, Artist, Album, and Quality Details
     let (title, artist, album, is_hires, _is_lossless, badge_label, fav_info) = if let Some(ref track) = current_local {

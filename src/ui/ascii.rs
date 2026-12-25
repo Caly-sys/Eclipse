@@ -218,7 +218,6 @@ impl AsciiPalette {
         let text_primary = opaque_rgb(text_primary);
         let text_muted = opaque_rgb(text_muted);
         let border_subtle = opaque_rgb(border_subtle);
-        let border_strong = blend_rgb(border_subtle, text_muted, 0.35);
         let accent = opaque_rgb(accent);
         let is_dark = perceived_luminance(main_bg) < 0.5;
 
@@ -236,7 +235,7 @@ impl AsciiPalette {
                 with_alpha(corona_base, 138),                     // ~54% alpha
                 with_alpha(reticle_base, 26),                     // ~10% alpha
                 with_alpha(text_muted, 16),                       // ~6.3% alpha across full canvas
-                with_alpha(blend_rgb(border_strong, text_muted, 0.5), 148),
+                with_alpha(text_primary, 82),                     // ~32% alpha crisp on adaptive gradients
                 with_alpha(text_muted, 112),                      // ~44% alpha
             )
         } else {
@@ -245,7 +244,7 @@ impl AsciiPalette {
                 with_alpha(text_primary, 84),                     // ~33% alpha
                 with_alpha(text_muted, 38),                       // ~15% alpha
                 with_alpha(text_muted, 24),                       // ~9.4% alpha across full canvas
-                with_alpha(text_muted, 130),
+                with_alpha(text_primary, 70),                     // ~27% alpha dark ink
                 with_alpha(text_primary, 108),                    // ~42% alpha dark ink
             )
         };
@@ -730,39 +729,82 @@ pub fn paint_ascii_section_header(
     });
 }
 
-/// Paints a subtle 1px hairline border and 8 crisp L-bracket corner ticks around `rect`.
+/// Paints 4 crisp physical-pixel-snapped L-shaped corner brackets around `rect`
+/// using the default `6.0pt` hero/detail cover breathing room (no connecting square box).
 pub fn paint_corner_brackets(painter: &Painter, rect: Rect, palette: &AsciiPalette) {
-    if rect.width() <= 8.0 || rect.height() <= 8.0 {
+    paint_corner_brackets_with_offset(painter, rect, palette, 6.0);
+}
+
+/// Paints 4 crisp physical-pixel-snapped L-shaped corner brackets around `rect`
+/// expanded outward by `offset` points (e.g., `6.0` for hero/detail covers, `4.0` for compact grid cards).
+pub fn paint_corner_brackets_with_offset(
+    painter: &Painter,
+    rect: Rect,
+    palette: &AsciiPalette,
+    offset: f32,
+) {
+    if !rect.width().is_finite()
+        || !rect.height().is_finite()
+        || !offset.is_finite()
+        || offset < 0.0
+        || rect.width() <= 8.0
+        || rect.height() <= 8.0
+    {
         return;
     }
-    let hairline_rect = rect.expand(1.5);
-    painter.rect_stroke(
-        hairline_rect,
-        egui::Rounding::ZERO,
-        Stroke::new(1.0_f32, palette.reticle),
-    );
 
-    let outer = rect.expand(3.5);
-    let arm = 9.0_f32.min(rect.width() * 0.2).min(rect.height() * 0.2);
-    let stroke = Stroke::new(1.25_f32, palette.bracket);
+    let ppp = painter.ctx().pixels_per_point().max(1.0);
+    let px = 1.0 / ppp;
+    let stroke_w = if ppp >= 1.75 { 2.0 * px } else { 1.0 * px };
+    let half = stroke_w * 0.5;
+    let snap_center = |v: f32| ((v * ppp).floor() + 0.5) * px;
 
-    let tl = outer.left_top();
-    let tr = outer.right_top();
-    let bl = outer.left_bottom();
-    let br = outer.right_bottom();
+    let outer = rect.expand(offset);
+    let base_arm = if rect.width() < 120.0 { 6.0_f32 } else { 8.5_f32 };
+    let arm = base_arm.min(rect.width() * 0.2).min(rect.height() * 0.2);
+    let stroke = Stroke::new(stroke_w, palette.bracket);
+
+    let x0 = snap_center(outer.left());
+    let x1 = snap_center(outer.right());
+    let y0 = snap_center(outer.top());
+    let y1 = snap_center(outer.bottom());
 
     // Top-left
-    painter.line_segment([tl, pos2(tl.x + arm, tl.y)], stroke);
-    painter.line_segment([tl, pos2(tl.x, tl.y + arm)], stroke);
+    painter.line_segment(
+        [pos2(x0 - half, y0), pos2(snap_center(outer.left() + arm), y0)],
+        stroke,
+    );
+    painter.line_segment(
+        [pos2(x0, y0 - half), pos2(x0, snap_center(outer.top() + arm))],
+        stroke,
+    );
     // Top-right
-    painter.line_segment([tr, pos2(tr.x - arm, tr.y)], stroke);
-    painter.line_segment([tr, pos2(tr.x, tr.y + arm)], stroke);
+    painter.line_segment(
+        [pos2(x1 + half, y0), pos2(snap_center(outer.right() - arm), y0)],
+        stroke,
+    );
+    painter.line_segment(
+        [pos2(x1, y0 - half), pos2(x1, snap_center(outer.top() + arm))],
+        stroke,
+    );
     // Bottom-left
-    painter.line_segment([bl, pos2(bl.x + arm, bl.y)], stroke);
-    painter.line_segment([bl, pos2(bl.x, bl.y - arm)], stroke);
+    painter.line_segment(
+        [pos2(x0 - half, y1), pos2(snap_center(outer.left() + arm), y1)],
+        stroke,
+    );
+    painter.line_segment(
+        [pos2(x0, y1 + half), pos2(x0, snap_center(outer.bottom() - arm))],
+        stroke,
+    );
     // Bottom-right
-    painter.line_segment([br, pos2(br.x - arm, br.y)], stroke);
-    painter.line_segment([br, pos2(br.x, br.y - arm)], stroke);
+    painter.line_segment(
+        [pos2(x1 + half, y1), pos2(snap_center(outer.right() - arm), y1)],
+        stroke,
+    );
+    painter.line_segment(
+        [pos2(x1, y1 + half), pos2(x1, snap_center(outer.bottom() - arm))],
+        stroke,
+    );
 }
 
 #[inline]
@@ -1288,18 +1330,34 @@ mod tests {
         light.text_muted = Color32::from_rgb(110, 114, 124);
 
         let pal = AsciiPalette::from_theme(&light);
-        // Corona & seam_glyph must derive from dark ink (text_primary), not white
+        // Corona, bracket, and seam_glyph must derive from dark ink (text_primary), not white
         let [cr, cg, cb, ca] = pal.corona.to_srgba_unmultiplied();
+        let [br, bg, bb, ba] = pal.bracket.to_srgba_unmultiplied();
         let [sr, sg, sb, sa] = pal.seam_glyph.to_srgba_unmultiplied();
         assert!(ca > 0 && ca <= 105, "light corona alpha should be halftone-subtle ({ca})");
         assert!(
             cr < 60 && cg < 60 && cb < 60,
             "light corona must use dark ink RGB, got ({cr},{cg},{cb})"
         );
+        assert!((51..90).contains(&ba), "light bracket alpha should be ~24-30%, got {ba}");
+        assert!(
+            br < 60 && bg < 60 && bb < 60,
+            "light bracket must use dark ink text_primary RGB, got ({br},{bg},{bb})"
+        );
         assert!(sa > 0, "light seam_glyph must be visible");
         assert!(
             sr < 60 && sg < 60 && sb < 60,
             "light seam_glyph must use dark ink RGB, got ({sr},{sg},{sb})"
+        );
+
+        // Dark theme bracket must use bright text_primary RGB at ~28-34% alpha
+        let dark = Theme::eclipse_dark(None);
+        let dark_pal = AsciiPalette::from_theme(&dark);
+        let [dr, dg, db, da] = dark_pal.bracket.to_srgba_unmultiplied();
+        assert!((70..=95).contains(&da), "dark bracket alpha should be ~28-34%, got {da}");
+        assert!(
+            dr > 200 && dg > 200 && db > 200,
+            "dark bracket must preserve light text_primary RGB, got ({dr},{dg},{db})"
         );
     }
 
@@ -1413,13 +1471,36 @@ mod tests {
         let _ = ctx.run(Default::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let center = pos2(120.0, 120.0);
-                // Non-positive and non-finite radii must early-return cleanly without panic
+                // Non-positive and non-finite radii/rects/offsets must early-return cleanly without panic
                 for bad_r in [0.0_f32, -12.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
                     paint_polar_reticle(ui.painter(), center, bad_r, &pal, true);
                     paint_hover_ring(ui.painter(), center, bad_r, &pal);
+                    paint_corner_brackets_with_offset(
+                        ui.painter(),
+                        Rect::from_min_size(pos2(10.0, 10.0), vec2(bad_r, 80.0)),
+                        &pal,
+                        6.0,
+                    );
+                    paint_corner_brackets_with_offset(
+                        ui.painter(),
+                        Rect::from_min_size(pos2(10.0, 10.0), vec2(80.0, 80.0)),
+                        &pal,
+                        bad_r,
+                    );
                 }
                 paint_polar_reticle(ui.painter(), center, 36.0, &pal, false);
                 paint_hover_ring(ui.painter(), center, 44.0, &pal);
+                paint_corner_brackets(
+                    ui.painter(),
+                    Rect::from_min_size(pos2(20.0, 20.0), vec2(160.0, 160.0)),
+                    &pal,
+                );
+                paint_corner_brackets_with_offset(
+                    ui.painter(),
+                    Rect::from_min_size(pos2(20.0, 20.0), vec2(96.0, 96.0)),
+                    &pal,
+                    4.0,
+                );
                 paint_tab_header(
                     ui,
                     "LIBRARY",
