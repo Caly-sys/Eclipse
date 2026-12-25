@@ -2,6 +2,17 @@
 
 All notable changes to Eclipse are documented in this file.
 
+## [v1.5.4] - 2026-12-25
+
+### Added
+- **Theme-Aware Subtle ASCII Visual Overlay Mode**: Added an optional `Subtle` ASCII mode (under **Settings -> Appearance**) with theme-derived polarity palettes across dark, light, OLED, tinted, and adaptive cover-art themes, featuring a full-canvas dot grid, corner brackets, stationary polar reticles, indexed section headers, stepped bottom erosion seam divider, active-row 3-column mini meters, and folder tree guides.
+- **Axis-Aligned Living Bayer-Dithered Solar Eclipse**: Added a live-morphing 3-tone `8x8` Bayer-dithered solar corona on Home with interfering angular harmonics, outward radial plasma ripple, subtle breathing, smooth `dt`-normalized cursor hover flare, real-FFT bass swell, and throttled CPU/GPU updates with zero tray or minimized repaint spin.
+- **Pixel-Snapped 1px Dot-Matrix Spectrum**: Replaced the ASCII text spectrum on Home and Now Playing with a crisp 1px physical-pixel dot-matrix spectrum driven strictly by real FFT audio bands.
+- **Bundled `yt-dlp` & FFmpeg Installer Packaging**: Updated the Windows Velopack installer and build scripts (`scripts/fetch-bundled-tools.ps1`, `scripts/build-installer.ps1`) to bundle `yt-dlp.exe`, `ffmpeg.exe`, and `ffprobe.exe` with local tool resolution out of the box.
+
+### Changed
+- **Cleaner Library & Tab Headers**: Removed redundant smart-playlist rule chips and tab eyebrow labels, and refined cover corner brackets and Now Playing framing for tighter visual hierarchy.
+
 ## [v1.5.3] - 2026-12-24
 
 ### Added
