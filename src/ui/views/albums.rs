@@ -247,12 +247,28 @@ pub fn render_albums(
     }
 
     let albums = filter_and_sort_albums(&groups, *filter, *sort, search_query);
+    let ascii_pal = (crate::ui::ascii::active_style(ui.ctx()) == crate::config::AsciiStyle::Subtle)
+        .then(|| crate::ui::ascii::AsciiPalette::from_theme(theme));
     let is_dark = (theme.bg_canvas.r() as u16 + theme.bg_canvas.g() as u16 + theme.bg_canvas.b() as u16) < 384;
     let image_outline = if is_dark {
         Color32::from_white_alpha(26)
     } else {
         Color32::from_black_alpha(26)
     };
+
+    if let Some(ref ap) = ascii_pal {
+        let stat = format!("{} ALBUMS", albums.len());
+        crate::ui::ascii::paint_tab_header(
+            ui,
+            "LIBRARY",
+            5,
+            "Albums",
+            Some(&stat),
+            ap,
+            theme.text_primary,
+            |_| {},
+        );
+    }
 
     // Header Bar: Filter pills on left + Sort selector on right (wraps cleanly on narrow windows)
     let mut filter_str = filter.as_str().to_string();
@@ -325,13 +341,20 @@ pub fn render_albums(
         };
 
         ui.vertical_centered(|ui| {
-            ui.add_space(64.0);
-            let (icon_rect, _) = ui.allocate_exact_size(vec2(42.0, 42.0), Sense::hover());
-            paint_icon(ui.painter(), Icon::Disc, icon_rect, theme.text_muted);
-            ui.add_space(10.0);
-            ui.label(RichText::new(title).size(16.0).color(theme.text_primary).strong());
-            ui.add_space(4.0);
-            ui.label(RichText::new(subtitle).size(12.0).color(theme.text_muted));
+            ui.add_space(48.0);
+            if let Some(ref ap) = ascii_pal {
+                crate::ui::ascii::paint_ascii_empty_state(ui, ap, "NO ALBUMS FOUND");
+                ui.add_space(6.0);
+                ui.label(RichText::new(subtitle).size(12.0).color(theme.text_muted));
+            } else {
+                ui.add_space(16.0);
+                let (icon_rect, _) = ui.allocate_exact_size(vec2(42.0, 42.0), Sense::hover());
+                paint_icon(ui.painter(), Icon::Disc, icon_rect, theme.text_muted);
+                ui.add_space(10.0);
+                ui.label(RichText::new(title).size(16.0).color(theme.text_primary).strong());
+                ui.add_space(4.0);
+                ui.label(RichText::new(subtitle).size(12.0).color(theme.text_muted));
+            }
             if *filter != AlbumsFilter::All && !groups.is_empty() {
                 ui.add_space(12.0);
                 let show_all_btn = egui::Button::new(
@@ -460,12 +483,26 @@ pub fn render_albums(
                                     paint_icon(ui.painter(), Icon::Disc, icon_box, theme.text_muted);
                                 }
 
+                                let is_playing_album = player
+                                    .current_track()
+                                    .is_some_and(|t| t.album.eq_ignore_ascii_case(&group.name));
                                 if resp.hovered() {
                                     ui.painter().rect_stroke(
                                         rect,
                                         art_round,
                                         Stroke::new(1.0_f32, theme.border_accent),
                                     );
+                                }
+                                if (resp.hovered() || is_playing_album)
+                                    && ascii_pal.is_some()
+                                {
+                                    if let Some(ref ap) = ascii_pal {
+                                        crate::ui::ascii::paint_corner_brackets(
+                                            ui.painter(),
+                                            art_rect,
+                                            ap,
+                                        );
+                                    }
                                 }
 
                                 let text_rect = Rect::from_min_max(
@@ -562,6 +599,8 @@ fn render_album_detail(
 
     let mut header_frame = theme.glass_frame(12.0);
     header_frame.inner_margin = egui::Margin::same(16.0_f32);
+    let ascii_pal = (crate::ui::ascii::active_style(ui.ctx()) == crate::config::AsciiStyle::Subtle)
+        .then(|| crate::ui::ascii::AsciiPalette::from_theme(theme));
 
     header_frame.show(ui, |ui| {
         ui.horizontal(|ui| {
@@ -590,6 +629,9 @@ fn render_album_detail(
                 );
                 let icon_box = Rect::from_center_size(rect.center(), vec2(42.0, 42.0));
                 paint_icon(ui.painter(), Icon::Disc, icon_box, theme.accent);
+            }
+            if let Some(ref ap) = ascii_pal {
+                crate::ui::ascii::paint_corner_brackets(ui.painter(), rect, ap);
             }
 
             ui.add_space(14.0);
@@ -622,13 +664,34 @@ fn render_album_detail(
                 )
                 .on_hover_text(&group.display_artist);
 
-                let count_label = format_track_count(group.tracks.len());
-                let summary = if group.year > 0 {
-                    format!("{} · {}", group.year, count_label)
+                if let Some(ref ap) = ascii_pal {
+                    let total_secs: f64 = group.tracks.iter().map(|t| t.duration_secs.max(0.0)).sum();
+                    let mins = (total_secs / 60.0).floor() as u64;
+                    let secs = (total_secs % 60.0).floor() as u64;
+                    let dur = if mins >= 60 {
+                        format!("{:02}:{:02}:{:02}", mins / 60, mins % 60, secs)
+                    } else {
+                        format!("{:02}:{:02}", mins, secs)
+                    };
+                    let spec = if group.year > 0 {
+                        format!("ALBUM // {} TRACKS // {} // {}", group.tracks.len(), group.year, dur)
+                    } else {
+                        format!("ALBUM // {} TRACKS // {}", group.tracks.len(), dur)
+                    };
+                    ui.label(
+                        RichText::new(spec)
+                            .font(egui::FontId::monospace(11.0))
+                            .color(ap.index_prefix),
+                    );
                 } else {
-                    count_label
-                };
-                ui.label(RichText::new(summary).color(theme.text_muted).size(12.0));
+                    let count_label = format_track_count(group.tracks.len());
+                    let summary = if group.year > 0 {
+                        format!("{} · {}", group.year, count_label)
+                    } else {
+                        count_label
+                    };
+                    ui.label(RichText::new(summary).color(theme.text_muted).size(12.0));
+                }
 
                 ui.add_space(8.0);
                 let play_btn = egui::Button::new(
@@ -646,7 +709,13 @@ fn render_album_detail(
         });
     });
 
-    ui.add_space(12.0);
+    if ascii_pal.is_some() {
+        ui.add_space(6.0);
+        crate::ui::ascii::paint_detail_seam_divider(ui, theme);
+        ui.add_space(6.0);
+    } else {
+        ui.add_space(12.0);
+    }
 
     ScrollArea::vertical()
         .id_salt("album_detail_scroll")

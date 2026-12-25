@@ -284,13 +284,23 @@ fn section_header(ui: &mut Ui, label: &str, count: Option<usize>, palette: &Bent
     ui.add_space(4.0);
     let width = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(vec2(width, 16.0), egui::Sense::hover());
-    let font = FontId::proportional(10.5);
+    let is_subtle = crate::ui::ascii::active_style(ui.ctx()) == crate::config::AsciiStyle::Subtle;
+    let label_font = if is_subtle {
+        FontId::monospace(10.0)
+    } else {
+        FontId::proportional(10.5)
+    };
+    let display_label = if is_subtle {
+        format!("// {label}")
+    } else {
+        label.to_string()
+    };
 
     ui.painter().text(
         pos2(rect.min.x + 8.0, rect.center().y),
         egui::Align2::LEFT_CENTER,
-        label,
-        font.clone(),
+        display_label,
+        label_font,
         palette.text_muted,
     );
 
@@ -299,7 +309,7 @@ fn section_header(ui: &mut Ui, label: &str, count: Option<usize>, palette: &Bent
             pos2(rect.max.x - 8.0, rect.center().y),
             egui::Align2::RIGHT_CENTER,
             c.to_string(),
-            font,
+            FontId::proportional(10.5),
             palette.text_muted,
         );
     }
@@ -583,12 +593,23 @@ fn render_playlists_header(
 ) {
     ui.horizontal(|ui| {
         ui.add_space(8.0);
-        ui.label(
-            RichText::new("PLAYLISTS")
-                .size(10.5)
-                .color(palette.text_muted)
-                .strong(),
-        );
+        let is_subtle =
+            crate::ui::ascii::active_style(ui.ctx()) == crate::config::AsciiStyle::Subtle;
+        if is_subtle {
+            ui.label(
+                RichText::new("// PLAYLISTS")
+                    .font(FontId::monospace(10.0))
+                    .color(palette.text_muted)
+                    .strong(),
+            );
+        } else {
+            ui.label(
+                RichText::new("PLAYLISTS")
+                    .size(10.5)
+                    .color(palette.text_muted)
+                    .strong(),
+            );
+        }
 
         ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
             ui.add_space(4.0);

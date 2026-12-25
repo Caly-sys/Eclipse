@@ -84,14 +84,49 @@ pub fn render_playlists(
     on_add_track: &mut Option<(i64, i64)>,
     context_menu: &mut Option<TrackContextMenuState>,
 ) {
+    let ascii_pal = (crate::ui::ascii::active_style(ui.ctx()) == crate::config::AsciiStyle::Subtle)
+        .then(|| crate::ui::ascii::AsciiPalette::from_theme(theme));
+
     if playlists.is_empty() {
+        if let Some(ref ap) = ascii_pal {
+            egui::Frame::none()
+                .inner_margin(egui::Margin {
+                    left: 24.0,
+                    right: 24.0,
+                    top: 14.0,
+                    bottom: 0.0,
+                })
+                .show(ui, |ui| {
+                    crate::ui::ascii::paint_tab_header(
+                        ui,
+                        "PLAYLISTS",
+                        1,
+                        "All Playlists",
+                        Some("0 PLAYLISTS"),
+                        ap,
+                        theme.text_primary,
+                        |_| {},
+                    );
+                });
+        }
         ui.vertical_centered(|ui| {
-            ui.add_space(60.0);
-            let (icon_rect, _) = ui.allocate_exact_size(vec2(48.0, 48.0), egui::Sense::hover());
-            paint_icon(ui.painter(), Icon::Playlist, icon_rect, theme.text_muted);
-            ui.add_space(12.0);
-            ui.label(RichText::new("No Playlists Yet").size(20.0).color(theme.text_primary).strong());
-            ui.label(RichText::new("Create custom playlists to organize your favorite tracks.").size(13.0).color(theme.text_muted));
+            ui.add_space(48.0);
+            if let Some(ref ap) = ascii_pal {
+                crate::ui::ascii::paint_ascii_empty_state(ui, ap, "NO PLAYLISTS");
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("Create custom playlists to organize your favorite tracks.")
+                        .size(12.5)
+                        .color(theme.text_muted),
+                );
+            } else {
+                ui.add_space(12.0);
+                let (icon_rect, _) = ui.allocate_exact_size(vec2(48.0, 48.0), egui::Sense::hover());
+                paint_icon(ui.painter(), Icon::Playlist, icon_rect, theme.text_muted);
+                ui.add_space(12.0);
+                ui.label(RichText::new("No Playlists Yet").size(20.0).color(theme.text_primary).strong());
+                ui.label(RichText::new("Create custom playlists to organize your favorite tracks.").size(13.0).color(theme.text_muted));
+            }
             ui.add_space(16.0);
 
             if !state.is_creating {
@@ -145,6 +180,19 @@ pub fn render_playlists(
             bottom: 8.0,
         })
         .show(ui, |ui| {
+            if let Some(ref ap) = ascii_pal {
+                let stat = format!("{} PLAYLISTS", playlists.len());
+                crate::ui::ascii::paint_tab_header(
+                    ui,
+                    "PLAYLISTS",
+                    1,
+                    "All Playlists",
+                    Some(&stat),
+                    ap,
+                    theme.text_primary,
+                    |_| {},
+                );
+            }
             ui.horizontal(|ui| {
                 let switcher_w = (ui.available_width() - 136.0).max(80.0);
                 ScrollArea::horizontal()
@@ -317,20 +365,34 @@ pub fn render_playlist_detail(
                     );
                 }
 
-                ui.add_space(10.0);
+                let detail_ascii = (crate::ui::ascii::active_style(ui.ctx())
+                    == crate::config::AsciiStyle::Subtle)
+                    .then(|| crate::ui::ascii::AsciiPalette::from_theme(theme));
+                if detail_ascii.is_some() {
+                    ui.add_space(6.0);
+                    crate::ui::ascii::paint_detail_seam_divider(ui, theme);
+                    ui.add_space(6.0);
+                } else {
+                    ui.add_space(10.0);
+                }
 
                 // 4. Tidy 4-Column Track Table (# | Title | Album | Duration)
                 if tracks.is_empty() {
                     ui.vertical_centered(|ui| {
-                        ui.add_space(48.0);
-                        let (empty_icon_rect, _) =
-                            ui.allocate_exact_size(vec2(36.0, 36.0), Sense::hover());
-                        paint_icon(
-                            ui.painter(),
-                            Icon::Music,
-                            empty_icon_rect,
-                            palette.text_muted,
-                        );
+                        ui.add_space(36.0);
+                        if let Some(ref ap) = detail_ascii {
+                            crate::ui::ascii::paint_ascii_empty_state(ui, ap, "EMPTY PLAYLIST");
+                        } else {
+                            ui.add_space(12.0);
+                            let (empty_icon_rect, _) =
+                                ui.allocate_exact_size(vec2(36.0, 36.0), Sense::hover());
+                            paint_icon(
+                                ui.painter(),
+                                Icon::Music,
+                                empty_icon_rect,
+                                palette.text_muted,
+                            );
+                        }
                         ui.add_space(8.0);
                         ui.label(
                             RichText::new("Playlist is Empty")
@@ -442,13 +504,29 @@ pub fn render_playlist_hero_header(
     on_edit_playlist: &mut Option<i64>,
 ) {
     let palette = BentoPalette::from_theme(theme);
+    let ascii_pal = (crate::ui::ascii::active_style(ui.ctx()) == crate::config::AsciiStyle::Subtle)
+        .then(|| crate::ui::ascii::AsciiPalette::from_theme(theme));
     let header_height = 204.0;
     let avail_w = ui.available_width().max(260.0);
     let (header_rect, _) = ui.allocate_exact_size(vec2(avail_w, header_height), Sense::hover());
 
-    // Seamless full-bleed top-to-bottom tinted wash fading into bg_center
-    let wash_top = blend_surface(palette.bg_center, palette.accent, 0.18);
-    let wash_bottom = palette.bg_center;
+    // Seamless full-bleed top-to-bottom tinted wash fading into bg_center (translucent in Subtle ASCII so DotGrid shows)
+    let (wash_top, wash_bottom) = if ascii_pal.is_some() {
+        (
+            Color32::from_rgba_unmultiplied(
+                palette.accent.r(),
+                palette.accent.g(),
+                palette.accent.b(),
+                42,
+            ),
+            Color32::TRANSPARENT,
+        )
+    } else {
+        (
+            blend_surface(palette.bg_center, palette.accent, 0.18),
+            palette.bg_center,
+        )
+    };
     let mut mesh = egui::epaint::Mesh::default();
     let base_idx = mesh.vertices.len() as u32;
     mesh.colored_vertex(header_rect.left_top(), wash_top);
@@ -513,6 +591,9 @@ pub fn render_playlist_hero_header(
     }
     ui.painter()
         .rect_stroke(cover_rect, cover_rounding, Stroke::new(1.0_f32, palette.seam));
+    if let Some(ref ap) = ascii_pal {
+        crate::ui::ascii::paint_corner_brackets(ui.painter(), cover_rect, ap);
+    }
 
     if cover_resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -552,17 +633,26 @@ pub fn render_playlist_hero_header(
             text_ui.spacing_mut().item_spacing = vec2(0.0, 8.0);
 
             let total_duration = Playlist::formatted_total_duration(tracks);
-            let count_str = if tracks.len() == 1 {
-                "1 track".to_string()
+            if let Some(ref ap) = ascii_pal {
+                let spec = format!("PLAYLIST // {} TRACKS // {}", tracks.len(), total_duration);
+                text_ui.label(
+                    RichText::new(spec)
+                        .font(FontId::monospace(11.5))
+                        .color(ap.index_prefix),
+                );
             } else {
-                format!("{} tracks", tracks.len())
-            };
-            let summary_text = format!("{count_str} · {total_duration}");
-            text_ui.label(
-                RichText::new(summary_text)
-                    .size(13.0)
-                    .color(palette.text_muted),
-            );
+                let count_str = if tracks.len() == 1 {
+                    "1 track".to_string()
+                } else {
+                    format!("{} tracks", tracks.len())
+                };
+                let summary_text = format!("{count_str} · {total_duration}");
+                text_ui.label(
+                    RichText::new(summary_text)
+                        .size(13.0)
+                        .color(palette.text_muted),
+                );
+            }
 
             text_ui.add(
                 egui::Label::new(

@@ -52,11 +52,6 @@ pub fn render_genres(
         return;
     }
 
-    // Main Genres View Header & Action Bar
-    render_header_and_action_bar(ui, theme, db, state, is_running, progress, write_genre_tags);
-
-    ui.add_space(14.0);
-
     // Fetch genres with track counts from database
     let db_genres = db.get_all_genres_with_counts().unwrap_or_default();
 
@@ -96,8 +91,26 @@ pub fn render_genres(
         genre_list.retain(|(g, _)| g.to_lowercase().contains(&query));
     }
 
+    let ascii_pal = (crate::ui::ascii::active_style(ui.ctx()) == crate::config::AsciiStyle::Subtle)
+        .then(|| crate::ui::ascii::AsciiPalette::from_theme(theme));
+
+    // Main Genres View Header & Action Bar
+    render_header_and_action_bar(
+        ui,
+        theme,
+        db,
+        state,
+        is_running,
+        progress,
+        write_genre_tags,
+        genre_list.len(),
+        ascii_pal.as_ref(),
+    );
+
+    ui.add_space(14.0);
+
     if genre_list.is_empty() {
-        render_empty_genres(ui, theme, !query.is_empty());
+        render_empty_genres(ui, theme, !query.is_empty(), ascii_pal.as_ref());
         return;
     }
 
@@ -145,6 +158,9 @@ pub fn render_genres(
                                     Rounding::same(12.0_f32),
                                     Stroke::new(1.2_f32, theme.accent),
                                 );
+                                if let Some(ref ap) = ascii_pal {
+                                    crate::ui::ascii::paint_corner_brackets(ui.painter(), rect, ap);
+                                }
                             }
 
                             // Upper icon section
@@ -219,6 +235,16 @@ pub fn render_genres(
                             );
                             ui.painter().galley(count_pos, galley, theme.text_muted);
 
+                            if let Some(ref ap) = ascii_pal {
+                                ui.painter().text(
+                                    pos2(rect.max.x - 10.0, rect.min.y + 10.0),
+                                    egui::Align2::RIGHT_TOP,
+                                    format!("[{track_count}]"),
+                                    egui::FontId::monospace(10.0),
+                                    ap.index_prefix,
+                                );
+                            }
+
                             if resp.clicked() {
                                 state.selected_genre = Some(genre_name.clone());
                             }
@@ -229,6 +255,7 @@ pub fn render_genres(
         });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_header_and_action_bar(
     ui: &mut Ui,
     theme: &Theme,
@@ -237,21 +264,45 @@ fn render_header_and_action_bar(
     is_running: bool,
     progress: Option<(usize, usize)>,
     write_genre_tags: bool,
+    genre_count: usize,
+    ascii_pal: Option<&crate::ui::ascii::AsciiPalette>,
 ) {
+    if let Some(ap) = ascii_pal {
+        let stat = format!("{genre_count} GENRES");
+        crate::ui::ascii::paint_tab_header(
+            ui,
+            "LIBRARY",
+            6,
+            "Genres",
+            Some(&stat),
+            ap,
+            theme.text_primary,
+            |_| {},
+        );
+    }
+
     ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.label(
-                RichText::new("Genres")
-                    .size(22.0)
-                    .color(theme.text_primary)
-                    .strong(),
-            );
+        if ascii_pal.is_none() {
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new("Genres")
+                        .size(22.0)
+                        .color(theme.text_primary)
+                        .strong(),
+                );
+                ui.label(
+                    RichText::new("Browse music by genre or automatically fetch missing tags")
+                        .color(theme.text_muted)
+                        .size(12.5),
+                );
+            });
+        } else {
             ui.label(
                 RichText::new("Browse music by genre or automatically fetch missing tags")
                     .color(theme.text_muted)
-                    .size(12.5),
+                    .size(12.0),
             );
-        });
+        }
 
         ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
             if is_running {
@@ -615,9 +666,31 @@ fn render_genre_detail(
         });
 }
 
-fn render_empty_genres(ui: &mut Ui, theme: &Theme, is_filtered: bool) {
+fn render_empty_genres(
+    ui: &mut Ui,
+    theme: &Theme,
+    is_filtered: bool,
+    ascii_pal: Option<&crate::ui::ascii::AsciiPalette>,
+) {
     ui.vertical_centered(|ui| {
-        ui.add_space(60.0);
+        ui.add_space(48.0);
+        if let Some(ap) = ascii_pal {
+            let label = if is_filtered {
+                "NO MATCHING GENRES"
+            } else {
+                "NO GENRES FOUND"
+            };
+            crate::ui::ascii::paint_ascii_empty_state(ui, ap, label);
+            ui.add_space(6.0);
+            let hint = if is_filtered {
+                "Try a different search term"
+            } else {
+                "Click 'Fetch Missing Genres' above to identify and tag tracks"
+            };
+            ui.label(RichText::new(hint).size(12.0).color(theme.text_muted));
+            return;
+        }
+        ui.add_space(12.0);
         let (rect, _) = ui.allocate_exact_size(vec2(72.0, 72.0), egui::Sense::hover());
         ui.painter().rect_filled(rect, Rounding::same(16.0_f32), theme.card);
         ui.painter().rect_stroke(rect, Rounding::same(16.0_f32), Stroke::new(1.0_f32, theme.border));

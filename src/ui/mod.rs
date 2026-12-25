@@ -3964,6 +3964,7 @@ impl App for EclipseApp {
                 || self.updater.show_modal,
         );
         apply_bento_visuals(ctx, &palette);
+        ascii::set_active_style(ctx, self.cfg.appearance.ascii_style);
 
         self.updater.poll();
         if self.updater.is_busy() {
@@ -4202,11 +4203,14 @@ impl App for EclipseApp {
             && !self.cli_mode_active;
         let ascii_is_playing = self.player.engine.is_playing()
             || (self.player.playback_source.is_stream() && is_stream_playing);
+        let ascii_live_tab = matches!(self.current_tab, NavTab::Home | NavTab::NowPlaying);
+        let ascii_decaying = self.ascii_cache.spectrum.is_decaying();
         if let Some(ascii_interval) = ascii::ascii_repaint_interval(
             self.cfg.appearance.ascii_style,
             ascii_window_visible,
-            self.current_tab == NavTab::Home,
+            ascii_live_tab,
             ascii_is_playing,
+            ascii_decaying,
         ) {
             ctx.request_repaint_after(ascii_interval);
         }
@@ -5052,6 +5056,15 @@ impl App for EclipseApp {
                     palette.panel_frame()
                 };
                 center_frame.show(&mut center_ui, |ui| {
+                    if self.cfg.appearance.ascii_style == crate::config::AsciiStyle::Subtle {
+                        let dot_pal = ascii::AsciiPalette::from_theme(&self.theme);
+                        ascii::paint_dot_grid(
+                            ui.painter(),
+                            center_rect,
+                            &dot_pal,
+                            &mut self.ascii_cache,
+                        );
+                    }
                     match self.current_tab {
                                 NavTab::Home => {
                                     render_home_with_ascii(
@@ -5070,7 +5083,8 @@ impl App for EclipseApp {
                                     );
                                 }
                                 NavTab::NowPlaying => {
-                                    render_now_playing_with_plugins(
+                                    let ascii_style = self.cfg.appearance.ascii_style;
+                                    render_now_playing_with_ascii(
                                         ui,
                                         &mut self.player,
                                         &self.theme,
@@ -5078,6 +5092,8 @@ impl App for EclipseApp {
                                         Some(&self.stream_controller),
                                         Some(&mut self.cfg),
                                         Some(&mut self.plugin_manager),
+                                        ascii_style,
+                                        Some(&mut self.ascii_cache),
                                     );
                                 }
                                 NavTab::Songs => {

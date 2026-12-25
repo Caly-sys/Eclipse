@@ -513,72 +513,90 @@ fn render_explore_topbar(
     palette: &BentoPalette,
     state: &mut StreamsViewState,
 ) {
+    let ascii_pal = (crate::ui::ascii::active_style(ui.ctx()) == crate::config::AsciiStyle::Subtle)
+        .then(|| crate::ui::ascii::AsciiPalette::from_theme(theme));
+
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing = vec2(0.0, 10.0);
 
-        ui.horizontal(|ui| {
-            ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing = vec2(20.0, 0.0);
-                let tabs = [
-                    (ExploreTab::ImportUrl, "Import URL"),
-                    (ExploreTab::Search, "Search"),
-                    (ExploreTab::Charts, "Explore"),
-                ];
-                for (tab, label) in tabs {
-                    let is_active = state.active_tab == tab;
-                    let text_col = if is_active {
-                        palette.text_primary
-                    } else {
-                        palette.text_muted
-                    };
-                    let font = FontId::proportional(13.0);
-                    let galley = ui
-                        .painter()
-                        .layout_no_wrap(label.to_string(), font.clone(), text_col);
-                    let w = galley.size().x + 8.0;
-                    let (rect, resp) = ui.allocate_exact_size(vec2(w, 30.0), Sense::click());
-                    if resp.hovered() {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                    }
-                    let fg = if is_active {
-                        palette.text_primary
-                    } else if resp.hovered() {
-                        palette.text_secondary
-                    } else {
-                        palette.text_muted
-                    };
-                    let g = ui.painter().layout_no_wrap(label.to_string(), font, fg);
-                    ui.painter().galley(
-                        pos2(
-                            rect.center().x - g.size().x * 0.5,
-                            rect.center().y - g.size().y * 0.5 - 1.0,
-                        ),
-                        g,
-                        fg,
+        let paint_tabs = |ui: &mut Ui| {
+            ui.spacing_mut().item_spacing = vec2(20.0, 0.0);
+            let tabs = [
+                (ExploreTab::ImportUrl, "Import URL"),
+                (ExploreTab::Search, "Search"),
+                (ExploreTab::Charts, "Explore"),
+            ];
+            for (tab, label) in tabs {
+                let is_active = state.active_tab == tab;
+                let text_col = if is_active {
+                    palette.text_primary
+                } else {
+                    palette.text_muted
+                };
+                let font = FontId::proportional(13.0);
+                let galley = ui
+                    .painter()
+                    .layout_no_wrap(label.to_string(), font.clone(), text_col);
+                let w = galley.size().x + 8.0;
+                let (rect, resp) = ui.allocate_exact_size(vec2(w, 30.0), Sense::click());
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                let fg = if is_active {
+                    palette.text_primary
+                } else if resp.hovered() {
+                    palette.text_secondary
+                } else {
+                    palette.text_muted
+                };
+                let g = ui.painter().layout_no_wrap(label.to_string(), font, fg);
+                ui.painter().galley(
+                    pos2(
+                        rect.center().x - g.size().x * 0.5,
+                        rect.center().y - g.size().y * 0.5 - 1.0,
+                    ),
+                    g,
+                    fg,
+                );
+                if is_active {
+                    let line_rect = Rect::from_min_max(
+                        pos2(rect.min.x + 2.0, rect.max.y - 2.0),
+                        pos2(rect.max.x - 2.0, rect.max.y),
                     );
-                    if is_active {
-                        let line_rect = Rect::from_min_max(
-                            pos2(rect.min.x + 2.0, rect.max.y - 2.0),
-                            pos2(rect.max.x - 2.0, rect.max.y),
-                        );
-                        ui.painter()
-                            .rect_filled(line_rect, Rounding::same(1.0), palette.accent);
-                    }
-                    if resp.clicked() {
-                        state.active_tab = tab;
-                        state.drilldown = None;
-                        if tab == ExploreTab::Charts
-                            && stream_controller.deezer.charts.is_none()
-                            && !stream_controller.deezer.charts_loading
-                            && cfg!(not(test))
-                        {
-                            state.charts_requested = true;
-                            stream_controller.load_deezer_charts(state.active_genre_id);
-                        }
+                    ui.painter()
+                        .rect_filled(line_rect, Rounding::same(1.0), palette.accent);
+                }
+                if resp.clicked() {
+                    state.active_tab = tab;
+                    state.drilldown = None;
+                    if tab == ExploreTab::Charts
+                        && stream_controller.deezer.charts.is_none()
+                        && !stream_controller.deezer.charts_loading
+                        && cfg!(not(test))
+                    {
+                        state.charts_requested = true;
+                        stream_controller.load_deezer_charts(state.active_genre_id);
                     }
                 }
+            }
+        };
+
+        if let Some(ref ap) = ascii_pal {
+            crate::ui::ascii::paint_tab_header(
+                ui,
+                "STREAM",
+                1,
+                "Explore",
+                None,
+                ap,
+                palette.text_primary,
+                paint_tabs,
+            );
+        } else {
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(egui::Align::Center), paint_tabs);
             });
-        });
+        }
 
         if let Some((ref msg, is_err)) = state.status_msg {
             render_status_banner(ui, msg, is_err, theme);
@@ -1243,6 +1261,7 @@ fn render_charts_tab(
         render_top_albums_shelf(
             ui,
             &bundle.albums,
+            theme,
             palette,
             art_manager,
             state,
@@ -1552,28 +1571,42 @@ fn render_hero_banner(
 fn render_top_albums_shelf(
     ui: &mut Ui,
     albums: &[DeezerAlbumSummary],
+    theme: &Theme,
     palette: &BentoPalette,
     art_manager: &mut AlbumArtManager,
     state: &mut StreamsViewState,
     stream_controller: &mut StreamController,
 ) {
     let avail_w = ui.available_width().max(180.0);
+    let ascii_pal = (crate::ui::ascii::active_style(ui.ctx()) == crate::config::AsciiStyle::Subtle)
+        .then(|| crate::ui::ascii::AsciiPalette::from_theme(theme));
 
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
-            ui.label(
-                RichText::new("CHARTS")
-                    .size(10.0)
-                    .color(palette.text_muted)
-                    .strong(),
-            );
-            ui.label(
-                RichText::new("Top Albums")
-                    .size(18.0)
-                    .color(palette.text_primary)
-                    .strong(),
-            );
+            if let Some(ref ap) = ascii_pal {
+                crate::ui::ascii::paint_ascii_section_header(
+                    ui,
+                    "01",
+                    "TOP ALBUMS",
+                    13.0,
+                    palette.text_primary,
+                    ap,
+                );
+            } else {
+                ui.label(
+                    RichText::new("CHARTS")
+                        .size(10.0)
+                        .color(palette.text_muted)
+                        .strong(),
+                );
+                ui.label(
+                    RichText::new("Top Albums")
+                        .size(18.0)
+                        .color(palette.text_primary)
+                        .strong(),
+                );
+            }
         });
 
         ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1754,6 +1787,10 @@ fn render_frameless_album_tile_with_meta(
                     ic_rect,
                     contrast_text_for(palette.accent),
                 );
+                if crate::ui::ascii::active_style(tui.ctx()) == crate::config::AsciiStyle::Subtle {
+                    let bracket_pal = crate::ui::ascii::AsciiPalette::from_bento_palette(palette);
+                    crate::ui::ascii::paint_corner_brackets(tui.painter(), art_rect, &bracket_pal);
+                }
             }
 
             tui.allocate_ui_with_layout(
@@ -1818,12 +1855,24 @@ fn render_top_tracks_column(
 
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
-                ui.label(
-                    RichText::new("Top Tracks")
-                        .size(18.0)
-                        .color(palette.text_primary)
-                        .strong(),
-                );
+                if crate::ui::ascii::active_style(ui.ctx()) == crate::config::AsciiStyle::Subtle {
+                    let ap = crate::ui::ascii::AsciiPalette::from_theme(theme);
+                    crate::ui::ascii::paint_ascii_section_header(
+                        ui,
+                        "02",
+                        "TOP TRACKS",
+                        13.0,
+                        palette.text_primary,
+                        &ap,
+                    );
+                } else {
+                    ui.label(
+                        RichText::new("Top Tracks")
+                            .size(18.0)
+                            .color(palette.text_primary)
+                            .strong(),
+                    );
+                }
 
                 if !bundle.tracks.is_empty() {
                     ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2633,6 +2682,9 @@ fn render_collection_detail_view(
     art_manager: &mut AlbumArtManager,
     playlists: &[Playlist],
 ) {
+    let ascii_pal = (crate::ui::ascii::active_style(ui.ctx()) == crate::config::AsciiStyle::Subtle)
+        .then(|| crate::ui::ascii::AsciiPalette::from_theme(theme));
+
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing = vec2(0.0, 14.0);
 
@@ -2648,16 +2700,28 @@ fn render_collection_detail_view(
                 Rounding::same(10.0),
                 palette,
             );
+            if let Some(ref ap) = ascii_pal {
+                crate::ui::ascii::paint_corner_brackets(ui.painter(), cover_rect, ap);
+            }
             ui.add_space(16.0);
 
             ui.vertical(|meta| {
                 meta.spacing_mut().item_spacing = vec2(0.0, 4.0);
-                meta.label(
-                    RichText::new(overline)
-                        .size(10.5)
-                        .color(palette.text_muted)
-                        .strong(),
-                );
+                if let Some(ref ap) = ascii_pal {
+                    meta.label(
+                        RichText::new(format!("{} // {} TRACKS", overline.to_uppercase(), tracks.len()))
+                            .font(FontId::monospace(10.5))
+                            .color(ap.index_prefix)
+                            .strong(),
+                    );
+                } else {
+                    meta.label(
+                        RichText::new(overline)
+                            .size(10.5)
+                            .color(palette.text_muted)
+                            .strong(),
+                    );
+                }
                 meta.add(
                     egui::Label::new(
                         RichText::new(title_text)
@@ -2720,6 +2784,10 @@ fn render_collection_detail_view(
                 });
             });
         });
+
+        if ascii_pal.is_some() {
+            crate::ui::ascii::paint_detail_seam_divider(ui, theme);
+        }
 
         if tracks.is_empty() {
             render_explore_empty(ui, palette, empty_heading, empty_body, None);
@@ -2947,6 +3015,9 @@ fn render_artist_detail(
         ui.available_width().max(240.0)
     };
 
+    let ascii_pal = (crate::ui::ascii::active_style(ui.ctx()) == crate::config::AsciiStyle::Subtle)
+        .then(|| crate::ui::ascii::AsciiPalette::from_theme(theme));
+
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing = vec2(0.0, 14.0);
 
@@ -2962,6 +3033,14 @@ fn render_artist_detail(
                 Rounding::same(56.0),
                 palette,
             );
+            if let Some(ref ap) = ascii_pal {
+                crate::ui::ascii::paint_hover_ring(
+                    ui.painter(),
+                    avatar_rect.center(),
+                    avatar_rect.width() * 0.5,
+                    ap,
+                );
+            }
             ui.add_space(16.0);
 
             let meta_w = (avail_w - 112.0 - 16.0).max(160.0);
@@ -2970,12 +3049,22 @@ fn render_artist_detail(
                 Layout::top_down(egui::Align::Min),
                 |meta| {
                     meta.spacing_mut().item_spacing = vec2(0.0, 4.0);
-                    meta.label(
-                        RichText::new("ARTIST")
-                            .size(10.5)
-                            .color(palette.text_muted)
-                            .strong(),
-                    );
+                    if let Some(ref ap) = ascii_pal {
+                        let total = detail.all_tracks.len().max(detail.top_tracks.len());
+                        meta.label(
+                            RichText::new(format!("ARTIST // {total} TRACKS"))
+                                .font(FontId::monospace(10.5))
+                                .color(ap.index_prefix)
+                                .strong(),
+                        );
+                    } else {
+                        meta.label(
+                            RichText::new("ARTIST")
+                                .size(10.5)
+                                .color(palette.text_muted)
+                                .strong(),
+                        );
+                    }
                     meta.add(
                         egui::Label::new(
                             RichText::new(artist_name)
@@ -3086,6 +3175,10 @@ fn render_artist_detail(
                 },
             );
         });
+
+        if ascii_pal.is_some() {
+            crate::ui::ascii::paint_detail_seam_divider(ui, theme);
+        }
 
         // Segmented sub-bar: Top Tracks | All Songs | Albums (N)
         let albums_count = detail
@@ -3292,12 +3385,24 @@ fn render_album_cards_section(
 ) {
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing = vec2(0.0, 12.0);
-        ui.label(
-            RichText::new(heading)
-                .size(18.0)
-                .color(palette.text_primary)
-                .strong(),
-        );
+        if crate::ui::ascii::active_style(ui.ctx()) == crate::config::AsciiStyle::Subtle {
+            let ap = crate::ui::ascii::AsciiPalette::from_bento_palette(palette);
+            crate::ui::ascii::paint_ascii_section_header(
+                ui,
+                "03",
+                &heading.to_uppercase(),
+                13.0,
+                palette.text_primary,
+                &ap,
+            );
+        } else {
+            ui.label(
+                RichText::new(heading)
+                    .size(18.0)
+                    .color(palette.text_primary)
+                    .strong(),
+            );
+        }
 
         let avail_w = ui.available_width().max(160.0);
         let spacing = 16.0_f32;
@@ -3339,12 +3444,24 @@ fn render_artist_cards_section(
 ) {
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing = vec2(0.0, 12.0);
-        ui.label(
-            RichText::new(heading)
-                .size(18.0)
-                .color(palette.text_primary)
-                .strong(),
-        );
+        if crate::ui::ascii::active_style(ui.ctx()) == crate::config::AsciiStyle::Subtle {
+            let ap = crate::ui::ascii::AsciiPalette::from_bento_palette(palette);
+            crate::ui::ascii::paint_ascii_section_header(
+                ui,
+                "03",
+                &heading.to_uppercase(),
+                13.0,
+                palette.text_primary,
+                &ap,
+            );
+        } else {
+            ui.label(
+                RichText::new(heading)
+                    .size(18.0)
+                    .color(palette.text_primary)
+                    .strong(),
+            );
+        }
 
         let avail_w = ui.available_width().max(140.0);
         let spacing = 14.0_f32;
@@ -3402,6 +3519,18 @@ fn render_artist_cards_section(
                             );
 
                             if resp.hovered() {
+                                if crate::ui::ascii::active_style(aui.ctx())
+                                    == crate::config::AsciiStyle::Subtle
+                                {
+                                    let ring_pal =
+                                        crate::ui::ascii::AsciiPalette::from_bento_palette(palette);
+                                    crate::ui::ascii::paint_hover_ring(
+                                        aui.painter(),
+                                        img_rect.center(),
+                                        img_side * 0.5,
+                                        &ring_pal,
+                                    );
+                                }
                                 aui.painter().circle_stroke(
                                     img_rect.center(),
                                     img_side * 0.5,
@@ -4175,19 +4304,30 @@ fn render_explore_empty(
         .inner_margin(egui::Margin::symmetric(16.0, 18.0))
         .show(ui, |ui| {
             ui.vertical_centered(|ui| {
-                render_icon(ui, Icon::Disc, 22.0, palette.text_muted);
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new(heading)
-                        .size(14.5)
-                        .color(palette.text_primary)
-                        .strong(),
-                );
-                ui.label(
-                    RichText::new(body)
-                        .size(12.0)
-                        .color(palette.text_secondary),
-                );
+                if crate::ui::ascii::active_style(ui.ctx()) == crate::config::AsciiStyle::Subtle {
+                    let ap = crate::ui::ascii::AsciiPalette::from_bento_palette(palette);
+                    crate::ui::ascii::paint_ascii_empty_state(ui, &ap, "NO RESULTS");
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(body)
+                            .size(12.0)
+                            .color(palette.text_secondary),
+                    );
+                } else {
+                    render_icon(ui, Icon::Disc, 22.0, palette.text_muted);
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(heading)
+                            .size(14.5)
+                            .color(palette.text_primary)
+                            .strong(),
+                    );
+                    ui.label(
+                        RichText::new(body)
+                            .size(12.0)
+                            .color(palette.text_secondary),
+                    );
+                }
                 if let Some(lbl) = action_label {
                     ui.add_space(8.0);
                     if ghost_pill_button(ui, lbl, Some(Icon::Refresh), palette).clicked() {

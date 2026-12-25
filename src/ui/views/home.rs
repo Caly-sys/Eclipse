@@ -226,13 +226,25 @@ pub fn render_home_with_ascii(
     );
 
     let mut mesh = egui::Mesh::default();
+    let subtle_ascii = ascii_pal.is_some();
     for i in 0..=9 {
         let t = i as f32 / 9.0;
         let strength = (1.0 - t).powf(2.4) * 0.16;
-        let r = lerp_channel(palette.bg_center.r(), palette.accent.r(), strength);
-        let g = lerp_channel(palette.bg_center.g(), palette.accent.g(), strength);
-        let b = lerp_channel(palette.bg_center.b(), palette.accent.b(), strength);
-        let color = Color32::from_rgb(r, g, b);
+        let color = if subtle_ascii {
+            // Translucent blend so the global CentralPanel DotGrid remains visible through the wash
+            let alpha = (strength * 255.0).round().clamp(0.0, 255.0) as u8;
+            Color32::from_rgba_unmultiplied(
+                palette.accent.r(),
+                palette.accent.g(),
+                palette.accent.b(),
+                alpha,
+            )
+        } else {
+            let r = lerp_channel(palette.bg_center.r(), palette.accent.r(), strength);
+            let g = lerp_channel(palette.bg_center.g(), palette.accent.g(), strength);
+            let b = lerp_channel(palette.bg_center.b(), palette.accent.b(), strength);
+            Color32::from_rgb(r, g, b)
+        };
 
         let y = gradient_rect.top() + gradient_h * t;
         mesh.vertices.push(egui::epaint::Vertex {
@@ -257,11 +269,6 @@ pub fn render_home_with_ascii(
     }
 
     ui.painter().with_clip_rect(full_rect).add(egui::Shape::mesh(mesh));
-
-    // 1.5. Full-canvas Subtle ASCII dot grid strictly behind ScrollArea, greeting, and cards
-    if let (Some(ap), Some(cache)) = (ascii_pal, ascii_cache.as_deref_mut()) {
-        crate::ui::ascii::paint_dot_grid(ui.painter(), full_rect, &ap, cache);
-    }
 
     // 2. ScrollArea with clean internal content padding (24.0px horizontal, 20.0px top)
     ScrollArea::vertical()

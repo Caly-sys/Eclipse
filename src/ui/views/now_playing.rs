@@ -45,7 +45,34 @@ pub fn render_now_playing_with_plugins(
     cfg: Option<&mut AppConfig>,
     plugin_manager: Option<&mut PluginManager>,
 ) {
+    render_now_playing_with_ascii(
+        ui,
+        player,
+        theme,
+        art_manager,
+        stream_controller,
+        cfg,
+        plugin_manager,
+        crate::ui::ascii::active_style(ui.ctx()),
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_now_playing_with_ascii(
+    ui: &mut Ui,
+    player: &mut PlayerController,
+    theme: &Theme,
+    art_manager: &mut AlbumArtManager,
+    stream_controller: Option<&StreamController>,
+    cfg: Option<&mut AppConfig>,
+    plugin_manager: Option<&mut PluginManager>,
+    ascii_style: crate::config::AsciiStyle,
+    mut ascii_cache: Option<&mut crate::ui::ascii::AsciiCache>,
+) {
     let palette = theme.bento_palette();
+    let ascii_pal = (ascii_style == crate::config::AsciiStyle::Subtle)
+        .then(|| crate::ui::ascii::AsciiPalette::from_theme(theme));
 
     let outer_margin = egui::Margin {
         top: 20.0,
@@ -57,6 +84,34 @@ pub fn render_now_playing_with_plugins(
     egui::Frame::none()
         .inner_margin(outer_margin)
         .show(ui, |ui| {
+            if let Some(ref ap) = ascii_pal {
+                let stat = if player.playback_source.is_stream() {
+                    player
+                        .active_stream_track
+                        .as_ref()
+                        .map(|s| format!("STREAM // {}", s.provider.to_uppercase()))
+                        .unwrap_or_else(|| "STANDBY".to_string())
+                } else if let Some(track) = player.current_track() {
+                    format!(
+                        "{} // {}",
+                        track.format.to_uppercase(),
+                        track.bit_depth_sample_rate_str().to_uppercase()
+                    )
+                } else {
+                    "STANDBY".to_string()
+                };
+                crate::ui::ascii::paint_tab_header(
+                    ui,
+                    "LIBRARY",
+                    2,
+                    "Now Playing",
+                    Some(&stat),
+                    ap,
+                    palette.text_primary,
+                    |_| {},
+                );
+            }
+
             if player.playback_source.is_stream() {
                 if let Some(stream_track) = player.active_stream_track.clone() {
                     render_stream_now_playing(ui, &stream_track, player, theme, &palette, stream_controller);
@@ -82,7 +137,16 @@ pub fn render_now_playing_with_plugins(
                             // Top row: Cover Art + Synced Lyrics side-by-side (50/50)
                             ui.columns(2, |cols| {
                                 cols[0].set_clip_rect(cols[0].clip_rect().intersect(cols[0].max_rect()));
-                                top_rects[0] = render_track_info_card(&mut cols[0], &track, &palette, art_manager);
+                                top_rects[0] = render_track_info_card(
+                                    &mut cols[0],
+                                    &track,
+                                    player,
+                                    theme,
+                                    &palette,
+                                    art_manager,
+                                    ascii_pal.as_ref(),
+                                    ascii_cache.take(),
+                                );
 
                                 cols[1].set_clip_rect(cols[1].clip_rect().intersect(cols[1].max_rect()));
                                 top_rects[1] = render_synced_lyrics_card(&mut cols[1], player, &track, pos_ms, theme, &palette);
@@ -117,7 +181,16 @@ pub fn render_now_playing_with_plugins(
 
                     ui.columns(3, |cols| {
                         cols[0].set_clip_rect(cols[0].clip_rect().intersect(cols[0].max_rect()));
-                        col_rects[0] = render_track_info_card(&mut cols[0], &track, &palette, art_manager);
+                        col_rects[0] = render_track_info_card(
+                            &mut cols[0],
+                            &track,
+                            player,
+                            theme,
+                            &palette,
+                            art_manager,
+                            ascii_pal.as_ref(),
+                            ascii_cache.take(),
+                        );
 
                         cols[1].set_clip_rect(cols[1].clip_rect().intersect(cols[1].max_rect()));
                         col_rects[1] = render_synced_lyrics_card(&mut cols[1], player, &track, pos_ms, theme, &palette);
@@ -151,12 +224,22 @@ pub fn render_now_playing_with_plugins(
             } else {
                 ui.centered_and_justified(|ui| {
                     ui.vertical_centered(|ui| {
-                        let (icon_rect, _) = ui.allocate_exact_size(vec2(40.0, 40.0), egui::Sense::hover());
-                        paint_icon(ui.painter(), Icon::Disc, icon_rect, palette.text_muted);
-                        ui.add_space(8.0);
-                        ui.label(RichText::new("Nothing Playing").size(20.0).color(palette.text_muted));
-                        ui.add_space(8.0);
-                        ui.label(RichText::new("Select a song from Songs or Home to start listening.").color(palette.text_secondary));
+                        if let Some(ref ap) = ascii_pal {
+                            crate::ui::ascii::paint_ascii_empty_state(ui, ap, "NOTHING PLAYING");
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new("Select a song from Songs or Home to start listening.")
+                                    .size(12.0)
+                                    .color(palette.text_secondary),
+                            );
+                        } else {
+                            let (icon_rect, _) = ui.allocate_exact_size(vec2(40.0, 40.0), egui::Sense::hover());
+                            paint_icon(ui.painter(), Icon::Disc, icon_rect, palette.text_muted);
+                            ui.add_space(8.0);
+                            ui.label(RichText::new("Nothing Playing").size(20.0).color(palette.text_muted));
+                            ui.add_space(8.0);
+                            ui.label(RichText::new("Select a song from Songs or Home to start listening.").color(palette.text_secondary));
+                        }
                     });
                 });
             }
@@ -164,11 +247,16 @@ pub fn render_now_playing_with_plugins(
 }
 
 /// Column 1: Artwork, Track Info, Technical Badges
+#[allow(clippy::too_many_arguments)]
 fn render_track_info_card(
     ui: &mut Ui,
     track: &crate::library::Track,
+    player: &PlayerController,
+    theme: &Theme,
     palette: &BentoPalette,
     art_manager: &mut AlbumArtManager,
+    ascii_pal: Option<&crate::ui::ascii::AsciiPalette>,
+    ascii_cache: Option<&mut crate::ui::ascii::AsciiCache>,
 ) -> Option<Rect> {
     ui.spacing_mut().item_spacing = vec2(0.0, 12.0);
 
@@ -190,6 +278,17 @@ fn render_track_info_card(
 
             // Ambient glow behind album art card matching active accent
             let (rect, _) = ui.allocate_exact_size(art_size, egui::Sense::hover());
+
+            // Faint polar reticle rings behind artwork (no corona/disc, strictly clipped to card)
+            if let Some(ap) = ascii_pal {
+                crate::ui::ascii::paint_polar_reticle(
+                    ui.painter(),
+                    rect.center(),
+                    card_width * 0.44,
+                    ap,
+                    false,
+                );
+            }
 
             // Soft dark ambient shadow translated downward
             let shadow_rect = rect.translate(vec2(0.0, 4.0));
@@ -222,6 +321,10 @@ fn render_track_info_card(
                 );
                 let icon_box = Rect::from_center_size(rect.center(), vec2(art_size.x * 0.36, art_size.x * 0.36));
                 paint_icon(ui.painter(), Icon::Disc, icon_box, palette.accent);
+            }
+
+            if let Some(ap) = ascii_pal {
+                crate::ui::ascii::paint_corner_brackets(ui.painter(), rect, ap);
             }
 
             ui.add_space(14.0);
@@ -297,6 +400,29 @@ fn render_track_info_card(
                     );
                 }
             });
+
+            // Wider real-FFT pinpoint dot-matrix spectrum tucked neatly into open bottom space
+            if let (Some(ap), Some(cache)) = (ascii_pal, ascii_cache) {
+                let spec_w = ui.available_width();
+                let spec_h = ui.available_height().min(34.0);
+                if spec_w >= 140.0 && spec_h >= 20.0 {
+                    ui.add_space(6.0);
+                    let (spec_rect, _) =
+                        ui.allocate_exact_size(vec2(spec_w, spec_h.min(30.0)), egui::Sense::hover());
+                    let cover_accent = art_manager.adaptive_accent(&track.path);
+                    let spec_pal = ap.with_cover_accent(cover_accent, theme);
+                    let time_sec = ui.ctx().input(|i| i.time);
+                    crate::ui::ascii::paint_ascii_spectrum(
+                        ui.painter(),
+                        spec_rect,
+                        &player.visualizer.band_values,
+                        player.engine.is_playing(),
+                        &spec_pal,
+                        &mut cache.spectrum,
+                        time_sec,
+                    );
+                }
+            }
         });
     });
 
@@ -1495,6 +1621,19 @@ fn render_stream_info_card(
             let art_size = vec2(card_width, card_width);
 
             let (rect, _) = ui.allocate_exact_size(art_size, egui::Sense::hover());
+            let stream_ascii_pal =
+                (crate::ui::ascii::active_style(ui.ctx()) == crate::config::AsciiStyle::Subtle)
+                    .then(|| crate::ui::ascii::AsciiPalette::from_bento_palette(palette));
+
+            if let Some(ref ap) = stream_ascii_pal {
+                crate::ui::ascii::paint_polar_reticle(
+                    ui.painter(),
+                    rect.center(),
+                    card_width * 0.44,
+                    ap,
+                    false,
+                );
+            }
 
             let prov_color = match track.provider.to_lowercase().as_str() {
                 "spotify" => Color32::from_rgb(30, 215, 96),
@@ -1523,6 +1662,9 @@ fn render_stream_info_card(
                 Rounding::same(12.0),
                 Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 28)),
             );
+            if let Some(ref ap) = stream_ascii_pal {
+                crate::ui::ascii::paint_corner_brackets(ui.painter(), rect, ap);
+            }
             let icon_box = Rect::from_center_size(rect.center(), vec2(art_size.x * 0.38, art_size.x * 0.38));
             paint_icon(ui.painter(), prov_icon, icon_box, prov_color);
 

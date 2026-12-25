@@ -18,6 +18,7 @@ use egui::{
 };
 
 use crate::config::AsciiStyle;
+use crate::ui::bento_theme::BentoPalette;
 use crate::ui::theme::{contrast_text_for, Theme};
 
 /// Strict ASCII glyph set for the sparse stepped seam divider.
@@ -36,11 +37,28 @@ const FLAT_SEAM_LUM_EPSILON: f32 = 0.03;
 /// Minimum perceptual luminance separation between `spectrum_body` and `card_bg`.
 const MIN_SPECTRUM_LUM_DELTA: f32 = 0.24;
 
-/// Repaint interval (ms) for active Home dot-matrix spectrum updates (~30 fps).
-pub const SPECTRUM_STEP_MS: u64 = 33;
+/// Repaint interval (ms) for active Home / Now Playing dot-matrix spectrum updates (~20 fps).
+pub const SPECTRUM_STEP_MS: u64 = 48;
 
 /// Repaint interval (ms) for calm idle seam divider stepping (~8.3 fps).
 pub const SEAM_STEP_MS: u64 = 120;
+
+const ASCII_STYLE_CTX_KEY: &str = "eclipse_ascii_active_style";
+const ASCII_DETAIL_SEAM_CTX_KEY: &str = "eclipse_ascii_detail_seam_cache";
+
+/// Stores the active [`AsciiStyle`] in `egui`'s per-frame temp memory for read-only
+/// access across views without threading boilerplate flags through every signature.
+pub fn set_active_style(ctx: &Context, style: AsciiStyle) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new(ASCII_STYLE_CTX_KEY), style));
+}
+
+/// Reads the active [`AsciiStyle`] from `egui`'s temp memory (defaults to `AsciiStyle::Off`).
+pub fn active_style(ctx: &Context) -> AsciiStyle {
+    ctx.data(|d| {
+        d.get_temp::<AsciiStyle>(egui::Id::new(ASCII_STYLE_CTX_KEY))
+            .unwrap_or(AsciiStyle::Off)
+    })
+}
 
 /// Deterministic 8x8 Bayer ordered-dither threshold matrix.
 const BAYER_8X8: [[u8; 8]; 8] = [
@@ -155,16 +173,53 @@ fn ensure_min_lum_delta(fg: Color32, bg: Color32, fallback: Color32, min_delta: 
 impl AsciiPalette {
     /// Derives every ASCII overlay color strictly from the active theme's semantic tokens.
     pub fn from_theme(theme: &Theme) -> Self {
-        let main_bg = opaque_rgb(theme.bg_canvas);
-        let banner_bg = opaque_rgb(theme.bg_canvas);
-        let card_bg = opaque_rgb(theme.bg_surface);
-        let player_bar_bg = opaque_rgb(theme.bg_player_bar);
-        let surface_raised = opaque_rgb(theme.surface_hover);
-        let text_primary = opaque_rgb(theme.text_primary);
-        let text_muted = opaque_rgb(theme.text_muted);
-        let border_subtle = opaque_rgb(theme.border_frame);
+        Self::from_tokens(
+            theme.bg_canvas,
+            theme.bg_surface,
+            theme.bg_player_bar,
+            theme.surface_hover,
+            theme.text_primary,
+            theme.text_muted,
+            theme.border_frame,
+            theme.accent,
+        )
+    }
+
+    /// Derives every ASCII overlay color from an active [`BentoPalette`] when `&Theme` is not in scope.
+    pub fn from_bento_palette(palette: &BentoPalette) -> Self {
+        Self::from_tokens(
+            palette.bg_center,
+            palette.bg_card,
+            palette.bg_player_bar,
+            palette.bg_card_hover,
+            palette.text_primary,
+            palette.text_muted,
+            palette.seam,
+            palette.accent,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_tokens(
+        main_bg: Color32,
+        card_bg: Color32,
+        player_bar_bg: Color32,
+        surface_raised: Color32,
+        text_primary: Color32,
+        text_muted: Color32,
+        border_subtle: Color32,
+        accent: Color32,
+    ) -> Self {
+        let main_bg = opaque_rgb(main_bg);
+        let banner_bg = main_bg;
+        let card_bg = opaque_rgb(card_bg);
+        let player_bar_bg = opaque_rgb(player_bar_bg);
+        let surface_raised = opaque_rgb(surface_raised);
+        let text_primary = opaque_rgb(text_primary);
+        let text_muted = opaque_rgb(text_muted);
+        let border_subtle = opaque_rgb(border_subtle);
         let border_strong = blend_rgb(border_subtle, text_muted, 0.35);
-        let accent = opaque_rgb(theme.accent);
+        let accent = opaque_rgb(accent);
         let is_dark = perceived_luminance(main_bg) < 0.5;
 
         // Polarity-aware corona, reticle, dot grid, brackets, and seam glyphs
@@ -334,7 +389,7 @@ pub fn generate_dithered_eclipse_image(size: usize) -> ColorImage {
     }
 }
 
-/// Persistent zero-allocation state for the Home dot-matrix spectrum.
+/// Persistent zero-allocation state for the Home / Now Playing dot-matrix spectrum.
 #[derive(Default)]
 pub struct AsciiSpectrumState {
     smoothed: Vec<f32>,
@@ -346,15 +401,37 @@ pub struct AsciiSpectrumState {
     initialized: bool,
 }
 
-/// Cached stepped seam cells & glyph `Galley` for the bottom playback bar seam.
-#[derive(Default)]
-pub struct AsciiSeamCache {
-    last_cols: usize,
+impl AsciiSpectrumState {
+    /// Returns `true` while any smoothed column or floating peak is still decaying back to zero.
+    pub fn is_decaying(&self) -> bool {
+        self.smoothed.iter().any(|&v| v > 0.0) || self.peaks.iter().any(|&v| v > 0.0)
+    }
+}
+
+const MAX_SEAM_CACHE_SLOTS: usize = 4;
+
+#[derive(Clone)]
+struct SeamCacheSlot {
+    cols: usize,
     last_tick: u64,
     last_theme_key: AsciiThemeKey,
     // -1: seam_bottom steps into top half; +1: seam_top steps into bottom half; 0: flat
     step_dirs: Vec<i8>,
     galley: Option<Arc<Galley>>,
+}
+
+/// Multi-width cached stepped seam cells & glyph `Galley` so the full-width bottom
+/// player bar and narrower detail-view headers never evict each other within a frame.
+#[derive(Default, Clone)]
+pub struct AsciiSeamCache {
+    slots: Vec<SeamCacheSlot>,
+}
+
+impl AsciiSeamCache {
+    /// Returns how many distinct width buckets are currently retained in cache.
+    pub fn cached_width_count(&self) -> usize {
+        self.slots.len()
+    }
 }
 
 /// Top-level UI cache holding white-alpha GPU textures and reusable ASCII galley caches.
@@ -408,16 +485,20 @@ impl AsciiCache {
 
 /// Computes the stepped repaint interval for Subtle ASCII overlays, or `None`
 /// when disabled or when the window is minimized / hidden to the tray.
+///
+/// - Live tabs (`Home`, `Now Playing`) while playing or decaying -> `48ms` (~20 fps).
+/// - All other visible tabs (or paused & settled live tabs) -> `120ms` (calm seam tick).
 pub fn ascii_repaint_interval(
     style: AsciiStyle,
-    window_visible: bool,
-    on_home: bool,
+    is_visible: bool,
+    is_live_tab: bool,
     is_playing: bool,
+    is_spectrum_decaying: bool,
 ) -> Option<Duration> {
-    if style != AsciiStyle::Subtle || !window_visible {
+    if style != AsciiStyle::Subtle || !is_visible {
         return None;
     }
-    if on_home && is_playing {
+    if is_live_tab && (is_playing || is_spectrum_decaying) {
         Some(Duration::from_millis(SPECTRUM_STEP_MS))
     } else {
         Some(Duration::from_millis(SEAM_STEP_MS))
@@ -444,6 +525,75 @@ pub fn paint_dot_grid(
     painter
         .with_clip_rect(painter.clip_rect().intersect(rect))
         .image(tex_id, rect, uv, palette.dot_grid);
+}
+
+/// Paints faint concentric hairline rings and subtle crosshair ticks centered at `center`.
+/// Returns early if `radius` is non-positive or non-finite.
+pub fn paint_polar_reticle(
+    painter: &Painter,
+    center: Pos2,
+    radius: f32,
+    palette: &AsciiPalette,
+    show_degree_tick: bool,
+) {
+    if !radius.is_finite() || radius <= 0.0 {
+        return;
+    }
+    let reticle_stroke = Stroke::new(1.0_f32, palette.reticle);
+    for mult in [1.38_f32, 1.88, 2.38] {
+        painter.circle_stroke(center, radius * mult, reticle_stroke);
+    }
+
+    let inner_cross = radius * 1.08;
+    let outer_cross = radius * 2.55;
+    painter.line_segment(
+        [
+            pos2(center.x - outer_cross, center.y),
+            pos2(center.x - inner_cross, center.y),
+        ],
+        reticle_stroke,
+    );
+    painter.line_segment(
+        [
+            pos2(center.x + inner_cross, center.y),
+            pos2(center.x + outer_cross, center.y),
+        ],
+        reticle_stroke,
+    );
+    painter.line_segment(
+        [
+            pos2(center.x, center.y - outer_cross),
+            pos2(center.x, center.y - inner_cross),
+        ],
+        reticle_stroke,
+    );
+    painter.line_segment(
+        [
+            pos2(center.x, center.y + inner_cross),
+            pos2(center.x, center.y + outer_cross),
+        ],
+        reticle_stroke,
+    );
+
+    if show_degree_tick {
+        let tick_pos = pos2(center.x - radius * 2.46, center.y - 4.0);
+        painter.text(
+            tick_pos,
+            Align2::RIGHT_BOTTOM,
+            "270\u{00B0}",
+            FontId::new(9.5, FontFamily::Monospace),
+            palette.reticle,
+        );
+    }
+}
+
+/// Draws a single crisp `1.0px` hairline circle slightly offset outward (`radius + 3.0`)
+/// around circular avatars on hover or active state.
+pub fn paint_hover_ring(painter: &Painter, center: Pos2, radius: f32, palette: &AsciiPalette) {
+    if !radius.is_finite() || radius <= 0.0 {
+        return;
+    }
+    painter.circle_stroke(center, radius + 3.0, Stroke::new(1.0_f32, palette.bracket));
 }
 
 /// Paints the faint polar reticle, Bayer-dithered solar corona, and occulting disc
@@ -474,41 +624,7 @@ pub fn paint_dithered_eclipse(
     let disc_r = corona_diameter * 0.5 * CORONA_DISC_NORM_RADIUS;
 
     // 1. Hairline polar reticle behind the corona
-    let reticle_stroke = Stroke::new(1.0_f32, palette.reticle);
-    for mult in [1.38_f32, 1.88, 2.38] {
-        p.circle_stroke(center, disc_r * mult, reticle_stroke);
-    }
-
-    let inner_cross = disc_r * 1.08;
-    let outer_cross = disc_r * 2.55;
-    p.line_segment(
-        [pos2(center.x - outer_cross, center.y), pos2(center.x - inner_cross, center.y)],
-        reticle_stroke,
-    );
-    p.line_segment(
-        [pos2(center.x + inner_cross, center.y), pos2(center.x + outer_cross, center.y)],
-        reticle_stroke,
-    );
-    p.line_segment(
-        [pos2(center.x, center.y - outer_cross), pos2(center.x, center.y - inner_cross)],
-        reticle_stroke,
-    );
-    p.line_segment(
-        [pos2(center.x, center.y + inner_cross), pos2(center.x, center.y + outer_cross)],
-        reticle_stroke,
-    );
-
-    // Skip degree ticks on narrow windows so greeting text remains uncluttered.
-    if anchor_rect.width() >= 560.0 {
-        let tick_pos = pos2(center.x - disc_r * 2.46, center.y - 4.0);
-        p.text(
-            tick_pos,
-            Align2::RIGHT_BOTTOM,
-            "270\u{00B0}",
-            FontId::new(9.5, FontFamily::Monospace),
-            palette.reticle,
-        );
-    }
+    paint_polar_reticle(&p, center, disc_r, palette, anchor_rect.width() >= 560.0);
 
     // 2. White-alpha Bayer corona mask tinted by palette.corona
     let tex_id = cache.corona_texture(painter.ctx(), corona_diameter).id();
@@ -518,6 +634,74 @@ pub fn paint_dithered_eclipse(
 
     // 3. Solid occulting disc centered cleanly over the reticle
     p.circle_filled(center, disc_r, palette.disc);
+}
+
+/// Renders a standardized Subtle ASCII tab header with a quiet monospace eyebrow
+/// (`"{group} // {index:02}"`), title, optional right-aligned monospace stat & controls,
+/// and a crisp `1.0px` horizontal bottom hairline rule.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_tab_header(
+    ui: &mut Ui,
+    group: &str,
+    index: u8,
+    title: &str,
+    stat: Option<&str>,
+    palette: &AsciiPalette,
+    title_color: Color32,
+    add_controls: impl FnOnce(&mut Ui),
+) {
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+        ui.label(
+            egui::RichText::new(format!("{group} // {index:02}"))
+                .font(FontId::new(10.0, FontFamily::Monospace))
+                .color(palette.index_prefix)
+                .strong(),
+        );
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(title)
+                    .size(22.0)
+                    .color(title_color)
+                    .strong(),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing = vec2(10.0, 0.0);
+                add_controls(ui);
+                if let Some(stat_str) = stat {
+                    ui.label(
+                        egui::RichText::new(stat_str)
+                            .font(FontId::new(11.0, FontFamily::Monospace))
+                            .color(palette.index_prefix),
+                    );
+                }
+            });
+        });
+        ui.add_space(6.0);
+        let (rule_rect, _) =
+            ui.allocate_exact_size(vec2(ui.available_width().max(1.0), 1.0), egui::Sense::hover());
+        ui.painter()
+            .rect_filled(rule_rect, egui::Rounding::ZERO, palette.reticle);
+        ui.add_space(8.0);
+    });
+}
+
+/// Renders a centered miniature faint polar reticle above a strict-ASCII `[ 00 // LABEL ]` line.
+pub fn paint_ascii_empty_state(ui: &mut Ui, palette: &AsciiPalette, label: &str) {
+    ui.vertical_centered(|ui| {
+        let (reticle_rect, _) = ui.allocate_exact_size(vec2(124.0, 124.0), egui::Sense::hover());
+        let p = ui
+            .painter()
+            .with_clip_rect(ui.clip_rect().intersect(reticle_rect));
+        paint_polar_reticle(&p, reticle_rect.center(), 24.0, palette, false);
+        ui.add_space(8.0);
+        ui.label(
+            egui::RichText::new(format!("[ 00 // {label} ]"))
+                .font(FontId::new(12.0, FontFamily::Monospace))
+                .color(palette.index_prefix)
+                .strong(),
+        );
+    });
 }
 
 /// Renders an indexed section header such as `"01 // "` + tracked uppercase title.
@@ -862,6 +1046,7 @@ fn seam_hash(col: usize, tick: u64) -> u64 {
 }
 
 /// Paints a slim stepped pixel-erosion & pure-ASCII glyph divider strictly inside `rect`.
+/// Retains up to 4 width buckets in `cache` so bottom bar + detail headers never thrash.
 pub fn paint_ascii_seam_divider(
     painter: &Painter,
     rect: Rect,
@@ -877,14 +1062,29 @@ pub fn paint_ascii_seam_divider(
     let cell_w = 7.0_f32;
     let cols = (rect.width() / cell_w).ceil() as usize;
 
-    let needs_rebuild = cache.galley.is_none()
-        || cols != cache.last_cols
-        || tick != cache.last_tick
-        || theme_key != cache.last_theme_key;
+    let slot_idx = if let Some(idx) = cache.slots.iter().position(|s| s.cols == cols) {
+        idx
+    } else {
+        if cache.slots.len() >= MAX_SEAM_CACHE_SLOTS {
+            cache.slots.remove(0);
+        }
+        cache.slots.push(SeamCacheSlot {
+            cols,
+            last_tick: u64::MAX,
+            last_theme_key: AsciiThemeKey::default(),
+            step_dirs: Vec::new(),
+            galley: None,
+        });
+        cache.slots.len() - 1
+    };
+
+    let slot = &mut cache.slots[slot_idx];
+    let needs_rebuild =
+        slot.galley.is_none() || tick != slot.last_tick || theme_key != slot.last_theme_key;
 
     if needs_rebuild {
-        cache.step_dirs.clear();
-        cache.step_dirs.reserve(cols);
+        slot.step_dirs.clear();
+        slot.step_dirs.reserve(cols);
         let mut glyph_line = String::with_capacity(cols);
 
         for col in 0..cols {
@@ -905,7 +1105,7 @@ pub fn paint_ascii_seam_divider(
                 ' '
             };
 
-            cache.step_dirs.push(step_dir);
+            slot.step_dirs.push(step_dir);
             glyph_line.push(glyph);
         }
 
@@ -919,10 +1119,9 @@ pub fn paint_ascii_seam_divider(
                 ..Default::default()
             },
         );
-        cache.galley = Some(painter.layout_job(job));
-        cache.last_cols = cols;
-        cache.last_tick = tick;
-        cache.last_theme_key = theme_key;
+        slot.galley = Some(painter.layout_job(job));
+        slot.last_tick = tick;
+        slot.last_theme_key = theme_key;
     }
 
     let p = painter.with_clip_rect(painter.clip_rect().intersect(rect));
@@ -942,7 +1141,7 @@ pub fn paint_ascii_seam_divider(
 
     // Stepped 1-cell erosion blocks alternating seam_top and seam_bottom
     let step_h = (rect.height() * 0.36).clamp(2.0, 5.0);
-    for (col, &step_dir) in cache.step_dirs.iter().enumerate() {
+    for (col, &step_dir) in slot.step_dirs.iter().enumerate() {
         let x0 = rect.left() + col as f32 * cell_w;
         let x1 = (x0 + cell_w).min(rect.right());
         if step_dir < 0 {
@@ -961,10 +1160,30 @@ pub fn paint_ascii_seam_divider(
     }
 
     // Sparse pure-ASCII glyphs aligned to the seam band
-    if let Some(ref galley) = cache.galley {
+    if let Some(ref galley) = slot.galley {
         let pos = Pos2::new(rect.left(), rect.center().y - galley.size().y * 0.5);
         p.galley(pos, Arc::clone(galley), palette.seam_glyph);
     }
+}
+
+/// Convenience helper for detail-view headers: allocates a slim `12px` divider clipped to
+/// the detail content width and caches its geometry in `egui`'s temp memory (multi-width safe).
+pub fn paint_detail_seam_divider(ui: &mut Ui, theme: &Theme) {
+    let w = ui.available_width();
+    if w < 16.0 {
+        return;
+    }
+    let (rect, _) = ui.allocate_exact_size(vec2(w, 12.0), egui::Sense::hover());
+    let pal = AsciiPalette::from_theme(theme);
+    let theme_key = AsciiThemeKey::from_theme(theme);
+    let tick = (ui.ctx().input(|i| i.time).max(0.0) / (SEAM_STEP_MS as f64 / 1000.0)).floor() as u64;
+    let id = egui::Id::new(ASCII_DETAIL_SEAM_CTX_KEY);
+    let mut seam_cache = ui
+        .ctx()
+        .data(|d| d.get_temp::<AsciiSeamCache>(id))
+        .unwrap_or_default();
+    paint_ascii_seam_divider(ui.painter(), rect, &pal, theme_key, tick, &mut seam_cache);
+    ui.ctx().data_mut(|d| d.insert_temp(id, seam_cache));
 }
 
 // =============================================================================
@@ -1127,20 +1346,93 @@ mod tests {
 
     #[test]
     fn test_ascii_repaint_interval_gates_visibility_and_mode() {
-        assert_eq!(ascii_repaint_interval(AsciiStyle::Off, true, true, true), None);
-        assert_eq!(ascii_repaint_interval(AsciiStyle::Subtle, false, true, true), None);
+        // Off or hidden/minimized -> None
         assert_eq!(
-            ascii_repaint_interval(AsciiStyle::Subtle, true, true, true),
-            Some(Duration::from_millis(SPECTRUM_STEP_MS))
+            ascii_repaint_interval(AsciiStyle::Off, true, true, true, true),
+            None
         );
         assert_eq!(
-            ascii_repaint_interval(AsciiStyle::Subtle, true, true, false),
-            Some(Duration::from_millis(SEAM_STEP_MS))
+            ascii_repaint_interval(AsciiStyle::Subtle, false, true, true, true),
+            None
+        );
+        // Live tabs (Home / Now Playing): playing OR decaying -> 48ms
+        assert_eq!(
+            ascii_repaint_interval(AsciiStyle::Subtle, true, true, true, false),
+            Some(Duration::from_millis(48))
         );
         assert_eq!(
-            ascii_repaint_interval(AsciiStyle::Subtle, true, false, true),
-            Some(Duration::from_millis(SEAM_STEP_MS))
+            ascii_repaint_interval(AsciiStyle::Subtle, true, true, false, true),
+            Some(Duration::from_millis(48))
         );
+        // Live tab paused & settled -> 120ms
+        assert_eq!(
+            ascii_repaint_interval(AsciiStyle::Subtle, true, true, false, false),
+            Some(Duration::from_millis(120))
+        );
+        // Static tab (e.g. Genres / Albums) even while playing -> 120ms
+        assert_eq!(
+            ascii_repaint_interval(AsciiStyle::Subtle, true, false, true, true),
+            Some(Duration::from_millis(120))
+        );
+    }
+
+    #[test]
+    fn test_seam_divider_multi_width_cache_retains_alternating_buckets() {
+        let ctx = egui::Context::default();
+        let theme = Theme::eclipse_dark(None);
+        let pal = AsciiPalette::from_theme(&theme);
+        let key = AsciiThemeKey::from_theme(&theme);
+        let mut cache = AsciiSeamCache::default();
+
+        let wide = Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 13.0));
+        let detail = Rect::from_min_size(pos2(0.0, 40.0), vec2(680.0, 12.0));
+
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                // Alternate between bottom-bar width and detail-header width across frames
+                for _ in 0..4 {
+                    paint_ascii_seam_divider(ui.painter(), wide, &pal, key, 10, &mut cache);
+                    paint_ascii_seam_divider(ui.painter(), detail, &pal, key, 10, &mut cache);
+                }
+            });
+        });
+
+        assert_eq!(
+            cache.cached_width_count(),
+            2,
+            "alternating bottom-bar and detail widths must retain both cache slots"
+        );
+    }
+
+    #[test]
+    fn test_polar_reticle_hover_ring_and_helpers_geometry_safety() {
+        let ctx = egui::Context::default();
+        let theme = Theme::eclipse_dark(None);
+        let pal = AsciiPalette::from_theme(&theme);
+
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let center = pos2(120.0, 120.0);
+                // Non-positive and non-finite radii must early-return cleanly without panic
+                for bad_r in [0.0_f32, -12.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                    paint_polar_reticle(ui.painter(), center, bad_r, &pal, true);
+                    paint_hover_ring(ui.painter(), center, bad_r, &pal);
+                }
+                paint_polar_reticle(ui.painter(), center, 36.0, &pal, false);
+                paint_hover_ring(ui.painter(), center, 44.0, &pal);
+                paint_tab_header(
+                    ui,
+                    "LIBRARY",
+                    5,
+                    "Albums",
+                    Some("109 ALBUMS"),
+                    &pal,
+                    theme.text_primary,
+                    |_| {},
+                );
+                paint_ascii_empty_state(ui, &pal, "NO ALBUMS FOUND");
+            });
+        });
     }
 
     #[test]
