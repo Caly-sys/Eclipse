@@ -180,7 +180,7 @@ impl AsciiPalette {
             (
                 with_alpha(corona_base, 138),                     // ~54% alpha
                 with_alpha(reticle_base, 26),                     // ~10% alpha
-                with_alpha(text_muted, 20),                       // ~8% alpha
+                with_alpha(text_muted, 16),                       // ~6.3% alpha across full canvas
                 with_alpha(blend_rgb(border_strong, text_muted, 0.5), 148),
                 with_alpha(text_muted, 112),                      // ~44% alpha
             )
@@ -189,7 +189,7 @@ impl AsciiPalette {
             (
                 with_alpha(text_primary, 84),                     // ~33% alpha
                 with_alpha(text_muted, 38),                       // ~15% alpha
-                with_alpha(text_muted, 30),                       // ~12% alpha
+                with_alpha(text_muted, 24),                       // ~9.4% alpha across full canvas
                 with_alpha(text_muted, 130),
                 with_alpha(text_primary, 108),                    // ~42% alpha dark ink
             )
@@ -447,28 +447,30 @@ pub fn paint_dot_grid(
 }
 
 /// Paints the faint polar reticle, Bayer-dithered solar corona, and occulting disc
-/// clipped strictly to `banner_rect`.
+/// anchored to `anchor_rect` and clipped cleanly to `clip_rect` (so it can extend behind
+/// sibling cards without a hard horizontal banner cut).
 pub fn paint_dithered_eclipse(
     painter: &Painter,
-    banner_rect: Rect,
+    anchor_rect: Rect,
+    clip_rect: Rect,
     palette: &AsciiPalette,
     cache: &mut AsciiCache,
 ) {
-    if banner_rect.width() < 260.0 || banner_rect.height() < 40.0 {
+    if anchor_rect.width() < 260.0 || anchor_rect.height() < 40.0 {
         return;
     }
-    let clip = painter.clip_rect().intersect(banner_rect);
+    let clip = painter.clip_rect().intersect(clip_rect);
     if clip.width() <= 1.0 || clip.height() <= 1.0 {
         return;
     }
     let p = painter.with_clip_rect(clip);
 
     // Center in the open gap between the left greeting and right version badge, slightly biased right.
-    let center_x = banner_rect.left() + banner_rect.width() * 0.58;
-    let center_y = banner_rect.center().y;
+    let center_x = anchor_rect.left() + anchor_rect.width() * 0.58;
+    let center_y = anchor_rect.center().y;
     let center = pos2(center_x, center_y);
 
-    let corona_diameter = (banner_rect.height() * 2.15).clamp(112.0, 196.0);
+    let corona_diameter = (anchor_rect.height() * 2.15).clamp(112.0, 196.0);
     let disc_r = corona_diameter * 0.5 * CORONA_DISC_NORM_RADIUS;
 
     // 1. Hairline polar reticle behind the corona
@@ -497,7 +499,7 @@ pub fn paint_dithered_eclipse(
     );
 
     // Skip degree ticks on narrow windows so greeting text remains uncluttered.
-    if banner_rect.width() >= 560.0 {
+    if anchor_rect.width() >= 560.0 {
         let tick_pos = pos2(center.x - disc_r * 2.46, center.y - 4.0);
         p.text(
             tick_pos,
@@ -1112,9 +1114,15 @@ mod tests {
         }
         assert!(corona_lit > 100, "DitheredEclipse should have lit corona pixels");
 
-        // Verify center inside occulting disc is strictly transparent
+        // Verify center inside occulting disc and outer perimeter border are strictly transparent
         let center_pixel = corona.pixels[80 * 160 + 80];
         assert_eq!(center_pixel.a(), 0, "Occulting disc interior must have alpha == 0");
+        for i in 0..160 {
+            assert_eq!(corona.pixels[i].a(), 0, "Top edge must dissolve to alpha == 0");
+            assert_eq!(corona.pixels[159 * 160 + i].a(), 0, "Bottom edge must dissolve to alpha == 0");
+            assert_eq!(corona.pixels[i * 160].a(), 0, "Left edge must dissolve to alpha == 0");
+            assert_eq!(corona.pixels[i * 160 + 159].a(), 0, "Right edge must dissolve to alpha == 0");
+        }
     }
 
     #[test]
@@ -1150,9 +1158,10 @@ mod tests {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let pal1 = AsciiPalette::from_theme(&dark);
                 let key1 = AsciiThemeKey::from_theme(&dark);
+                let full_panel = Rect::from_min_size(pos2(0.0, 0.0), vec2(720.0, 480.0));
                 let banner = Rect::from_min_size(pos2(0.0, 0.0), vec2(720.0, 90.0));
-                paint_dot_grid(ui.painter(), banner, &pal1, &mut cache);
-                paint_dithered_eclipse(ui.painter(), banner, &pal1, &mut cache);
+                paint_dot_grid(ui.painter(), full_panel, &pal1, &mut cache);
+                paint_dithered_eclipse(ui.painter(), banner, full_panel, &pal1, &mut cache);
                 dot_id_1 = cache.dot_grid_tex.as_ref().map(|h| h.id());
                 corona_id_1 = cache.corona_tex.as_ref().map(|(_, h)| h.id());
 
@@ -1193,8 +1202,8 @@ mod tests {
                 // Theme switch reuses identical GPU mask TextureIds (zero re-upload)
                 let pal2 = AsciiPalette::from_theme(&nord);
                 let key2 = AsciiThemeKey::from_theme(&nord);
-                paint_dot_grid(ui.painter(), banner, &pal2, &mut cache);
-                paint_dithered_eclipse(ui.painter(), banner, &pal2, &mut cache);
+                paint_dot_grid(ui.painter(), full_panel, &pal2, &mut cache);
+                paint_dithered_eclipse(ui.painter(), banner, full_panel, &pal2, &mut cache);
                 dot_id_2 = cache.dot_grid_tex.as_ref().map(|h| h.id());
                 corona_id_2 = cache.corona_tex.as_ref().map(|(_, h)| h.id());
                 paint_ascii_seam_divider(

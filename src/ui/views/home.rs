@@ -258,6 +258,11 @@ pub fn render_home_with_ascii(
 
     ui.painter().with_clip_rect(full_rect).add(egui::Shape::mesh(mesh));
 
+    // 1.5. Full-canvas Subtle ASCII dot grid strictly behind ScrollArea, greeting, and cards
+    if let (Some(ap), Some(cache)) = (ascii_pal, ascii_cache.as_deref_mut()) {
+        crate::ui::ascii::paint_dot_grid(ui.painter(), full_rect, &ap, cache);
+    }
+
     // 2. ScrollArea with clean internal content padding (24.0px horizontal, 20.0px top)
     ScrollArea::vertical()
         .id_salt("home_view_scroll")
@@ -274,13 +279,13 @@ pub fn render_home_with_ascii(
                     ui.spacing_mut().item_spacing = vec2(0.0, 16.0);
 
                     // =================================================================
-                    // 1. GREETING HEADER
+                    // 1. GREETING HEADER (with unclipped DitheredEclipse painted behind text & cards)
                     // =================================================================
                     let header_ascii = match (ascii_pal, ascii_cache.as_deref_mut()) {
                         (Some(ap), Some(cache)) => Some((ap, cache)),
                         _ => None,
                     };
-                    render_greeting_header(ui, &palette, header_ascii);
+                    render_greeting_header(ui, &palette, home_clip, header_ascii);
 
                     // =================================================================
                     // 2. ROW 1 — MAIN BENTO GRID (2-COLUMN ASYMMETRIC SPLIT)
@@ -343,6 +348,7 @@ pub fn render_home_with_ascii(
 fn render_greeting_header(
     ui: &mut Ui,
     palette: &BentoPalette,
+    viewport_clip: Rect,
     ascii_ctx: Option<(crate::ui::ascii::AsciiPalette, &mut crate::ui::ascii::AsciiCache)>,
 ) {
     let (date_str, greeting) = get_local_date_and_greeting();
@@ -350,12 +356,19 @@ fn render_greeting_header(
     let header_h = 52.0_f32;
 
     if let Some((ascii_pal, cache)) = ascii_ctx {
-        let banner_rect = Rect::from_min_max(
+        // Anchor the eclipse relative to the greeting header, but clip to the full Home
+        // ScrollArea viewport so the corona & reticle extend smoothly behind Row 1 cards.
+        let banner_anchor = Rect::from_min_max(
             pos2(ui.max_rect().left() - 24.0, ui.cursor().top() - 20.0),
             pos2(ui.max_rect().right() + 24.0, ui.cursor().top() + header_h + 18.0),
         );
-        crate::ui::ascii::paint_dot_grid(ui.painter(), banner_rect, &ascii_pal, cache);
-        crate::ui::ascii::paint_dithered_eclipse(ui.painter(), banner_rect, &ascii_pal, cache);
+        crate::ui::ascii::paint_dithered_eclipse(
+            ui.painter(),
+            banner_anchor,
+            viewport_clip,
+            &ascii_pal,
+            cache,
+        );
     }
 
     ui.allocate_ui_with_layout(
