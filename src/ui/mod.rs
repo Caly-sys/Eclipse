@@ -1,5 +1,6 @@
 pub mod ambient_blur;
 pub mod art;
+pub mod ascii;
 pub mod bento_player_bar;
 pub mod bento_sidebar;
 pub mod bento_theme;
@@ -111,6 +112,7 @@ pub struct EclipseApp {
     pub pending_hide_after_unfullscreen: u8,
     pub is_cinematic_fullscreen: bool,
     pub ambient_blur_cache: crate::ui::ambient_blur::AmbientBlurCache,
+    pub ascii_cache: ascii::AsciiCache,
     pub allow_exit: bool,
     pub is_exiting: bool,
     ipc_rx: Receiver<()>,
@@ -527,6 +529,7 @@ impl EclipseApp {
             pending_hide_after_unfullscreen: 0,
             is_cinematic_fullscreen: false,
             ambient_blur_cache: crate::ui::ambient_blur::AmbientBlurCache::new(),
+            ascii_cache: ascii::AsciiCache::default(),
             allow_exit: false,
             is_exiting: false,
             ipc_rx,
@@ -4185,6 +4188,29 @@ impl App for EclipseApp {
             }
         }
 
+        // Stepped repaint scheduling for Subtle ASCII overlays (strictly skipped when minimized or hidden to tray)
+        let ascii_is_minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        #[cfg(windows)]
+        let ascii_os_visible = tray::is_window_visible_native();
+        #[cfg(not(windows))]
+        let ascii_os_visible = !self.is_background_hidden;
+        let ascii_window_visible = !self.is_background_hidden
+            && self.is_window_visible
+            && ascii_os_visible
+            && !ascii_is_minimized
+            && !self.is_cinematic_fullscreen
+            && !self.cli_mode_active;
+        let ascii_is_playing = self.player.engine.is_playing()
+            || (self.player.playback_source.is_stream() && is_stream_playing);
+        if let Some(ascii_interval) = ascii::ascii_repaint_interval(
+            self.cfg.appearance.ascii_style,
+            ascii_window_visible,
+            self.current_tab == NavTab::Home,
+            ascii_is_playing,
+        ) {
+            ctx.request_repaint_after(ascii_interval);
+        }
+
         self.player.update();
         if let Some((req_id, stream_track)) = self.player.take_pending_stream_play() {
             self.stream_controller.play_stream_track_with_id(req_id, stream_track);
@@ -4898,7 +4924,10 @@ impl App for EclipseApp {
 
             // 2. MAIN WORKSPACE (CLI Mode full-bleed canvas OR 3-column Full UI)
             let dock_total_height = 75.0;
-            let workspace_height = (ui.available_height() - dock_total_height).max(100.0);
+            let show_ascii_seam =
+                self.cfg.appearance.ascii_style == crate::config::AsciiStyle::Subtle && !is_cli_mode;
+            let ascii_seam_h = if show_ascii_seam { 12.0_f32 } else { 0.0_f32 };
+            let workspace_height = (ui.available_height() - dock_total_height - ascii_seam_h).max(100.0);
 
             if is_cli_mode {
                 let mut cli_action = cli_mode::CliModeAction::default();
@@ -5025,7 +5054,7 @@ impl App for EclipseApp {
                 center_frame.show(&mut center_ui, |ui| {
                     match self.current_tab {
                                 NavTab::Home => {
-                                    render_home(
+                                    render_home_with_ascii(
                                         ui,
                                         &self.tracks,
                                         &self.recently_added,
@@ -5036,6 +5065,8 @@ impl App for EclipseApp {
                                         &mut self.art_manager,
                                         &mut on_trigger_scan,
                                         &mut on_navigate,
+                                        self.cfg.appearance.ascii_style,
+                                        Some(&mut self.ascii_cache),
                                     );
                                 }
                                 NavTab::NowPlaying => {
@@ -5416,6 +5447,7 @@ impl App for EclipseApp {
                         art_manager: &mut self.art_manager,
                         theme: &self.theme,
                         active_tab: self.right_inspector_tab,
+                        ascii_style: self.cfg.appearance.ascii_style,
                     };
                     let (new_tab, insp_action) = render_right_inspector(&mut insp_ui, &mut insp_ctx);
                     self.right_inspector_tab = new_tab;
@@ -5439,6 +5471,14 @@ impl App for EclipseApp {
                     }
                 }
             }
+
+    // 2.5. SUBTLE ASCII SEAM DIVIDER (slim 12px band cleanly above the bottom player dock)
+    let ascii_seam_rect = if show_ascii_seam {
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), ascii_seam_h), egui::Sense::hover());
+        Some(r)
+    } else {
+        None
+    };
 
     // 3. BOTTOM PLAYER DOCK (flush edge-to-edge, 75.0px height)
     let pb_w = ui.available_width();
@@ -5492,6 +5532,27 @@ impl App for EclipseApp {
             }
         },
     );
+
+    if let Some(seam_rect) = ascii_seam_rect {
+        let ascii_pal = ascii::AsciiPalette::from_theme(&self.theme);
+        let theme_key = ascii::AsciiThemeKey::from_theme(&self.theme);
+        let seam_tick = (ctx.input(|i| i.time).max(0.0)
+            / (ascii::SEAM_STEP_MS as f64 / 1000.0))
+            .floor() as u64;
+        // Cover the 12px reserved band plus the dock's 1px top border line cleanly
+        let full_seam_rect = Rect::from_min_max(
+            seam_rect.min,
+            pos2(seam_rect.max.x, seam_rect.max.y + 1.0),
+        );
+        ascii::paint_ascii_seam_divider(
+            ui.painter(),
+            full_seam_rect,
+            &ascii_pal,
+            theme_key,
+            seam_tick,
+            &mut self.ascii_cache.seam,
+        );
+    }
         });
         }
 
@@ -6042,6 +6103,7 @@ mod tests {
             pending_hide_after_unfullscreen: 0,
             is_cinematic_fullscreen: false,
             ambient_blur_cache: crate::ui::ambient_blur::AmbientBlurCache::new(),
+            ascii_cache: ascii::AsciiCache::default(),
             allow_exit: false,
             is_exiting: false,
             ipc_rx,
@@ -6173,6 +6235,7 @@ mod tests {
             pending_hide_after_unfullscreen: 0,
             is_cinematic_fullscreen: false,
             ambient_blur_cache: crate::ui::ambient_blur::AmbientBlurCache::new(),
+            ascii_cache: ascii::AsciiCache::default(),
             allow_exit: false,
             is_exiting: false,
             ipc_rx,
@@ -6314,6 +6377,7 @@ mod tests {
             pending_hide_after_unfullscreen: 0,
             is_cinematic_fullscreen: false,
             ambient_blur_cache: crate::ui::ambient_blur::AmbientBlurCache::new(),
+            ascii_cache: ascii::AsciiCache::default(),
             allow_exit: false,
             is_exiting: false,
             ipc_rx,
@@ -6390,6 +6454,7 @@ mod tests {
             pending_hide_after_unfullscreen: 0,
             is_cinematic_fullscreen: false,
             ambient_blur_cache: crate::ui::ambient_blur::AmbientBlurCache::new(),
+            ascii_cache: ascii::AsciiCache::default(),
             allow_exit: false,
             is_exiting: false,
             ipc_rx,
@@ -6510,6 +6575,7 @@ mod tests {
             pending_hide_after_unfullscreen: 0,
             is_cinematic_fullscreen: false,
             ambient_blur_cache: crate::ui::ambient_blur::AmbientBlurCache::new(),
+            ascii_cache: ascii::AsciiCache::default(),
             allow_exit: false,
             is_exiting: false,
             ipc_rx,
@@ -6817,6 +6883,7 @@ mod tests {
             pending_hide_after_unfullscreen: 0,
             is_cinematic_fullscreen: false,
             ambient_blur_cache: crate::ui::ambient_blur::AmbientBlurCache::new(),
+            ascii_cache: ascii::AsciiCache::default(),
             allow_exit: false,
             is_exiting: false,
             ipc_rx,
@@ -6905,6 +6972,7 @@ mod tests {
             pending_hide_after_unfullscreen: 0,
             is_cinematic_fullscreen: false,
             ambient_blur_cache: crate::ui::ambient_blur::AmbientBlurCache::new(),
+            ascii_cache: ascii::AsciiCache::default(),
             allow_exit: false,
             is_exiting: false,
             ipc_rx,
@@ -7000,6 +7068,7 @@ mod tests {
             pending_hide_after_unfullscreen: 0,
             is_cinematic_fullscreen: false,
             ambient_blur_cache: crate::ui::ambient_blur::AmbientBlurCache::new(),
+            ascii_cache: ascii::AsciiCache::default(),
             allow_exit: false,
             is_exiting: false,
             ipc_rx,
@@ -7113,6 +7182,7 @@ mod tests {
             pending_hide_after_unfullscreen: 0,
             is_cinematic_fullscreen: false,
             ambient_blur_cache: crate::ui::ambient_blur::AmbientBlurCache::new(),
+            ascii_cache: ascii::AsciiCache::default(),
             allow_exit: false,
             is_exiting: false,
             ipc_rx,
@@ -7289,6 +7359,7 @@ mod tests {
             pending_hide_after_unfullscreen: 0,
             is_cinematic_fullscreen: false,
             ambient_blur_cache: crate::ui::ambient_blur::AmbientBlurCache::new(),
+            ascii_cache: ascii::AsciiCache::default(),
             allow_exit: false,
             is_exiting: false,
             ipc_rx,

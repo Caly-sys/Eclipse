@@ -798,6 +798,21 @@ fn render_appearance_tab(
         },
     );
 
+    // 6. ASCII Overlay
+    setting_row_card(
+        ui,
+        theme,
+        "ASCII overlay",
+        "Theme-aware dithered eclipse, subtle reticle, real-FFT ASCII spectrum, and seam divider.",
+        |ui| {
+            let options = [("off", "Off"), ("subtle", "Subtle")];
+            let mut cur_ascii = cfg.appearance.ascii_style.as_str().to_string();
+            if segmented_pill_group(ui, &options, &mut cur_ascii, theme) {
+                cfg.appearance.ascii_style = crate::config::AsciiStyle::from_str_value(&cur_ascii);
+            }
+        },
+    );
+
     section_header(ui, "CHARACTER OVERLAY (CORNER PNG)", theme);
 
     setting_row_card(

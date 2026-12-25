@@ -302,6 +302,30 @@ impl LyricsColorOverrides {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AsciiStyle {
+    #[default]
+    Off,
+    Subtle,
+}
+
+impl AsciiStyle {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AsciiStyle::Off => "off",
+            AsciiStyle::Subtle => "subtle",
+        }
+    }
+
+    pub fn from_str_value(val: &str) -> Self {
+        match val.trim().to_ascii_lowercase().as_str() {
+            "subtle" => AsciiStyle::Subtle,
+            _ => AsciiStyle::Off,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct AppearanceSettings {
@@ -311,6 +335,8 @@ pub struct AppearanceSettings {
     pub compact_sidebar: bool,
     pub show_spectrum_default: bool,
     pub close_to_tray: bool,
+    #[serde(default)]
+    pub ascii_style: AsciiStyle,
     pub overlay_enabled: bool,
     pub overlay_image_path: Option<PathBuf>,
     pub overlay_opacity: f32,
@@ -336,6 +362,7 @@ impl Default for AppearanceSettings {
             compact_sidebar: false,
             show_spectrum_default: true,
             close_to_tray: true,
+            ascii_style: AsciiStyle::Off,
             overlay_enabled: false,
             overlay_image_path: None,
             overlay_opacity: 0.95,

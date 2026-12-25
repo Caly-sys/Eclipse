@@ -120,6 +120,7 @@ pub struct InspectorContext<'a> {
     pub art_manager: &'a mut AlbumArtManager,
     pub theme: &'a Theme,
     pub active_tab: InspectorTab,
+    pub ascii_style: crate::config::AsciiStyle,
 }
 
 /// Truncate string to `max_chars` with ASCII ellipsis if longer.
@@ -335,6 +336,10 @@ fn render_now_playing_card(
 
         if art_resp.clicked() {
             action = InspectorAction::OpenFullscreen;
+        }
+        if ctx.ascii_style == crate::config::AsciiStyle::Subtle {
+            let ascii_pal = crate::ui::ascii::AsciiPalette::from_theme(ctx.theme);
+            crate::ui::ascii::paint_corner_brackets(ui.painter(), art_rect, &ascii_pal);
         }
         art_resp.on_hover_text("Click to enter Fullscreen mode");
     });
@@ -1085,6 +1090,7 @@ mod tests {
                     art_manager: &mut art_manager,
                     theme: &theme,
                     active_tab: InspectorTab::Queue,
+                    ascii_style: crate::config::AsciiStyle::Off,
                 };
                 let (tab_q, act_q) = render_right_inspector(ui, &mut insp_ctx_queue);
                 assert_eq!(tab_q, InspectorTab::Queue);
@@ -1097,6 +1103,7 @@ mod tests {
                     art_manager: &mut art_manager,
                     theme: &theme,
                     active_tab: InspectorTab::Lyrics,
+                    ascii_style: crate::config::AsciiStyle::Off,
                 };
                 let (tab_l, act_l) = render_right_inspector(ui, &mut insp_ctx_lyrics);
                 assert_eq!(tab_l, InspectorTab::Lyrics);
@@ -1109,6 +1116,7 @@ mod tests {
                     art_manager: &mut art_manager,
                     theme: &theme,
                     active_tab: InspectorTab::Details,
+                    ascii_style: crate::config::AsciiStyle::Off,
                 };
                 let (tab_d, act_d) = render_right_inspector(ui, &mut insp_ctx_details);
                 assert_eq!(tab_d, InspectorTab::Details);
@@ -1145,6 +1153,7 @@ mod tests {
                     art_manager: &mut art_manager,
                     theme: &theme,
                     active_tab: InspectorTab::Queue,
+                    ascii_style: crate::config::AsciiStyle::Off,
                 };
                 let (tab, action) = render_right_inspector(ui, &mut insp_ctx);
                 assert_eq!(tab, InspectorTab::Queue);
@@ -1172,6 +1181,7 @@ mod tests {
                     art_manager: &mut art_manager,
                     theme: &theme,
                     active_tab: InspectorTab::Lyrics,
+                    ascii_style: crate::config::AsciiStyle::Off,
                 };
                 let (tab, action) = render_right_inspector(ui, &mut insp_ctx);
                 assert_eq!(tab, InspectorTab::Lyrics);
@@ -1200,6 +1210,7 @@ mod tests {
                     art_manager: &mut art_manager,
                     theme: &theme,
                     active_tab: InspectorTab::Details,
+                    ascii_style: crate::config::AsciiStyle::Off,
                 };
                 let (tab, _) = render_right_inspector(ui, &mut insp_ctx);
                 assert_eq!(tab, InspectorTab::Details);
@@ -1227,6 +1238,7 @@ mod tests {
                     art_manager: &mut art_manager,
                     theme: &theme,
                     active_tab: InspectorTab::Details,
+                    ascii_style: crate::config::AsciiStyle::Off,
                 };
                 let (tab, _) = render_right_inspector(ui, &mut insp_ctx);
                 assert_eq!(tab, InspectorTab::Details);
@@ -1284,6 +1296,7 @@ mod tests {
                     art_manager: &mut art_manager,
                     theme: &theme,
                     active_tab: InspectorTab::Lyrics,
+                    ascii_style: crate::config::AsciiStyle::Off,
                 };
                 let (tab, action) = render_right_inspector(ui, &mut insp_ctx);
                 assert_eq!(tab, InspectorTab::Lyrics);
@@ -1330,6 +1343,7 @@ mod tests {
                     art_manager: &mut art_manager,
                     theme: &theme,
                     active_tab: InspectorTab::Lyrics,
+                    ascii_style: crate::config::AsciiStyle::Off,
                 };
                 let (tab, action) = render_right_inspector(ui, &mut insp_ctx);
                 assert_eq!(tab, InspectorTab::Lyrics);
@@ -1365,6 +1379,7 @@ mod tests {
                         art_manager: &mut art_manager,
                         theme: &theme,
                         active_tab: InspectorTab::Details,
+                        ascii_style: crate::config::AsciiStyle::Off,
                     };
                     let _ = render_right_inspector(ui, &mut insp_ctx);
                 });

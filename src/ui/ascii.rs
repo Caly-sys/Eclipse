@@ -1,0 +1,1088 @@
+//! Theme-aware Subtle ASCII visual overlay engine.
+//!
+//! Pure `egui` + `std` implementation:
+//! - Semantic [`AsciiPalette`] derived strictly from the active [`Theme`] tokens
+//!   (dark, light, tinted, flat/OLED, and adaptive cover-art themes).
+//! - White-alpha mask textures uploaded once and GPU-tinted per frame so theme
+//!   switches never re-upload textures.
+//! - Stepped, cached `Arc<egui::Galley>` rendering for the real-FFT ASCII
+//!   spectrum and the bottom player bar erosion seam.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use egui::text::LayoutJob;
+use egui::{
+    pos2, vec2, Align2, Color32, ColorImage, Context, FontFamily, FontId, Galley, Painter, Pos2,
+    Rect, Stroke, TextFormat, TextureFilter, TextureHandle, TextureOptions, TextureWrapMode, Ui,
+};
+
+use crate::config::AsciiStyle;
+use crate::ui::theme::{contrast_text_for, Theme};
+
+/// Strict ASCII ramp for spectrum intensity cells (index 0 = silent, 8 = peak).
+pub const SPECTRUM_RAMP: [char; 9] = [' ', '.', ':', '-', '=', '+', '*', '#', '@'];
+
+/// Strict ASCII glyph set for the sparse stepped seam divider.
+const SEAM_GLYPHS: [char; 6] = ['.', ':', '-', '=', '+', '*'];
+
+/// Tile size in logical pixels for the repeating dot grid mask.
+pub const DOT_GRID_TILE_PX: usize = 16;
+
+/// Occulting disc radius as a fraction of the half-width of the corona texture.
+const CORONA_DISC_NORM_RADIUS: f32 = 0.42;
+
+/// Minimum perceptual luminance separation between `main_bg` and `player_bar_bg`
+/// before substituting a raised/blended seam bottom tone (guards flat & OLED themes).
+const FLAT_SEAM_LUM_EPSILON: f32 = 0.03;
+
+/// Minimum perceptual luminance separation between `spectrum_body` and `card_bg`.
+const MIN_SPECTRUM_LUM_DELTA: f32 = 0.28;
+
+/// Repaint interval (ms) for active Home ASCII spectrum updates (~16.6 fps).
+pub const SPECTRUM_STEP_MS: u64 = 60;
+
+/// Repaint interval (ms) for calm idle seam divider stepping (~8.3 fps).
+pub const SEAM_STEP_MS: u64 = 120;
+
+/// Deterministic 8x8 Bayer ordered-dither threshold matrix.
+const BAYER_8X8: [[u8; 8]; 8] = [
+    [0, 32, 8, 40, 2, 34, 10, 42],
+    [48, 16, 56, 24, 50, 18, 58, 26],
+    [12, 44, 4, 36, 14, 46, 6, 38],
+    [60, 28, 52, 20, 62, 30, 54, 22],
+    [3, 35, 11, 43, 1, 33, 9, 41],
+    [51, 19, 59, 27, 49, 17, 57, 25],
+    [15, 47, 7, 39, 13, 45, 5, 37],
+    [63, 31, 55, 23, 61, 29, 53, 21],
+];
+
+// =============================================================================
+// 1. Semantic Palette & O(1) Theme Cache Key
+// =============================================================================
+
+/// Semantic color tokens for all Subtle ASCII overlays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AsciiPalette {
+    pub corona: Color32,
+    pub disc: Color32,
+    pub reticle: Color32,
+    pub dot_grid: Color32,
+    pub index_prefix: Color32,
+    pub spectrum_body: Color32,
+    pub spectrum_peak: Color32,
+    pub spectrum_idle: Color32,
+    pub bracket: Color32,
+    pub seam_top: Color32,
+    pub seam_bottom: Color32,
+    pub seam_glyph: Color32,
+}
+
+/// Lightweight RGBA snapshot used to invalidate cached `Galley`s in O(1)
+/// on theme or accent changes without re-uploading GPU mask textures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct AsciiThemeKey {
+    pub main_bg: [u8; 4],
+    pub banner_bg: [u8; 4],
+    pub card_bg: [u8; 4],
+    pub player_bar_bg: [u8; 4],
+    pub surface_raised: [u8; 4],
+    pub text_primary: [u8; 4],
+    pub text_muted: [u8; 4],
+    pub border_subtle: [u8; 4],
+    pub accent: [u8; 4],
+}
+
+impl AsciiThemeKey {
+    pub fn from_theme(theme: &Theme) -> Self {
+        Self {
+            main_bg: theme.bg_canvas.to_array(),
+            banner_bg: theme.bg_canvas.to_array(),
+            card_bg: theme.bg_surface.to_array(),
+            player_bar_bg: theme.bg_player_bar.to_array(),
+            surface_raised: theme.surface_hover.to_array(),
+            text_primary: theme.text_primary.to_array(),
+            text_muted: theme.text_muted.to_array(),
+            border_subtle: theme.border_frame.to_array(),
+            accent: theme.accent.to_array(),
+        }
+    }
+}
+
+/// Normalized perceived luminance in `0.0..=1.0` matching `theme::contrast_text_for`.
+#[inline]
+pub fn perceived_luminance(c: Color32) -> f32 {
+    let [r, g, b, _] = c.to_srgba_unmultiplied();
+    (0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32) / 255.0
+}
+
+#[inline]
+fn opaque_rgb(c: Color32) -> Color32 {
+    let [r, g, b, _] = c.to_srgba_unmultiplied();
+    Color32::from_rgb(r, g, b)
+}
+
+#[inline]
+fn with_alpha(c: Color32, alpha: u8) -> Color32 {
+    let [r, g, b, _] = c.to_srgba_unmultiplied();
+    Color32::from_rgba_unmultiplied(r, g, b, alpha)
+}
+
+#[inline]
+fn blend_rgb(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let [ar, ag, ab, _] = a.to_srgba_unmultiplied();
+    let [br, bg, bb, _] = b.to_srgba_unmultiplied();
+    let lerp = |x: u8, y: u8| -> u8 {
+        ((x as f32 + (y as f32 - x as f32) * t).round() as i32).clamp(0, 255) as u8
+    };
+    Color32::from_rgb(lerp(ar, br), lerp(ag, bg), lerp(ab, bb))
+}
+
+/// Blends `fg` toward `fallback` just enough to achieve `min_delta` perceived
+/// luminance separation against `bg`, preserving accent hue whenever possible.
+fn ensure_min_lum_delta(fg: Color32, bg: Color32, fallback: Color32, min_delta: f32) -> Color32 {
+    let bg_lum = perceived_luminance(bg);
+    if (perceived_luminance(fg) - bg_lum).abs() >= min_delta {
+        return opaque_rgb(fg);
+    }
+    for step in 1..=20 {
+        let candidate = blend_rgb(fg, fallback, step as f32 / 20.0);
+        if (perceived_luminance(candidate) - bg_lum).abs() >= min_delta {
+            return candidate;
+        }
+    }
+    opaque_rgb(fallback)
+}
+
+impl AsciiPalette {
+    /// Derives every ASCII overlay color strictly from the active theme's semantic tokens.
+    pub fn from_theme(theme: &Theme) -> Self {
+        let main_bg = opaque_rgb(theme.bg_canvas);
+        let banner_bg = opaque_rgb(theme.bg_canvas);
+        let card_bg = opaque_rgb(theme.bg_surface);
+        let player_bar_bg = opaque_rgb(theme.bg_player_bar);
+        let surface_raised = opaque_rgb(theme.surface_hover);
+        let text_primary = opaque_rgb(theme.text_primary);
+        let text_muted = opaque_rgb(theme.text_muted);
+        let border_subtle = opaque_rgb(theme.border_frame);
+        let border_strong = blend_rgb(border_subtle, text_muted, 0.35);
+        let accent = opaque_rgb(theme.accent);
+        let is_dark = perceived_luminance(main_bg) < 0.5;
+
+        // Polarity-aware corona, reticle, dot grid, brackets, and seam glyphs
+        let (corona, reticle, dot_grid, bracket, seam_glyph) = if is_dark {
+            let corona_base = blend_rgb(text_primary, accent, 0.16);
+            let reticle_base =
+                if (perceived_luminance(border_subtle) - perceived_luminance(main_bg)).abs() >= 0.04
+                {
+                    blend_rgb(border_subtle, text_muted, 0.45)
+                } else {
+                    text_muted
+                };
+            (
+                with_alpha(corona_base, 138),                     // ~54% alpha
+                with_alpha(reticle_base, 26),                     // ~10% alpha
+                with_alpha(text_muted, 20),                       // ~8% alpha
+                with_alpha(blend_rgb(border_strong, text_muted, 0.5), 148),
+                with_alpha(text_muted, 112),                      // ~44% alpha
+            )
+        } else {
+            // Light theme: crisp dark-ink halftone print polarity
+            (
+                with_alpha(text_primary, 84),                     // ~33% alpha
+                with_alpha(text_muted, 38),                       // ~15% alpha
+                with_alpha(text_muted, 30),                       // ~12% alpha
+                with_alpha(text_muted, 130),
+                with_alpha(text_primary, 108),                    // ~42% alpha dark ink
+            )
+        };
+
+        // Flat / OLED seam guard: ensure stepped erosion remains legible even when
+        // main_bg == player_bar_bg (including pure #000000 OLED themes).
+        let seam_top = main_bg;
+        let seam_bottom = if (perceived_luminance(main_bg) - perceived_luminance(player_bar_bg))
+            .abs()
+            < FLAT_SEAM_LUM_EPSILON
+        {
+            if (perceived_luminance(surface_raised) - perceived_luminance(main_bg)).abs()
+                >= FLAT_SEAM_LUM_EPSILON
+            {
+                surface_raised
+            } else {
+                let lift_target = if (perceived_luminance(text_muted)
+                    - perceived_luminance(main_bg))
+                .abs()
+                    >= 0.10
+                {
+                    text_muted
+                } else {
+                    contrast_text_for(main_bg)
+                };
+                blend_rgb(main_bg, lift_target, 0.10)
+            }
+        } else {
+            player_bar_bg
+        };
+
+        // Adaptive accent contrast guard against card_bg
+        let contrast_target =
+            if (perceived_luminance(text_primary) - perceived_luminance(card_bg)).abs()
+                >= MIN_SPECTRUM_LUM_DELTA
+            {
+                text_primary
+            } else {
+                contrast_text_for(card_bg)
+            };
+        let safe_spectrum =
+            ensure_min_lum_delta(accent, card_bg, contrast_target, MIN_SPECTRUM_LUM_DELTA);
+        let safe_prefix = ensure_min_lum_delta(accent, card_bg, contrast_target, 0.24);
+
+        Self {
+            corona,
+            disc: banner_bg,
+            reticle,
+            dot_grid,
+            index_prefix: with_alpha(safe_prefix, 210),
+            spectrum_body: with_alpha(safe_spectrum, 224),
+            spectrum_peak: text_primary,
+            spectrum_idle: with_alpha(text_muted, 72), // ~28% alpha
+            bracket,
+            seam_top,
+            seam_bottom,
+            seam_glyph,
+        }
+    }
+}
+
+// =============================================================================
+// 2. White-Alpha Mask Generation & GPU / Galley Cache
+// =============================================================================
+
+/// Generates a repeating `16x16` white-alpha dot-grid tile mask.
+/// Every pixel is strictly `(255, 255, 255, 255)` or `alpha == 0`.
+pub fn generate_dot_grid_image() -> ColorImage {
+    let mut pixels = vec![Color32::from_white_alpha(0); DOT_GRID_TILE_PX * DOT_GRID_TILE_PX];
+    let center = DOT_GRID_TILE_PX / 2;
+    pixels[center * DOT_GRID_TILE_PX + center] = Color32::from_white_alpha(255);
+    ColorImage {
+        size: [DOT_GRID_TILE_PX, DOT_GRID_TILE_PX],
+        pixels,
+    }
+}
+
+/// Generates a deterministic 8x8 Bayer ordered-dithered solar-corona mask.
+/// Pixels inside the occulting disc (`r < 1.0`) and outside the edge taper have `alpha == 0`;
+/// all lit pixels are strictly `Color32::from_white_alpha(255)` for exact GPU tinting.
+pub fn generate_dithered_eclipse_image(size: usize) -> ColorImage {
+    let size = size.max(16);
+    let mut pixels = vec![Color32::from_white_alpha(0); size * size];
+    let inv_size = 1.0 / size as f32;
+
+    for y in 0..size {
+        let ny = ((y as f32 + 0.5) * inv_size) * 2.0 - 1.0;
+        let bayer_row = BAYER_8X8[y & 7];
+        for x in 0..size {
+            let nx = ((x as f32 + 0.5) * inv_size) * 2.0 - 1.0;
+            let dist = (nx * nx + ny * ny).sqrt();
+            let r_norm = dist / CORONA_DISC_NORM_RADIUS;
+            if r_norm < 1.0 || dist >= 0.98 {
+                continue;
+            }
+
+            let dr = r_norm - 1.0;
+            let theta = ny.atan2(nx);
+            // Layered low-frequency angular harmonics form asymmetric eclipse streamers.
+            let streamer = 1.0
+                + 0.36 * (2.0 * theta - 0.52).cos()
+                + 0.22 * (3.0 * theta + 1.05).sin()
+                + 0.12 * (5.0 * theta - 0.28).cos();
+            let radial = (-dr * 2.25).exp() * streamer + (-dr * 7.2).exp() * 0.42;
+            let taper = ((0.96 - dist) / 0.22).clamp(0.0, 1.0);
+            let smooth_taper = taper * taper * (3.0 - 2.0 * taper);
+            let intensity = (radial * smooth_taper).clamp(0.0, 1.0);
+            let threshold = (bayer_row[x & 7] as f32 + 0.5) / 64.0;
+
+            if intensity > threshold {
+                pixels[y * size + x] = Color32::from_white_alpha(255);
+            }
+        }
+    }
+
+    ColorImage {
+        size: [size, size],
+        pixels,
+    }
+}
+
+/// Persistent state for the Home ASCII spectrum grid and its cached `Galley`.
+#[derive(Default)]
+pub struct AsciiSpectrumState {
+    levels: Vec<f32>,
+    peaks: Vec<f32>,
+    last_tick: u64,
+    last_grid: (usize, usize),
+    last_theme_key: AsciiThemeKey,
+    last_playing: bool,
+    settled_idle: bool,
+    cached_galley: Option<Arc<Galley>>,
+}
+
+/// Cached stepped seam cells & glyph `Galley` for the bottom playback bar seam.
+#[derive(Default)]
+pub struct AsciiSeamCache {
+    last_cols: usize,
+    last_tick: u64,
+    last_theme_key: AsciiThemeKey,
+    // -1: seam_bottom steps into top half; +1: seam_top steps into bottom half; 0: flat
+    step_dirs: Vec<i8>,
+    galley: Option<Arc<Galley>>,
+}
+
+/// Top-level UI cache holding white-alpha GPU textures and reusable ASCII galley caches.
+/// Stored on `EclipseApp`; never re-uploads textures when switching themes.
+#[derive(Default)]
+pub struct AsciiCache {
+    dot_grid_tex: Option<TextureHandle>,
+    corona_tex: Option<(u32, TextureHandle)>,
+    pub spectrum: AsciiSpectrumState,
+    pub seam: AsciiSeamCache,
+}
+
+impl AsciiCache {
+    pub fn dot_grid_texture(&mut self, ctx: &Context) -> &TextureHandle {
+        self.dot_grid_tex.get_or_insert_with(|| {
+            let img = generate_dot_grid_image();
+            let opts = TextureOptions {
+                magnification: TextureFilter::Nearest,
+                minification: TextureFilter::Nearest,
+                wrap_mode: TextureWrapMode::Repeat,
+                ..Default::default()
+            };
+            ctx.load_texture("ascii_dot_grid_mask", img, opts)
+        })
+    }
+
+    pub fn corona_texture(&mut self, ctx: &Context, desired_diameter: f32) -> &TextureHandle {
+        let bucket = ((((desired_diameter / 32.0).round() as i32) * 32).clamp(128, 224)) as u32;
+        let needs_rebuild = self
+            .corona_tex
+            .as_ref()
+            .is_none_or(|(cached_bucket, _)| *cached_bucket != bucket);
+        if needs_rebuild {
+            let img = generate_dithered_eclipse_image(bucket as usize);
+            let opts = TextureOptions {
+                magnification: TextureFilter::Nearest,
+                minification: TextureFilter::Nearest,
+                wrap_mode: TextureWrapMode::ClampToEdge,
+                ..Default::default()
+            };
+            let handle = ctx.load_texture("ascii_dithered_eclipse_mask", img, opts);
+            self.corona_tex = Some((bucket, handle));
+        }
+        &self.corona_tex.as_ref().expect("corona texture initialized").1
+    }
+}
+
+// =============================================================================
+// 3. Repaint Scheduling Helper (Zero Tray/Minimized Spin)
+// =============================================================================
+
+/// Computes the stepped repaint interval for Subtle ASCII overlays, or `None`
+/// when disabled or when the window is minimized / hidden to the tray.
+pub fn ascii_repaint_interval(
+    style: AsciiStyle,
+    window_visible: bool,
+    on_home: bool,
+    is_playing: bool,
+) -> Option<Duration> {
+    if style != AsciiStyle::Subtle || !window_visible {
+        return None;
+    }
+    if on_home && is_playing {
+        Some(Duration::from_millis(SPECTRUM_STEP_MS))
+    } else {
+        Some(Duration::from_millis(SEAM_STEP_MS))
+    }
+}
+
+// =============================================================================
+// 4. Reusable Paint Helpers
+// =============================================================================
+
+/// Paints the tiled white-alpha `DotGrid` mask tinted with `palette.dot_grid`.
+pub fn paint_dot_grid(
+    painter: &Painter,
+    rect: Rect,
+    palette: &AsciiPalette,
+    cache: &mut AsciiCache,
+) {
+    if rect.width() <= 1.0 || rect.height() <= 1.0 {
+        return;
+    }
+    let tex_id = cache.dot_grid_texture(painter.ctx()).id();
+    let tile = DOT_GRID_TILE_PX as f32;
+    let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(rect.width() / tile, rect.height() / tile));
+    painter
+        .with_clip_rect(painter.clip_rect().intersect(rect))
+        .image(tex_id, rect, uv, palette.dot_grid);
+}
+
+/// Paints the faint polar reticle, Bayer-dithered solar corona, and occulting disc
+/// clipped strictly to `banner_rect`.
+pub fn paint_dithered_eclipse(
+    painter: &Painter,
+    banner_rect: Rect,
+    palette: &AsciiPalette,
+    cache: &mut AsciiCache,
+) {
+    if banner_rect.width() < 260.0 || banner_rect.height() < 40.0 {
+        return;
+    }
+    let clip = painter.clip_rect().intersect(banner_rect);
+    if clip.width() <= 1.0 || clip.height() <= 1.0 {
+        return;
+    }
+    let p = painter.with_clip_rect(clip);
+
+    // Center in the open gap between the left greeting and right version badge, slightly biased right.
+    let center_x = banner_rect.left() + banner_rect.width() * 0.58;
+    let center_y = banner_rect.center().y;
+    let center = pos2(center_x, center_y);
+
+    let corona_diameter = (banner_rect.height() * 2.15).clamp(112.0, 196.0);
+    let disc_r = corona_diameter * 0.5 * CORONA_DISC_NORM_RADIUS;
+
+    // 1. Hairline polar reticle behind the corona
+    let reticle_stroke = Stroke::new(1.0_f32, palette.reticle);
+    for mult in [1.38_f32, 1.88, 2.38] {
+        p.circle_stroke(center, disc_r * mult, reticle_stroke);
+    }
+
+    let inner_cross = disc_r * 1.08;
+    let outer_cross = disc_r * 2.55;
+    p.line_segment(
+        [pos2(center.x - outer_cross, center.y), pos2(center.x - inner_cross, center.y)],
+        reticle_stroke,
+    );
+    p.line_segment(
+        [pos2(center.x + inner_cross, center.y), pos2(center.x + outer_cross, center.y)],
+        reticle_stroke,
+    );
+    p.line_segment(
+        [pos2(center.x, center.y - outer_cross), pos2(center.x, center.y - inner_cross)],
+        reticle_stroke,
+    );
+    p.line_segment(
+        [pos2(center.x, center.y + inner_cross), pos2(center.x, center.y + outer_cross)],
+        reticle_stroke,
+    );
+
+    // Skip degree ticks on narrow windows so greeting text remains uncluttered.
+    if banner_rect.width() >= 560.0 {
+        let tick_pos = pos2(center.x - disc_r * 2.46, center.y - 4.0);
+        p.text(
+            tick_pos,
+            Align2::RIGHT_BOTTOM,
+            "270\u{00B0}",
+            FontId::new(9.5, FontFamily::Monospace),
+            palette.reticle,
+        );
+    }
+
+    // 2. White-alpha Bayer corona mask tinted by palette.corona
+    let tex_id = cache.corona_texture(painter.ctx(), corona_diameter).id();
+    let corona_rect = Rect::from_center_size(center, vec2(corona_diameter, corona_diameter));
+    let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    p.image(tex_id, corona_rect, uv, palette.corona);
+
+    // 3. Solid occulting disc centered cleanly over the reticle
+    p.circle_filled(center, disc_r, palette.disc);
+}
+
+/// Renders an indexed section header such as `"01 // "` + tracked uppercase title.
+pub fn paint_ascii_section_header(
+    ui: &mut Ui,
+    index: &str,
+    title: &str,
+    font_size: f32,
+    title_color: Color32,
+    palette: &AsciiPalette,
+) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.label(
+            egui::RichText::new(format!("{index} // "))
+                .font(FontId::new(font_size, FontFamily::Monospace))
+                .color(palette.index_prefix)
+                .strong(),
+        );
+        ui.label(
+            egui::RichText::new(title)
+                .size(font_size)
+                .color(title_color)
+                .strong(),
+        );
+    });
+}
+
+/// Paints a subtle 1px hairline border and 8 crisp L-bracket corner ticks around `rect`.
+pub fn paint_corner_brackets(painter: &Painter, rect: Rect, palette: &AsciiPalette) {
+    if rect.width() <= 8.0 || rect.height() <= 8.0 {
+        return;
+    }
+    let hairline_rect = rect.expand(1.5);
+    painter.rect_stroke(
+        hairline_rect,
+        egui::Rounding::ZERO,
+        Stroke::new(1.0_f32, palette.reticle),
+    );
+
+    let outer = rect.expand(3.5);
+    let arm = 9.0_f32.min(rect.width() * 0.2).min(rect.height() * 0.2);
+    let stroke = Stroke::new(1.25_f32, palette.bracket);
+
+    let tl = outer.left_top();
+    let tr = outer.right_top();
+    let bl = outer.left_bottom();
+    let br = outer.right_bottom();
+
+    // Top-left
+    painter.line_segment([tl, pos2(tl.x + arm, tl.y)], stroke);
+    painter.line_segment([tl, pos2(tl.x, tl.y + arm)], stroke);
+    // Top-right
+    painter.line_segment([tr, pos2(tr.x - arm, tr.y)], stroke);
+    painter.line_segment([tr, pos2(tr.x, tr.y + arm)], stroke);
+    // Bottom-left
+    painter.line_segment([bl, pos2(bl.x + arm, bl.y)], stroke);
+    painter.line_segment([bl, pos2(bl.x, bl.y - arm)], stroke);
+    // Bottom-right
+    painter.line_segment([br, pos2(br.x - arm, br.y)], stroke);
+    painter.line_segment([br, pos2(br.x, br.y - arm)], stroke);
+}
+
+/// Paints a real-FFT ASCII spectrum grid strictly inside `rect`.
+/// Never synthesizes fake waves: decays cleanly to a flat `.` idle floor when paused or empty.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_ascii_spectrum(
+    painter: &Painter,
+    rect: Rect,
+    bands: &[f32],
+    is_playing: bool,
+    palette: &AsciiPalette,
+    theme_key: AsciiThemeKey,
+    state: &mut AsciiSpectrumState,
+    time_sec: f64,
+) {
+    if rect.width() < 80.0 || rect.height() < 36.0 {
+        return;
+    }
+
+    let font_size = 9.0_f32;
+    let char_w = 5.5_f32;
+    let row_h = 8.8_f32;
+    let cols = ((rect.width() / char_w).floor() as usize).clamp(16, 40);
+    let rows = ((rect.height() / row_h).floor() as usize).clamp(5, 10);
+    let grid = (cols, rows);
+    let tick = (time_sec.max(0.0) / (SPECTRUM_STEP_MS as f64 / 1000.0)).floor() as u64;
+
+    let active_signal = is_playing && !bands.is_empty();
+    let needs_rebuild = state.cached_galley.is_none()
+        || grid != state.last_grid
+        || theme_key != state.last_theme_key
+        || is_playing != state.last_playing
+        || (tick != state.last_tick && (active_signal || !state.settled_idle));
+
+    if needs_rebuild {
+        if state.levels.len() != cols {
+            state.levels.resize(cols, 0.0);
+            state.peaks.resize(cols, 0.0);
+        }
+
+        let tick_delta = tick.saturating_sub(state.last_tick).clamp(1, 4);
+        let dt = (tick_delta as f32) * (SPECTRUM_STEP_MS as f32 / 1000.0);
+
+        if is_playing && !bands.is_empty() {
+            let n_bands = bands.len();
+            for col in 0..cols {
+                let start = (col * n_bands) / cols;
+                let end = (((col + 1) * n_bands) / cols).max(start + 1).min(n_bands);
+                let mut sum = 0.0_f32;
+                let mut count = 0usize;
+                for &v in &bands[start..end] {
+                    if v.is_finite() {
+                        sum += v.clamp(0.0, 1.0);
+                        count += 1;
+                    }
+                }
+                let target = if count > 0 { sum / count as f32 } else { 0.0 };
+                let prev = state.levels[col];
+                let next = if target >= prev {
+                    prev + (target - prev) * 0.72
+                } else {
+                    (prev - dt * 2.4).max(target)
+                };
+                state.levels[col] = next.clamp(0.0, 1.0);
+                if next >= state.peaks[col] {
+                    state.peaks[col] = next;
+                } else {
+                    state.peaks[col] = (state.peaks[col] - dt * 0.75).max(next);
+                }
+            }
+        } else {
+            for col in 0..cols {
+                state.levels[col] = (state.levels[col] - dt * 2.8).max(0.0);
+                state.peaks[col] = (state.peaks[col] - dt * 1.6).max(state.levels[col]);
+            }
+        }
+
+        let font_id = FontId::new(font_size, FontFamily::Monospace);
+        let mut job = LayoutJob::default();
+        let mut run_buf = String::with_capacity(cols + 1);
+        let mut run_color: Option<Color32> = None;
+
+        let flush_run = |job: &mut LayoutJob, buf: &mut String, color: Option<Color32>| {
+            if !buf.is_empty() {
+                if let Some(c) = color {
+                    job.append(
+                        buf,
+                        0.0,
+                        TextFormat {
+                            font_id: font_id.clone(),
+                            color: c,
+                            ..Default::default()
+                        },
+                    );
+                }
+                buf.clear();
+            }
+        };
+
+        for row_from_top in 0..rows {
+            let row = rows - 1 - row_from_top;
+            for col in 0..cols {
+                let level = state.levels[col];
+                let peak = state.peaks[col];
+                let level_rows = level * rows as f32;
+                let filled_rows = level_rows.floor() as usize;
+                let peak_row = ((peak * rows as f32).floor() as usize).min(rows - 1);
+
+                let (ch, color) = if row == 0 && level < 0.03 && peak < 0.03 {
+                    ('.', palette.spectrum_idle)
+                } else if peak >= 0.06 && row == peak_row && row >= filled_rows {
+                    let peak_ch = if peak > 0.35 { '-' } else { '.' };
+                    (peak_ch, palette.spectrum_peak)
+                } else if row < filled_rows {
+                    let height_ratio = (row + 1) as f32 / rows as f32;
+                    let energy = (level * 0.65 + height_ratio * 0.35).clamp(0.0, 1.0);
+                    let idx = 1 + ((energy * 7.0).round() as usize).min(7);
+                    (SPECTRUM_RAMP[idx], palette.spectrum_body)
+                } else if row == filled_rows && level_rows - (filled_rows as f32) >= 0.25 {
+                    let frac = (level_rows - filled_rows as f32).clamp(0.0, 1.0);
+                    let idx = 1 + ((frac * 4.0).round() as usize).min(4);
+                    (SPECTRUM_RAMP[idx], palette.spectrum_body)
+                } else {
+                    (' ', palette.spectrum_idle)
+                };
+
+                if run_color != Some(color) {
+                    flush_run(&mut job, &mut run_buf, run_color);
+                    run_color = Some(color);
+                }
+                run_buf.push(ch);
+            }
+            if row_from_top + 1 < rows {
+                run_buf.push('\n');
+            }
+        }
+        flush_run(&mut job, &mut run_buf, run_color);
+
+        state.cached_galley = Some(painter.layout_job(job));
+        state.last_tick = tick;
+        state.last_grid = grid;
+        state.last_theme_key = theme_key;
+        state.last_playing = is_playing;
+        state.settled_idle = !active_signal
+            && state.levels.iter().all(|&v| v == 0.0)
+            && state.peaks.iter().all(|&v| v == 0.0);
+    }
+
+    if let Some(ref galley) = state.cached_galley {
+        let galley_size = galley.size();
+        let origin = pos2(
+            (rect.right() - galley_size.x).max(rect.left()),
+            (rect.bottom() - galley_size.y).max(rect.top()),
+        );
+        painter
+            .with_clip_rect(painter.clip_rect().intersect(rect))
+            .galley(origin, Arc::clone(galley), palette.spectrum_body);
+    }
+}
+
+#[inline]
+fn seam_hash(col: usize, tick: u64) -> u64 {
+    let mut x = (col as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ tick.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+/// Paints a slim stepped pixel-erosion & pure-ASCII glyph divider strictly inside `rect`.
+pub fn paint_ascii_seam_divider(
+    painter: &Painter,
+    rect: Rect,
+    palette: &AsciiPalette,
+    theme_key: AsciiThemeKey,
+    tick: u64,
+    cache: &mut AsciiSeamCache,
+) {
+    if rect.width() < 8.0 || rect.height() < 4.0 {
+        return;
+    }
+
+    let cell_w = 7.0_f32;
+    let cols = (rect.width() / cell_w).ceil() as usize;
+
+    let needs_rebuild = cache.galley.is_none()
+        || cols != cache.last_cols
+        || tick != cache.last_tick
+        || theme_key != cache.last_theme_key;
+
+    if needs_rebuild {
+        cache.step_dirs.clear();
+        cache.step_dirs.reserve(cols);
+        let mut glyph_line = String::with_capacity(cols);
+
+        for col in 0..cols {
+            // Keep stepped geometry mostly static with occasional calm per-column shimmer.
+            let static_h = seam_hash(col, 0);
+            let phase = (tick.wrapping_add(static_h & 31)) / 8;
+            let h = seam_hash(col, phase);
+
+            let step_dir = match static_h & 15 {
+                0..=2 => -1, // seam_bottom steps upward into top band
+                3..=5 => 1,  // seam_top steps downward into bottom band
+                _ => 0,
+            };
+
+            let glyph = if (h & 7) == 0 {
+                SEAM_GLYPHS[((h >> 3) as usize) % SEAM_GLYPHS.len()]
+            } else {
+                ' '
+            };
+
+            cache.step_dirs.push(step_dir);
+            glyph_line.push(glyph);
+        }
+
+        let mut job = LayoutJob::default();
+        job.append(
+            &glyph_line,
+            0.0,
+            TextFormat {
+                font_id: FontId::new(10.0, FontFamily::Monospace),
+                color: palette.seam_glyph,
+                ..Default::default()
+            },
+        );
+        cache.galley = Some(painter.layout_job(job));
+        cache.last_cols = cols;
+        cache.last_tick = tick;
+        cache.last_theme_key = theme_key;
+    }
+
+    let p = painter.with_clip_rect(painter.clip_rect().intersect(rect));
+    let mid_y = (rect.top() + rect.bottom()) * 0.5;
+
+    // Base split fill: top half = seam_top, bottom half = seam_bottom
+    p.rect_filled(
+        Rect::from_min_max(rect.min, pos2(rect.max.x, mid_y)),
+        egui::Rounding::ZERO,
+        palette.seam_top,
+    );
+    p.rect_filled(
+        Rect::from_min_max(pos2(rect.min.x, mid_y), rect.max),
+        egui::Rounding::ZERO,
+        palette.seam_bottom,
+    );
+
+    // Stepped 1-cell erosion blocks alternating seam_top and seam_bottom
+    let step_h = (rect.height() * 0.36).clamp(2.0, 5.0);
+    for (col, &step_dir) in cache.step_dirs.iter().enumerate() {
+        let x0 = rect.left() + col as f32 * cell_w;
+        let x1 = (x0 + cell_w).min(rect.right());
+        if step_dir < 0 {
+            p.rect_filled(
+                Rect::from_min_max(pos2(x0, mid_y - step_h), pos2(x1, mid_y)),
+                egui::Rounding::ZERO,
+                palette.seam_bottom,
+            );
+        } else if step_dir > 0 {
+            p.rect_filled(
+                Rect::from_min_max(pos2(x0, mid_y), pos2(x1, mid_y + step_h)),
+                egui::Rounding::ZERO,
+                palette.seam_top,
+            );
+        }
+    }
+
+    // Sparse pure-ASCII glyphs aligned to the seam band
+    if let Some(ref galley) = cache.galley {
+        let pos = Pos2::new(rect.left(), rect.center().y - galley.size().y * 0.5);
+        p.galley(pos, Arc::clone(galley), palette.seam_glyph);
+    }
+}
+
+// =============================================================================
+// 5. Unit Tests
+// =============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{AppConfig, AppearanceSettings};
+
+    #[test]
+    fn test_ascii_style_serde_default_and_roundtrip() {
+        // Missing ascii_style field must default to Off for backwards compatibility
+        let minimal_json = r#"{"theme":"Eclipse"}"#;
+        let app: AppearanceSettings =
+            serde_json::from_str(minimal_json).expect("deserialize legacy appearance");
+        assert_eq!(app.ascii_style, AsciiStyle::Off);
+
+        let full_cfg: AppConfig =
+            serde_json::from_str(r#"{"theme":"Eclipse"}"#).expect("deserialize legacy AppConfig");
+        assert_eq!(full_cfg.appearance.ascii_style, AsciiStyle::Off);
+
+        // Round-trip "off" and "subtle"
+        assert_eq!(serde_json::to_string(&AsciiStyle::Off).unwrap(), "\"off\"");
+        assert_eq!(
+            serde_json::to_string(&AsciiStyle::Subtle).unwrap(),
+            "\"subtle\""
+        );
+        assert_eq!(
+            serde_json::from_str::<AsciiStyle>("\"off\"").unwrap(),
+            AsciiStyle::Off
+        );
+        assert_eq!(
+            serde_json::from_str::<AsciiStyle>("\"subtle\"").unwrap(),
+            AsciiStyle::Subtle
+        );
+    }
+
+    #[test]
+    fn test_ascii_palette_flat_and_oled_seam_guard() {
+        // Case 1: Pure-black OLED theme where canvas, player_bar, and surface_hover are all #000000
+        let mut oled = Theme::eclipse_dark(None);
+        oled.bg_canvas = Color32::BLACK;
+        oled.bg_player_bar = Color32::BLACK;
+        oled.bg_surface = Color32::BLACK;
+        oled.surface_hover = Color32::BLACK;
+        let pal_oled = AsciiPalette::from_theme(&oled);
+        assert_ne!(
+            pal_oled.seam_top, pal_oled.seam_bottom,
+            "pure-black OLED seam_top and seam_bottom must remain distinct"
+        );
+
+        // Case 2: Flat theme (Obsidian Mono where bg_canvas == bg_player_bar == #0A0A0C)
+        let flat = Theme::obsidian_mono();
+        assert_eq!(flat.bg_canvas, flat.bg_player_bar);
+        let pal_flat = AsciiPalette::from_theme(&flat);
+        assert_ne!(
+            pal_flat.seam_top, pal_flat.seam_bottom,
+            "flat theme seam_top and seam_bottom must substitute raised surface"
+        );
+    }
+
+    #[test]
+    fn test_ascii_palette_adaptive_accent_contrast_guard() {
+        // Pitch-black accent on dark card must be lifted for legibility
+        let mut dark = Theme::eclipse_dark(Some([0, 0, 0]));
+        dark.bg_surface = Color32::from_rgb(16, 16, 20);
+        let pal_dark = AsciiPalette::from_theme(&dark);
+        let delta_dark =
+            (perceived_luminance(pal_dark.spectrum_body) - perceived_luminance(dark.bg_surface))
+                .abs();
+        assert!(
+            delta_dark >= MIN_SPECTRUM_LUM_DELTA - 0.02,
+            "dark card black accent must lift spectrum_body (got delta {delta_dark:.3})"
+        );
+
+        // Pure-white accent on light card must be darkened for legibility
+        let mut light = Theme::eclipse_dark(Some([255, 255, 255]));
+        light.bg_canvas = Color32::from_rgb(245, 245, 248);
+        light.bg_surface = Color32::from_rgb(252, 252, 255);
+        light.bg_player_bar = Color32::from_rgb(232, 232, 238);
+        light.text_primary = Color32::from_rgb(20, 22, 28);
+        light.text_muted = Color32::from_rgb(100, 106, 118);
+        let pal_light = AsciiPalette::from_theme(&light);
+        let delta_light = (perceived_luminance(pal_light.spectrum_body)
+            - perceived_luminance(light.bg_surface))
+        .abs();
+        assert!(
+            delta_light >= MIN_SPECTRUM_LUM_DELTA - 0.02,
+            "light card white accent must darken spectrum_body (got delta {delta_light:.3})"
+        );
+    }
+
+    #[test]
+    fn test_ascii_palette_light_theme_polarity() {
+        let mut light = Theme::eclipse_dark(Some([90, 70, 220]));
+        light.bg_canvas = Color32::from_rgb(244, 244, 247);
+        light.bg_surface = Color32::from_rgb(255, 255, 255);
+        light.bg_player_bar = Color32::from_rgb(230, 232, 238);
+        light.text_primary = Color32::from_rgb(18, 20, 26);
+        light.text_muted = Color32::from_rgb(110, 114, 124);
+
+        let pal = AsciiPalette::from_theme(&light);
+        // Corona & seam_glyph must derive from dark ink (text_primary), not white
+        let [cr, cg, cb, ca] = pal.corona.to_srgba_unmultiplied();
+        let [sr, sg, sb, sa] = pal.seam_glyph.to_srgba_unmultiplied();
+        assert!(ca > 0 && ca <= 105, "light corona alpha should be halftone-subtle ({ca})");
+        assert!(
+            cr < 60 && cg < 60 && cb < 60,
+            "light corona must use dark ink RGB, got ({cr},{cg},{cb})"
+        );
+        assert!(sa > 0, "light seam_glyph must be visible");
+        assert!(
+            sr < 60 && sg < 60 && sb < 60,
+            "light seam_glyph must use dark ink RGB, got ({sr},{sg},{sb})"
+        );
+    }
+
+    #[test]
+    fn test_white_alpha_mask_integrity() {
+        let dot = generate_dot_grid_image();
+        let mut dot_lit = 0usize;
+        for &p in &dot.pixels {
+            if p.a() != 0 {
+                assert_eq!(
+                    (p.r(), p.g(), p.b()),
+                    (255, 255, 255),
+                    "DotGrid lit pixel must have pure white RGB for exact GPU tinting"
+                );
+                dot_lit += 1;
+            }
+        }
+        assert_eq!(dot_lit, 1, "DotGrid tile should have exactly 1 lit dot pixel");
+
+        let corona = generate_dithered_eclipse_image(160);
+        let mut corona_lit = 0usize;
+        for &p in &corona.pixels {
+            if p.a() != 0 {
+                assert_eq!(
+                    (p.r(), p.g(), p.b()),
+                    (255, 255, 255),
+                    "DitheredEclipse lit pixel must have pure white RGB for exact GPU tinting"
+                );
+                corona_lit += 1;
+            }
+        }
+        assert!(corona_lit > 100, "DitheredEclipse should have lit corona pixels");
+
+        // Verify center inside occulting disc is strictly transparent
+        let center_pixel = corona.pixels[80 * 160 + 80];
+        assert_eq!(center_pixel.a(), 0, "Occulting disc interior must have alpha == 0");
+    }
+
+    #[test]
+    fn test_ascii_repaint_interval_gates_visibility_and_mode() {
+        assert_eq!(ascii_repaint_interval(AsciiStyle::Off, true, true, true), None);
+        assert_eq!(ascii_repaint_interval(AsciiStyle::Subtle, false, true, true), None);
+        assert_eq!(
+            ascii_repaint_interval(AsciiStyle::Subtle, true, true, true),
+            Some(Duration::from_millis(SPECTRUM_STEP_MS))
+        );
+        assert_eq!(
+            ascii_repaint_interval(AsciiStyle::Subtle, true, true, false),
+            Some(Duration::from_millis(SEAM_STEP_MS))
+        );
+        assert_eq!(
+            ascii_repaint_interval(AsciiStyle::Subtle, true, false, true),
+            Some(Duration::from_millis(SEAM_STEP_MS))
+        );
+    }
+
+    #[test]
+    fn test_ascii_paint_helpers_and_texture_reuse_across_themes() {
+        let ctx = egui::Context::default();
+        let mut cache = AsciiCache::default();
+        let dark = Theme::eclipse_dark(None);
+        let nord = Theme::nord_frost();
+        let mut dot_id_1 = None;
+        let mut dot_id_2 = None;
+        let mut corona_id_1 = None;
+        let mut corona_id_2 = None;
+
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let pal1 = AsciiPalette::from_theme(&dark);
+                let key1 = AsciiThemeKey::from_theme(&dark);
+                let banner = Rect::from_min_size(pos2(0.0, 0.0), vec2(720.0, 90.0));
+                paint_dot_grid(ui.painter(), banner, &pal1, &mut cache);
+                paint_dithered_eclipse(ui.painter(), banner, &pal1, &mut cache);
+                dot_id_1 = cache.dot_grid_tex.as_ref().map(|h| h.id());
+                corona_id_1 = cache.corona_tex.as_ref().map(|(_, h)| h.id());
+
+                paint_ascii_section_header(ui, "01", "ON REPEAT", 11.0, dark.text_muted, &pal1);
+                paint_corner_brackets(
+                    ui.painter(),
+                    Rect::from_min_size(pos2(10.0, 100.0), vec2(180.0, 180.0)),
+                    &pal1,
+                );
+                paint_ascii_spectrum(
+                    ui.painter(),
+                    Rect::from_min_size(pos2(200.0, 100.0), vec2(200.0, 64.0)),
+                    &[0.2, 0.6, 0.9, 0.4, 0.1],
+                    true,
+                    &pal1,
+                    key1,
+                    &mut cache.spectrum,
+                    1.0,
+                );
+                // Paused / empty bands decay cleanly to idle floor without panic
+                paint_ascii_spectrum(
+                    ui.painter(),
+                    Rect::from_min_size(pos2(200.0, 100.0), vec2(200.0, 64.0)),
+                    &[],
+                    false,
+                    &pal1,
+                    key1,
+                    &mut cache.spectrum,
+                    2.0,
+                );
+                paint_ascii_seam_divider(
+                    ui.painter(),
+                    Rect::from_min_size(pos2(0.0, 300.0), vec2(720.0, 13.0)),
+                    &pal1,
+                    key1,
+                    5,
+                    &mut cache.seam,
+                );
+
+                // Theme switch reuses identical GPU mask TextureIds (zero re-upload)
+                let pal2 = AsciiPalette::from_theme(&nord);
+                let key2 = AsciiThemeKey::from_theme(&nord);
+                paint_dot_grid(ui.painter(), banner, &pal2, &mut cache);
+                paint_dithered_eclipse(ui.painter(), banner, &pal2, &mut cache);
+                dot_id_2 = cache.dot_grid_tex.as_ref().map(|h| h.id());
+                corona_id_2 = cache.corona_tex.as_ref().map(|(_, h)| h.id());
+                paint_ascii_seam_divider(
+                    ui.painter(),
+                    Rect::from_min_size(pos2(0.0, 300.0), vec2(720.0, 13.0)),
+                    &pal2,
+                    key2,
+                    5,
+                    &mut cache.seam,
+                );
+            });
+        });
+
+        assert_eq!(dot_id_1, dot_id_2, "DotGrid texture must not re-upload on theme switch");
+        assert_eq!(
+            corona_id_1, corona_id_2,
+            "DitheredEclipse texture must not re-upload on theme switch"
+        );
+    }
+}

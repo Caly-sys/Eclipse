@@ -178,7 +178,41 @@ pub fn render_home(
     on_trigger_scan: &mut bool,
     on_navigate: &mut Option<NavTab>,
 ) {
+    render_home_with_ascii(
+        ui,
+        tracks,
+        recently_added,
+        recent_history,
+        player,
+        theme,
+        on_play_track,
+        art_manager,
+        on_trigger_scan,
+        on_navigate,
+        crate::config::AsciiStyle::Off,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_home_with_ascii(
+    ui: &mut Ui,
+    tracks: &[Track],
+    recently_added: &[Track],
+    recent_history: &[Track],
+    player: &mut PlayerController,
+    theme: &Theme,
+    on_play_track: &mut Option<Track>,
+    art_manager: &mut AlbumArtManager,
+    on_trigger_scan: &mut bool,
+    on_navigate: &mut Option<NavTab>,
+    ascii_style: crate::config::AsciiStyle,
+    mut ascii_cache: Option<&mut crate::ui::ascii::AsciiCache>,
+) {
     let palette = theme.bento_palette();
+    let ascii_pal = (ascii_style == crate::config::AsciiStyle::Subtle)
+        .then(|| crate::ui::ascii::AsciiPalette::from_theme(theme));
+    let ascii_theme_key = ascii_pal.map(|_| crate::ui::ascii::AsciiThemeKey::from_theme(theme));
 
     // 1. Full-Bleed Edge-to-Edge Top Ambient Gradient (Zero Dark Gutters)
     // Painted FIRST on the background layer across the entire width of the center pane.
@@ -243,11 +277,19 @@ pub fn render_home(
                     // =================================================================
                     // 1. GREETING HEADER
                     // =================================================================
-                    render_greeting_header(ui, &palette);
+                    let header_ascii = match (ascii_pal, ascii_cache.as_deref_mut()) {
+                        (Some(ap), Some(cache)) => Some((ap, cache)),
+                        _ => None,
+                    };
+                    render_greeting_header(ui, &palette, header_ascii);
 
                     // =================================================================
                     // 2. ROW 1 — MAIN BENTO GRID (2-COLUMN ASYMMETRIC SPLIT)
                     // =================================================================
+                    let row1_ascii = match (ascii_pal, ascii_theme_key, ascii_cache) {
+                        (Some(ap), Some(tk), Some(cache)) => Some((ap, tk, cache)),
+                        _ => None,
+                    };
                     render_row1_bento(
                         ui,
                         tracks,
@@ -259,6 +301,7 @@ pub fn render_home(
                         on_play_track,
                         on_navigate,
                         on_trigger_scan,
+                        row1_ascii,
                     );
 
                     // =================================================================
@@ -273,6 +316,7 @@ pub fn render_home(
                         art_manager,
                         on_play_track,
                         on_navigate,
+                        ascii_pal,
                     );
 
                     // =================================================================
@@ -288,6 +332,7 @@ pub fn render_home(
                         player,
                         on_play_track,
                         on_navigate,
+                        ascii_pal,
                     );
                 });
         });
@@ -296,10 +341,23 @@ pub fn render_home(
 // =============================================================================
 // 1. GREETING HEADER
 // =============================================================================
-fn render_greeting_header(ui: &mut Ui, palette: &BentoPalette) {
+fn render_greeting_header(
+    ui: &mut Ui,
+    palette: &BentoPalette,
+    ascii_ctx: Option<(crate::ui::ascii::AsciiPalette, &mut crate::ui::ascii::AsciiCache)>,
+) {
     let (date_str, greeting) = get_local_date_and_greeting();
     let total_w = ui.available_width();
     let header_h = 52.0_f32;
+
+    if let Some((ascii_pal, cache)) = ascii_ctx {
+        let banner_rect = Rect::from_min_max(
+            pos2(ui.max_rect().left() - 24.0, ui.cursor().top() - 20.0),
+            pos2(ui.max_rect().right() + 24.0, ui.cursor().top() + header_h + 18.0),
+        );
+        crate::ui::ascii::paint_dot_grid(ui.painter(), banner_rect, &ascii_pal, cache);
+        crate::ui::ascii::paint_dithered_eclipse(ui.painter(), banner_rect, &ascii_pal, cache);
+    }
 
     ui.allocate_ui_with_layout(
         vec2(total_w, header_h),
@@ -390,6 +448,11 @@ fn render_row1_bento(
     on_play_track: &mut Option<Track>,
     on_navigate: &mut Option<NavTab>,
     on_trigger_scan: &mut bool,
+    ascii_ctx: Option<(
+        crate::ui::ascii::AsciiPalette,
+        crate::ui::ascii::AsciiThemeKey,
+        &mut crate::ui::ascii::AsciiCache,
+    )>,
 ) {
     let available_w = ui.available_width();
     let gap = 16.0_f32;
@@ -435,6 +498,7 @@ fn render_row1_bento(
                         on_play_track,
                         on_navigate,
                         on_trigger_scan,
+                        ascii_ctx,
                     );
                 },
             );
@@ -461,6 +525,7 @@ fn render_row1_bento(
             on_play_track,
             on_navigate,
             on_trigger_scan,
+            ascii_ctx,
         );
         ui.add_space(gap);
         render_stats_2x2_bento(ui, right_w, row1_h, tracks, theme, palette, player, on_navigate);
@@ -480,6 +545,11 @@ fn render_pick_up_card(
     on_play_track: &mut Option<Track>,
     on_navigate: &mut Option<NavTab>,
     on_trigger_scan: &mut bool,
+    ascii_ctx: Option<(
+        crate::ui::ascii::AsciiPalette,
+        crate::ui::ascii::AsciiThemeKey,
+        &mut crate::ui::ascii::AsciiCache,
+    )>,
 ) {
     let mut frame = egui::Frame::none();
     frame.fill = palette.bg_card;
@@ -490,6 +560,7 @@ fn render_pick_up_card(
     let frame_response = frame.show(ui, |ui| {
         ui.set_width(card_w - 32.0);
         ui.set_height(card_h - 32.0);
+        let mut spec_bounds: Option<(f32, f32)> = None;
 
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing = vec2(16.0, 0.0);
@@ -557,11 +628,12 @@ fn render_pick_up_card(
                         );
 
                         // Single-line technical metadata: track.tech_summary_str() using 11.5px palette.text_muted
-                        ui.label(
+                        let tech_resp = ui.label(
                             RichText::new(track.tech_summary_str())
                                 .size(11.5)
                                 .color(palette.text_muted),
                         );
+                        let spec_top = tech_resp.rect.bottom() + 2.0;
 
                         ui.add_space(8.0);
 
@@ -588,9 +660,11 @@ fn render_pick_up_card(
                                 }
                             }
 
-                            if feishin_secondary_pill(ui, "Open", None, palette).clicked() {
+                            let open_resp = feishin_secondary_pill(ui, "Open", None, palette);
+                            if open_resp.clicked() {
                                 *on_navigate = Some(NavTab::NowPlaying);
                             }
+                            spec_bounds = Some((open_resp.rect.right() + 14.0, spec_top));
                         });
                     } else {
                         ui.add_space(10.0);
@@ -617,6 +691,30 @@ fn render_pick_up_card(
         // Subtle horizontal progress line along the bottom of the card
         ui.add_space(8.0);
         let (line_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 3.0), Sense::hover());
+
+        // Real-FFT ASCII spectrum tucked into the open right half above the progress bar
+        if let (Some((spec_left, spec_top)), Some((ascii_pal, theme_key, cache))) =
+            (spec_bounds, ascii_ctx)
+        {
+            let spec_rect = Rect::from_min_max(
+                pos2(spec_left, spec_top),
+                pos2(line_rect.right(), line_rect.top() - 4.0),
+            );
+            if spec_rect.width() >= 120.0 && spec_rect.height() >= 38.0 {
+                let time_sec = ui.ctx().input(|i| i.time);
+                crate::ui::ascii::paint_ascii_spectrum(
+                    ui.painter(),
+                    spec_rect,
+                    &player.visualizer.band_values,
+                    player.engine.is_playing(),
+                    &ascii_pal,
+                    theme_key,
+                    &mut cache.spectrum,
+                    time_sec,
+                );
+            }
+        }
+
         ui.painter().rect_filled(
             line_rect,
             Rounding::same(1.5),
@@ -972,6 +1070,7 @@ fn render_row2_split_grid(
     art_manager: &mut AlbumArtManager,
     on_play_track: &mut Option<Track>,
     on_navigate: &mut Option<NavTab>,
+    ascii_pal: Option<crate::ui::ascii::AsciiPalette>,
 ) {
     let available_w = ui.available_width();
     let gap = 16.0_f32;
@@ -992,7 +1091,7 @@ fn render_row2_split_grid(
                 vec2(col_w, row2_h),
                 Layout::top_down(egui::Align::Min),
                 |ui| {
-                    render_on_repeat_card(ui, col_w, row2_h, tracks, theme, palette, art_manager, on_play_track);
+                    render_on_repeat_card(ui, col_w, row2_h, tracks, theme, palette, art_manager, on_play_track, ascii_pal);
                 },
             );
 
@@ -1001,14 +1100,14 @@ fn render_row2_split_grid(
                 vec2(col_w, row2_h),
                 Layout::top_down(egui::Align::Min),
                 |ui| {
-                    render_recently_added_card(ui, col_w, row2_h, recently_added, theme, palette, art_manager, on_play_track, on_navigate);
+                    render_recently_added_card(ui, col_w, row2_h, recently_added, theme, palette, art_manager, on_play_track, on_navigate, ascii_pal);
                 },
             );
         });
     } else {
-        render_on_repeat_card(ui, col_w, row2_h, tracks, theme, palette, art_manager, on_play_track);
+        render_on_repeat_card(ui, col_w, row2_h, tracks, theme, palette, art_manager, on_play_track, ascii_pal);
         ui.add_space(gap);
-        render_recently_added_card(ui, col_w, row2_h, recently_added, theme, palette, art_manager, on_play_track, on_navigate);
+        render_recently_added_card(ui, col_w, row2_h, recently_added, theme, palette, art_manager, on_play_track, on_navigate, ascii_pal);
     }
 }
 
@@ -1022,6 +1121,7 @@ fn render_on_repeat_card(
     palette: &BentoPalette,
     art_manager: &mut AlbumArtManager,
     on_play_track: &mut Option<Track>,
+    ascii_pal: Option<crate::ui::ascii::AsciiPalette>,
 ) {
     let mut frame = egui::Frame::none();
     frame.fill = palette.bg_card;
@@ -1034,12 +1134,23 @@ fn render_on_repeat_card(
         ui.set_height(card_h - 28.0);
 
         // Card header
-        ui.label(
-            RichText::new("ON REPEAT")
-                .size(11.0)
-                .color(palette.text_muted)
-                .strong(),
-        );
+        if let Some(ref ap) = ascii_pal {
+            crate::ui::ascii::paint_ascii_section_header(
+                ui,
+                "01",
+                "ON REPEAT",
+                11.0,
+                palette.text_muted,
+                ap,
+            );
+        } else {
+            ui.label(
+                RichText::new("ON REPEAT")
+                    .size(11.0)
+                    .color(palette.text_muted)
+                    .strong(),
+            );
+        }
         ui.add_space(8.0);
 
         let mut on_repeat_list = tracks.to_vec();
@@ -1147,6 +1258,7 @@ fn render_recently_added_card(
     art_manager: &mut AlbumArtManager,
     on_play_track: &mut Option<Track>,
     on_navigate: &mut Option<NavTab>,
+    ascii_pal: Option<crate::ui::ascii::AsciiPalette>,
 ) {
     let mut frame = egui::Frame::none();
     frame.fill = palette.bg_card;
@@ -1160,12 +1272,23 @@ fn render_recently_added_card(
 
         // Card header
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("RECENTLY ADDED")
-                    .size(11.0)
-                    .color(palette.text_muted)
-                    .strong(),
-            );
+            if let Some(ref ap) = ascii_pal {
+                crate::ui::ascii::paint_ascii_section_header(
+                    ui,
+                    "02",
+                    "RECENTLY ADDED",
+                    11.0,
+                    palette.text_muted,
+                    ap,
+                );
+            } else {
+                ui.label(
+                    RichText::new("RECENTLY ADDED")
+                        .size(11.0)
+                        .color(palette.text_muted)
+                        .strong(),
+                );
+            }
             ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
                 let see_all = ui.add(
                     egui::Label::new(
@@ -1280,14 +1403,26 @@ fn render_row3_jump_back_in(
     player: &mut PlayerController,
     on_play_track: &mut Option<Track>,
     on_navigate: &mut Option<NavTab>,
+    ascii_pal: Option<crate::ui::ascii::AsciiPalette>,
 ) {
     ui.horizontal(|ui| {
-        ui.label(
-            RichText::new("JUMP BACK IN")
-                .size(13.0)
-                .color(palette.text_secondary)
-                .strong(),
-        );
+        if let Some(ref ap) = ascii_pal {
+            crate::ui::ascii::paint_ascii_section_header(
+                ui,
+                "03",
+                "JUMP BACK IN",
+                13.0,
+                palette.text_secondary,
+                ap,
+            );
+        } else {
+            ui.label(
+                RichText::new("JUMP BACK IN")
+                    .size(13.0)
+                    .color(palette.text_secondary)
+                    .strong(),
+            );
+        }
 
         ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
             if feishin_secondary_pill(ui, "Show all", None, palette).clicked() {
