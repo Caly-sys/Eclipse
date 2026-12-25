@@ -475,6 +475,38 @@ impl AsciiMiniMeterState {
     }
 }
 
+/// Frame-rate-independent animation parameters for [`paint_dithered_eclipse`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EclipseAnim {
+    pub corona_angle: f32,
+    pub reticle_tick_angle: f32,
+    pub corona_scale: f32,
+    pub corona_alpha_mul: f32,
+}
+
+/// Computes deterministic, long-uptime-safe eclipse drift, breathing, and bass-pulse parameters.
+/// Angles are wrapped in `f64` before casting to `f32`, and `corona_scale` stays strictly `>= 1.0`.
+pub fn compute_eclipse_anim(time_sec: f64, bass: f32) -> EclipseAnim {
+    use std::f64::consts::TAU;
+    let t = if time_sec.is_finite() { time_sec } else { 0.0 };
+    let b = if bass.is_finite() {
+        bass.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let corona_angle = (t * 0.045).rem_euclid(TAU) as f32;
+    let reticle_tick_angle = (-t * 0.018).rem_euclid(TAU) as f32;
+    let breath = 0.5 + 0.5 * ((t * 0.65).rem_euclid(TAU) as f32).sin();
+    let corona_scale = (1.0 + 0.02 * breath + 0.05 * b).clamp(1.0, 1.07);
+    let corona_alpha_mul = (1.0 + 0.16 * b).clamp(1.0, 1.16);
+    EclipseAnim {
+        corona_angle,
+        reticle_tick_angle,
+        corona_scale,
+        corona_alpha_mul,
+    }
+}
+
 /// Top-level UI cache holding white-alpha GPU textures and reusable ASCII galley caches.
 /// Stored on `EclipseApp`; never re-uploads textures when switching themes.
 #[derive(Default)]
@@ -484,12 +516,58 @@ pub struct AsciiCache {
     pub spectrum: AsciiSpectrumState,
     pub mini_meter: AsciiMiniMeterState,
     pub seam: AsciiSeamCache,
+    eclipse_bass: f32,
+    eclipse_last_time: Option<f64>,
 }
 
 impl AsciiCache {
     /// Returns `true` while the 3-column active-row mini meter is still decaying to idle.
     pub fn is_mini_meter_decaying(&self) -> bool {
         self.mini_meter.is_decaying()
+    }
+
+    /// Returns `true` while the eclipse corona bass pulse is still decaying back to `0.0`.
+    pub fn is_eclipse_decaying(&self) -> bool {
+        self.eclipse_bass >= 0.002
+    }
+
+    /// Updates the frame-rate-independent smoothed bass energy (`0.0..=1.0`) from real FFT `bands`.
+    /// Never synthesizes waves; decays cleanly to `0.0` when paused or when `bands` is empty.
+    pub fn update_eclipse_bass(&mut self, time_sec: f64, bands: &[f32], is_playing: bool) -> f32 {
+        if !time_sec.is_finite() {
+            return self.eclipse_bass;
+        }
+        let dt = self
+            .eclipse_last_time
+            .map_or(0.0, |prev| (time_sec - prev).clamp(0.0, 0.25)) as f32;
+        self.eclipse_last_time = Some(time_sec);
+        if dt == 0.0 {
+            return self.eclipse_bass;
+        }
+
+        let target = if is_playing && !bands.is_empty() {
+            let low_len = (bands.len() / 5).max(1);
+            let mut sum = 0.0_f32;
+            for &v in &bands[..low_len] {
+                sum += sanitize_band(v);
+            }
+            let avg = sum / low_len as f32;
+            ((avg - 0.06) / (1.0 - 0.06)).clamp(0.0, 1.0).powf(1.25)
+        } else {
+            0.0
+        };
+
+        let tau = if target > self.eclipse_bass {
+            0.09_f32
+        } else {
+            0.38_f32
+        };
+        let k = 1.0 - (-dt / tau).exp();
+        self.eclipse_bass = (self.eclipse_bass + (target - self.eclipse_bass) * k).clamp(0.0, 1.0);
+        if target == 0.0 && self.eclipse_bass < 0.002 {
+            self.eclipse_bass = 0.0;
+        }
+        self.eclipse_bass
     }
     pub fn dot_grid_texture(&mut self, ctx: &Context) -> &TextureHandle {
         self.dot_grid_tex.get_or_insert_with(|| {
@@ -575,7 +653,8 @@ pub fn paint_dot_grid(
         .image(tex_id, rect, uv, palette.dot_grid);
 }
 
-/// Paints faint concentric hairline rings and subtle crosshair ticks centered at `center`.
+/// Paints faint concentric hairline rings, subtle crosshair ticks, and optional
+/// counter-rotating outer ring ticks centered at `center`.
 /// Returns early if `radius` is non-positive or non-finite.
 pub fn paint_polar_reticle(
     painter: &Painter,
@@ -583,6 +662,7 @@ pub fn paint_polar_reticle(
     radius: f32,
     palette: &AsciiPalette,
     show_degree_tick: bool,
+    orbit_angle: Option<f32>,
 ) {
     if !radius.is_finite() || radius <= 0.0 {
         return;
@@ -590,6 +670,21 @@ pub fn paint_polar_reticle(
     let reticle_stroke = Stroke::new(1.0_f32, palette.reticle);
     for mult in [1.38_f32, 1.88, 2.38] {
         painter.circle_stroke(center, radius * mult, reticle_stroke);
+    }
+
+    if let Some(angle) = orbit_angle.filter(|a| a.is_finite()) {
+        let outer_r = radius * 2.38;
+        let inner_tick_r = (outer_r - 4.0).max(radius);
+        for i in 0..8 {
+            let theta = angle + (i as f32) * (std::f32::consts::TAU / 8.0);
+            let (sin_t, cos_t) = theta.sin_cos();
+            let p0 = pos2(
+                center.x + cos_t * inner_tick_r,
+                center.y + sin_t * inner_tick_r,
+            );
+            let p1 = pos2(center.x + cos_t * outer_r, center.y + sin_t * outer_r);
+            painter.line_segment([p0, p1], reticle_stroke);
+        }
     }
 
     let inner_cross = radius * 1.08;
@@ -644,15 +739,19 @@ pub fn paint_hover_ring(painter: &Painter, center: Pos2, radius: f32, palette: &
     painter.circle_stroke(center, radius + 3.0, Stroke::new(1.0_f32, palette.bracket));
 }
 
-/// Paints the faint polar reticle, Bayer-dithered solar corona, and occulting disc
-/// anchored to `anchor_rect` and clipped cleanly to `clip_rect` (so it can extend behind
-/// sibling cards without a hard horizontal banner cut).
+/// Paints the faint polar reticle, GPU-rotated Bayer-dithered solar corona, and steady
+/// occulting disc anchored to `anchor_rect` and clipped cleanly to `clip_rect`.
+/// Reuses the uploaded white-alpha corona texture with zero per-frame CPU re-dithering.
+#[allow(clippy::too_many_arguments)]
 pub fn paint_dithered_eclipse(
     painter: &Painter,
     anchor_rect: Rect,
     clip_rect: Rect,
     palette: &AsciiPalette,
     cache: &mut AsciiCache,
+    time_sec: f64,
+    bands: &[f32],
+    is_playing: bool,
 ) {
     if anchor_rect.width() < 260.0 || anchor_rect.height() < 40.0 {
         return;
@@ -671,16 +770,34 @@ pub fn paint_dithered_eclipse(
     let corona_diameter = (anchor_rect.height() * 2.15).clamp(112.0, 196.0);
     let disc_r = corona_diameter * 0.5 * CORONA_DISC_NORM_RADIUS;
 
-    // 1. Hairline polar reticle behind the corona
-    paint_polar_reticle(&p, center, disc_r, palette, anchor_rect.width() >= 560.0);
+    let bass = cache.update_eclipse_bass(time_sec, bands, is_playing);
+    let anim = compute_eclipse_anim(time_sec, bass);
 
-    // 2. White-alpha Bayer corona mask tinted by palette.corona
+    // 1. Hairline polar reticle with slow counter-rotating outer ring ticks
+    paint_polar_reticle(
+        &p,
+        center,
+        disc_r,
+        palette,
+        anchor_rect.width() >= 560.0,
+        Some(anim.reticle_tick_angle),
+    );
+
+    // 2. White-alpha Bayer corona mask rotated & scaled purely on the GPU via egui::Mesh
     let tex_id = cache.corona_texture(painter.ctx(), corona_diameter).id();
-    let corona_rect = Rect::from_center_size(center, vec2(corona_diameter, corona_diameter));
+    let scaled_size = vec2(corona_diameter, corona_diameter) * anim.corona_scale;
+    let scaled_rect = Rect::from_center_size(center, scaled_size);
     let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-    p.image(tex_id, corona_rect, uv, palette.corona);
+    let alpha = ((palette.corona.a() as f32) * anim.corona_alpha_mul)
+        .round()
+        .clamp(0.0, 220.0) as u8;
+    let tint = with_alpha(palette.corona, alpha);
+    let mut mesh = egui::Mesh::with_texture(tex_id);
+    mesh.add_rect_with_uv(scaled_rect, uv, tint);
+    mesh.rotate(egui::emath::Rot2::from_angle(anim.corona_angle), center);
+    p.add(egui::Shape::mesh(mesh));
 
-    // 3. Solid occulting disc centered cleanly over the reticle
+    // 3. Solid occulting disc centered cleanly over the reticle at its fixed radius
     p.circle_filled(center, disc_r, palette.disc);
 }
 
@@ -741,7 +858,7 @@ pub fn paint_ascii_empty_state(ui: &mut Ui, palette: &AsciiPalette, label: &str)
         let p = ui
             .painter()
             .with_clip_rect(ui.clip_rect().intersect(reticle_rect));
-        paint_polar_reticle(&p, reticle_rect.center(), 24.0, palette, false);
+        paint_polar_reticle(&p, reticle_rect.center(), 24.0, palette, false, None);
         ui.add_space(8.0);
         ui.label(
             egui::RichText::new(format!("[ 00 // {label} ]"))
@@ -1813,7 +1930,7 @@ mod tests {
                 let center = pos2(120.0, 120.0);
                 // Non-positive and non-finite radii/rects/offsets must early-return cleanly without panic
                 for bad_r in [0.0_f32, -12.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-                    paint_polar_reticle(ui.painter(), center, bad_r, &pal, true);
+                    paint_polar_reticle(ui.painter(), center, bad_r, &pal, true, Some(bad_r));
                     paint_hover_ring(ui.painter(), center, bad_r, &pal);
                     paint_corner_brackets_with_offset(
                         ui.painter(),
@@ -1828,7 +1945,8 @@ mod tests {
                         bad_r,
                     );
                 }
-                paint_polar_reticle(ui.painter(), center, 36.0, &pal, false);
+                paint_polar_reticle(ui.painter(), center, 36.0, &pal, false, None);
+                paint_polar_reticle(ui.painter(), center, 36.0, &pal, true, Some(0.75));
                 paint_hover_ring(ui.painter(), center, 44.0, &pal);
                 paint_corner_brackets(
                     ui.painter(),
@@ -1874,7 +1992,16 @@ mod tests {
                 let full_panel = Rect::from_min_size(pos2(0.0, 0.0), vec2(720.0, 480.0));
                 let banner = Rect::from_min_size(pos2(0.0, 0.0), vec2(720.0, 90.0));
                 paint_dot_grid(ui.painter(), full_panel, &pal1, &mut cache);
-                paint_dithered_eclipse(ui.painter(), banner, full_panel, &pal1, &mut cache);
+                paint_dithered_eclipse(
+                    ui.painter(),
+                    banner,
+                    full_panel,
+                    &pal1,
+                    &mut cache,
+                    1.0,
+                    &[0.8, 0.6, 0.4, 0.2, 0.1],
+                    true,
+                );
                 dot_id_1 = cache.dot_grid_tex.as_ref().map(|h| h.id());
                 corona_id_1 = cache.corona_tex.as_ref().map(|(_, h)| h.id());
 
@@ -1916,7 +2043,16 @@ mod tests {
                 let pal2 = AsciiPalette::from_theme(&nord);
                 let key2 = AsciiThemeKey::from_theme(&nord);
                 paint_dot_grid(ui.painter(), full_panel, &pal2, &mut cache);
-                paint_dithered_eclipse(ui.painter(), banner, full_panel, &pal2, &mut cache);
+                paint_dithered_eclipse(
+                    ui.painter(),
+                    banner,
+                    full_panel,
+                    &pal2,
+                    &mut cache,
+                    1.5,
+                    &[],
+                    false,
+                );
                 dot_id_2 = cache.dot_grid_tex.as_ref().map(|h| h.id());
                 corona_id_2 = cache.corona_tex.as_ref().map(|(_, h)| h.id());
                 paint_ascii_seam_divider(
@@ -2176,5 +2312,82 @@ mod tests {
                 paint_rule_chip(ui, &pal, "RULE // PLAYS == 0");
             });
         });
+    }
+
+    #[test]
+    fn test_eclipse_animation_bounds_bass_decay_and_corner_alpha() {
+        use std::f32::consts::TAU;
+
+        // 1. compute_eclipse_anim bounds & precision across normal, negative, NaN, and huge uptimes
+        for &t in &[0.0_f64, 12.345, -42.0, 1_000_000.0, f64::NAN, f64::INFINITY] {
+            for &b in &[-0.5_f32, 0.0, 0.5, 1.0, 2.5, f32::NAN] {
+                let anim = compute_eclipse_anim(t, b);
+                assert!(
+                    anim.corona_scale >= 1.0 && anim.corona_scale <= 1.07,
+                    "corona_scale must stay in 1.0..=1.07 (got {})",
+                    anim.corona_scale
+                );
+                assert!(
+                    anim.corona_alpha_mul >= 1.0 && anim.corona_alpha_mul <= 1.16,
+                    "corona_alpha_mul must stay in 1.0..=1.16 (got {})",
+                    anim.corona_alpha_mul
+                );
+                assert!(
+                    anim.corona_angle.is_finite()
+                        && anim.corona_angle >= 0.0
+                        && anim.corona_angle <= TAU,
+                    "corona_angle must stay finite in 0..=TAU (got {})",
+                    anim.corona_angle
+                );
+                assert!(
+                    anim.reticle_tick_angle.is_finite()
+                        && anim.reticle_tick_angle >= 0.0
+                        && anim.reticle_tick_angle <= TAU,
+                    "reticle_tick_angle must stay finite in 0..=TAU (got {})",
+                    anim.reticle_tick_angle
+                );
+            }
+        }
+
+        // 2. update_eclipse_bass: dt-independence, no double-step, huge dt clamping, clean decay
+        let mut cache = AsciiCache::default();
+        assert!(!cache.is_eclipse_decaying());
+
+        // Seed timestamp on first call
+        let b0 = cache.update_eclipse_bass(10.0, &[0.9, 0.85, 0.2, 0.1, 0.05], true);
+        assert_eq!(b0, 0.0);
+
+        // Advance with real bass energy
+        let b1 = cache.update_eclipse_bass(10.05, &[0.9, 0.85, 0.2, 0.1, 0.05], true);
+        assert!(b1 > 0.0 && b1 <= 1.0 && b1.is_finite());
+        assert!(cache.is_eclipse_decaying());
+
+        // Identical time_sec twice must not double-step
+        let b1_repeat = cache.update_eclipse_bass(10.05, &[], false);
+        assert_eq!(b1_repeat, b1);
+
+        // Huge dt jump is clamped safely without NaN or overflow
+        let b_jump = cache.update_eclipse_bass(110_000.0, &[f32::NAN, 0.95, 0.3], true);
+        assert!(b_jump.is_finite() && (0.0..=1.0).contains(&b_jump));
+
+        // Paused / empty bands decay cleanly to 0.0 and clear is_eclipse_decaying
+        let mut t = 110_000.0;
+        for _ in 0..60 {
+            t += 0.1;
+            cache.update_eclipse_bass(t, &[], false);
+        }
+        assert_eq!(cache.eclipse_bass, 0.0);
+        assert!(!cache.is_eclipse_decaying());
+
+        // 3. Corona mask 4 corners strictly transparent so 45-deg GPU rotation never clips a square
+        let size = 160usize;
+        let corona = generate_dithered_eclipse_image(size);
+        for (x, y) in [(0, 0), (size - 1, 0), (0, size - 1), (size - 1, size - 1)] {
+            assert_eq!(
+                corona.pixels[y * size + x].a(),
+                0,
+                "corona corner ({x},{y}) must have alpha == 0"
+            );
+        }
     }
 }

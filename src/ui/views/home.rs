@@ -292,7 +292,14 @@ pub fn render_home_with_ascii(
                         (Some(ap), Some(cache)) => Some((ap, cache)),
                         _ => None,
                     };
-                    render_greeting_header(ui, &palette, home_clip, header_ascii);
+                    render_greeting_header(
+                        ui,
+                        &palette,
+                        home_clip,
+                        &player.visualizer.band_values,
+                        player.engine.is_playing(),
+                        header_ascii,
+                    );
 
                     // =================================================================
                     // 2. ROW 1 — MAIN BENTO GRID (2-COLUMN ASYMMETRIC SPLIT)
@@ -356,6 +363,8 @@ fn render_greeting_header(
     ui: &mut Ui,
     palette: &BentoPalette,
     viewport_clip: Rect,
+    bands: &[f32],
+    is_playing: bool,
     ascii_ctx: Option<(crate::ui::ascii::AsciiPalette, &mut crate::ui::ascii::AsciiCache)>,
 ) {
     let (date_str, greeting) = get_local_date_and_greeting();
@@ -369,12 +378,16 @@ fn render_greeting_header(
             pos2(ui.max_rect().left() - 24.0, ui.cursor().top() - 20.0),
             pos2(ui.max_rect().right() + 24.0, ui.cursor().top() + header_h + 18.0),
         );
+        let time_sec = ui.ctx().input(|i| i.time);
         crate::ui::ascii::paint_dithered_eclipse(
             ui.painter(),
             banner_anchor,
             viewport_clip,
             &ascii_pal,
             cache,
+            time_sec,
+            bands,
+            is_playing,
         );
     }
 

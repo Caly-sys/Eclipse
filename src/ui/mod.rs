@@ -5912,6 +5912,7 @@ impl App for EclipseApp {
             || (self.player.playback_source.is_stream() && is_stream_playing);
         let ascii_live_tab = matches!(self.current_tab, NavTab::Home | NavTab::NowPlaying);
         let ascii_decaying = (ascii_live_tab && self.ascii_cache.spectrum.is_decaying())
+            || (self.current_tab == NavTab::Home && self.ascii_cache.is_eclipse_decaying())
             || (ascii_mini_meter_visible && self.ascii_cache.is_mini_meter_decaying());
         if let Some(ascii_interval) = ascii::ascii_repaint_interval(
             self.cfg.appearance.ascii_style,
