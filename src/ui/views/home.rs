@@ -537,7 +537,7 @@ fn render_pick_up_card(
     card_h: f32,
     active_track: Option<&Track>,
     player: &mut PlayerController,
-    _theme: &Theme,
+    theme: &Theme,
     palette: &BentoPalette,
     art_manager: &mut AlbumArtManager,
     on_play_track: &mut Option<Track>,
@@ -697,14 +697,16 @@ fn render_pick_up_card(
                 pos2(spec_left, spec_top),
                 pos2(line_rect.right(), line_rect.top() - 4.0),
             );
-            if spec_rect.width() >= 120.0 && spec_rect.height() >= 38.0 {
+            if spec_rect.width() >= 120.0 && spec_rect.height() >= 30.0 {
+                let cover_accent = active_track.and_then(|t| art_manager.adaptive_accent(&t.path));
+                let spec_pal = ascii_pal.with_cover_accent(cover_accent, theme);
                 let time_sec = ui.ctx().input(|i| i.time);
                 crate::ui::ascii::paint_ascii_spectrum(
                     ui.painter(),
                     spec_rect,
                     &player.visualizer.band_values,
                     player.engine.is_playing(),
-                    &ascii_pal,
+                    &spec_pal,
                     &mut cache.spectrum,
                     time_sec,
                 );

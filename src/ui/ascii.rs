@@ -243,12 +243,34 @@ impl AsciiPalette {
             index_prefix: with_alpha(safe_prefix, 210),
             spectrum_body: with_alpha(safe_spectrum, 232),
             spectrum_peak: text_primary,
-            spectrum_idle: with_alpha(text_muted, 66), // ~26% alpha
+            spectrum_idle: with_alpha(text_muted, 46), // ~18% alpha pinpoint baseline
             bracket,
             seam_top,
             seam_bottom,
             seam_glyph,
         }
+    }
+
+    /// Applies a restrained active-track cover-art accent tint to `spectrum_body`
+    /// (55% cover accent + 45% theme `text_primary`), still contrast-guarded against `card_bg`.
+    pub fn with_cover_accent(mut self, cover_accent: Option<Color32>, theme: &Theme) -> Self {
+        if let Some(cover) = cover_accent {
+            let card_bg = opaque_rgb(theme.bg_surface);
+            let text_primary = opaque_rgb(theme.text_primary);
+            let contrast_target =
+                if (perceived_luminance(text_primary) - perceived_luminance(card_bg)).abs()
+                    >= MIN_SPECTRUM_LUM_DELTA
+                {
+                    text_primary
+                } else {
+                    contrast_text_for(card_bg)
+                };
+            let blended = blend_rgb(text_primary, opaque_rgb(cover), 0.55);
+            let safe =
+                ensure_min_lum_delta(blended, card_bg, contrast_target, MIN_SPECTRUM_LUM_DELTA);
+            self.spectrum_body = with_alpha(safe, 232);
+        }
+        self
     }
 }
 
@@ -566,8 +588,27 @@ fn sanitize_band(v: f32) -> f32 {
     }
 }
 
+/// Applies a light noise-floor gate and expansive curve so quiet valleys settle
+/// near the baseline while real musical transients spike crisply.
+#[inline]
+fn shape_magnitude(v: f32) -> f32 {
+    const NOISE_FLOOR: f32 = 0.08;
+    let gated = ((sanitize_band(v) - NOISE_FLOOR) / (1.0 - NOISE_FLOOR)).clamp(0.0, 1.0);
+    gated.powf(1.35)
+}
+
+/// Returns `(dot_px, gap_px, step_px)` in exact integer physical pixels for a given `pixels_per_point`.
+/// 1px pinpoint dots on 100/125/150% DPI; 2px on 200% HiDPI.
+#[inline]
+pub fn spectrum_dot_geometry(ppp: f32) -> (f32, f32, f32) {
+    let ppp = if ppp.is_finite() && ppp > 0.0 { ppp } else { 1.0 };
+    let dot_px: f32 = if ppp >= 1.75 { 2.0 } else { 1.0 };
+    let gap_px: f32 = (2.0 * ppp).round().max(2.0);
+    (dot_px, gap_px, dot_px + gap_px)
+}
+
 /// Resamples real FFT/spectrum `bands` into `cols` smoothed dot-matrix columns with
-/// asymmetric attack/release dynamics and brief peak-hold hang.
+/// airy transient shaping, 6-column feathered edges, asymmetric smoothing, and brief peak hold.
 fn update_spectrum_columns(
     state: &mut AsciiSpectrumState,
     cols: usize,
@@ -617,7 +658,7 @@ fn update_spectrum_columns(
                 let v0 = sanitize_band(bands[i0]);
                 let v1 = sanitize_band(bands[i1]);
                 let interp = v0 + (v1 - v0) * frac;
-                state.raw_scratch[col] = interp.clamp(0.0, 1.0).powf(0.68);
+                state.raw_scratch[col] = shape_magnitude(interp);
             }
         } else {
             // Logarithmic frequency binning for raw linear FFT arrays (> 64 bins)
@@ -638,21 +679,22 @@ fn update_spectrum_columns(
                 }
                 let avg_v = sum_v / (b1 - b0) as f32;
                 let combined = (max_v * 0.65 + avg_v * 0.35).clamp(0.0, 1.0);
-                state.raw_scratch[col] = combined.powf(0.68);
+                state.raw_scratch[col] = shape_magnitude(combined);
             }
         }
 
-        // Light 3-tap spatial smoothing [0.15, 0.70, 0.15] + 3-column edge taper
+        // Tight 3-tap spatial blend [0.06, 0.88, 0.06] + 6-column quadratic edge taper (0.15 -> 1.0)
         for col in 0..cols {
             let left = state.raw_scratch[col.saturating_sub(1)];
             let mid = state.raw_scratch[col];
             let right = state.raw_scratch[(col + 1).min(cols - 1)];
-            let blended = 0.15 * left + 0.70 * mid + 0.15 * right;
+            let blended = 0.06 * left + 0.88 * mid + 0.06 * right;
             let dist_edge = col.min(cols - 1 - col);
-            let taper = match dist_edge {
-                0 => 0.45,
-                1 => 0.75,
-                _ => 1.0,
+            let taper = if dist_edge < 6 {
+                let u = dist_edge as f32 / 6.0;
+                0.15 + 0.85 * (u * u)
+            } else {
+                1.0
             };
             state.spatial_scratch[col] = (blended * taper).clamp(0.0, 1.0);
         }
@@ -660,9 +702,9 @@ fn update_spectrum_columns(
         state.spatial_scratch.fill(0.0);
     }
 
-    const ATTACK: f32 = 0.55;
-    const RELEASE: f32 = 0.20;
-    const PEAK_HOLD_TICKS: u8 = 4;
+    const ATTACK: f32 = 0.60;
+    const RELEASE: f32 = 0.18;
+    const PEAK_HOLD_TICKS: u8 = 3;
     const PEAK_DECAY_PER_TICK: f32 = 0.035;
 
     for _ in 0..steps {
@@ -698,8 +740,8 @@ fn update_spectrum_columns(
     }
 }
 
-/// Paints a crisp, pixel-snapped dot-matrix spectrum strictly inside `rect`.
-/// Never synthesizes fake waves: decays cleanly to a single quiet baseline row of dots.
+/// Paints a sleek, physical-pixel pinpoint dot-matrix spectrum strictly inside `rect`.
+/// Never synthesizes fake waves: decays cleanly to a single faint baseline row of pinpoints.
 pub fn paint_ascii_spectrum(
     painter: &Painter,
     rect: Rect,
@@ -709,19 +751,17 @@ pub fn paint_ascii_spectrum(
     state: &mut AsciiSpectrumState,
     time_sec: f64,
 ) {
-    const CELL_W: f32 = 4.0;
-    const CELL_H: f32 = 4.0;
-    const DOT_W: f32 = 2.0;
-    const DOT_H: f32 = 2.0;
-    const IDLE_DOT_W: f32 = 1.5;
-    const IDLE_DOT_H: f32 = 1.5;
+    let ppp = painter.ctx().pixels_per_point().max(1.0);
+    let px = 1.0 / ppp;
+    let (dot_px, _gap_px, step_px) = spectrum_dot_geometry(ppp);
 
-    if rect.width() < CELL_W * 16.0 || rect.height() < CELL_H * 5.0 {
+    let draw_h = rect.height().min(30.0);
+    if rect.width() * ppp < step_px * 16.0 || draw_h * ppp < step_px * 5.0 {
         return;
     }
 
-    let cols = ((rect.width() / CELL_W).floor() as usize).clamp(16, 80);
-    let rows = ((rect.height() / CELL_H).floor() as usize).clamp(5, 16);
+    let cols = ((rect.width() * ppp / step_px).floor() as usize).clamp(16, 120);
+    let rows = ((draw_h * ppp / step_px).floor() as usize).clamp(5, 16);
     let tick = (time_sec.max(0.0) / (SPECTRUM_STEP_MS as f64 / 1000.0)).floor() as u64;
 
     update_spectrum_columns(state, cols, bands, is_playing, tick);
@@ -732,71 +772,73 @@ pub fn paint_ascii_spectrum(
     }
     let p = painter.with_clip_rect(clip);
 
-    let ppp = painter.ctx().pixels_per_point().max(1.0);
-    let snap = |v: f32| (v * ppp).round() / ppp;
-    let snap_size = |s: f32| (s * ppp).round().max(1.0) / ppp;
+    // Anchor strictly to bottom-right of `rect` in integer physical pixels (zero clipping).
+    let right_px = (rect.right() * ppp).floor();
+    let bottom_px = (rect.bottom() * ppp).floor();
+    let top_px = (rect.top() * ppp).ceil();
+    let grid_w_px = (cols.saturating_sub(1) as f32) * step_px + dot_px;
+    let left_px = (right_px - grid_w_px).max((rect.left() * ppp).ceil());
 
-    let dot_w = snap_size(DOT_W);
-    let dot_h = snap_size(DOT_H);
-    let idle_w = snap_size(IDLE_DOT_W);
-    let idle_h = snap_size(IDLE_DOT_H);
-
-    // Anchor strictly to the bottom-right of `rect`, stacking rows upward with zero clipping.
-    let grid_w = cols as f32 * CELL_W;
-    let right_x = snap(rect.right());
-    let left_x = snap((right_x - grid_w).max(rect.left()));
-    let bottom_y = snap(rect.bottom());
+    let dot_size = vec2(dot_px * px, dot_px * px);
     let body_rgb = opaque_rgb(palette.spectrum_body);
     let peak_rgb = opaque_rgb(palette.spectrum_peak);
+    let max_body_rows = rows.saturating_sub(1).max(1);
 
     for col in 0..cols {
-        let cell_left = left_x + col as f32 * CELL_W;
-        let dot_x = snap(cell_left + (CELL_W - dot_w) * 0.5);
-        let idle_x = snap(cell_left + (CELL_W - idle_w) * 0.5);
+        let x_px = left_px + col as f32 * step_px;
+        let x = x_px * px;
+
+        // Row 0 baseline: always drawn as a faint pinpoint dot so the meter stays grounded.
+        let base_y_px = bottom_px - dot_px;
+        if base_y_px >= top_px {
+            let base_rect = Rect::from_min_size(pos2(x, base_y_px * px), dot_size);
+            p.rect_filled(base_rect, egui::Rounding::ZERO, palette.spectrum_idle);
+        }
 
         let level = state.smoothed[col];
         let peak = state.peaks[col];
-        let lit_rows = if level >= 0.03 {
-            ((level * rows as f32).round() as usize).clamp(1, rows)
+
+        // Lit body dots (rows 1..=active_rows) with steep vertical alpha fade:
+        // misty lower base ramping crisply to the active crest, with fractional top row.
+        let exact_rows = (level * max_body_rows as f32).clamp(0.0, max_body_rows as f32);
+        let full_rows = exact_rows.floor() as usize;
+        let frac_rem = exact_rows - full_rows as f32;
+        let active_rows = if frac_rem >= 0.08 {
+            (full_rows + 1).min(max_body_rows)
         } else {
-            0
+            full_rows
         };
 
-        // Row 0 baseline: always drawn so the meter stays grounded when paused or silent.
-        if lit_rows == 0 {
-            let idle_y = snap(bottom_y - idle_h);
-            let idle_rect = Rect::from_min_size(pos2(idle_x, idle_y), vec2(idle_w, idle_h));
-            p.rect_filled(idle_rect, egui::Rounding::ZERO, palette.spectrum_idle);
-        }
-
-        // Lit body dots: bottom-to-top alpha & subtle luminance gradient in theme accent.
-        for row in 0..lit_rows {
-            let cell_bottom = bottom_y - row as f32 * CELL_H;
-            let dot_y = snap(cell_bottom - dot_h);
-            if dot_y < rect.top() {
+        for row in 1..=active_rows {
+            let y_px = bottom_px - dot_px - row as f32 * step_px;
+            if y_px < top_px {
                 break;
             }
-            let v_t = if rows > 1 {
-                row as f32 / (rows - 1) as f32
-            } else {
-                1.0
-            };
-            let alpha = (96.0 + 136.0 * v_t).round() as u8;
-            let peak_lift = ((v_t - 0.55) / 0.45).clamp(0.0, 1.0) * 0.28;
-            let color = with_alpha(blend_rgb(body_rgb, peak_rgb, peak_lift), alpha);
-            let dot_rect = Rect::from_min_size(pos2(dot_x, dot_y), vec2(dot_w, dot_h));
-            p.rect_filled(dot_rect, egui::Rounding::ZERO, color);
+            let t = row as f32 / active_rows.max(1) as f32;
+            let mut alpha_f = 0.08 + 0.68 * t.powf(1.8);
+            if row == active_rows && row > full_rows {
+                alpha_f *= frac_rem;
+            }
+            let alpha = (alpha_f.clamp(0.0, 1.0) * 255.0).round() as u8;
+            if alpha > 2 {
+                let dot_rect = Rect::from_min_size(pos2(x, y_px * px), dot_size);
+                p.rect_filled(
+                    dot_rect,
+                    egui::Rounding::ZERO,
+                    with_alpha(body_rgb, alpha),
+                );
+            }
         }
 
-        // Crisp peak-hold dot floating cleanly above active body dots.
+        // Single floating peak pinpoint hovering crisply at ~0.95 alpha.
         if peak >= 0.05 {
-            let peak_row = ((peak * rows as f32).floor() as usize).min(rows - 1);
-            if peak_row >= lit_rows || (peak_row == rows - 1 && lit_rows == rows) {
-                let cell_bottom = bottom_y - peak_row as f32 * CELL_H;
-                let dot_y = snap(cell_bottom - dot_h);
-                if dot_y >= rect.top() {
-                    let peak_alpha = ((peak / 0.14).clamp(0.0, 1.0) * 232.0).round() as u8;
-                    let peak_rect = Rect::from_min_size(pos2(dot_x, dot_y), vec2(dot_w, dot_h));
+            let peak_row = ((peak * max_body_rows as f32).round() as usize).clamp(1, max_body_rows);
+            let y_px = bottom_px - dot_px - peak_row as f32 * step_px;
+            if y_px >= top_px {
+                let peak_fade = (peak / 0.12).clamp(0.0, 1.0);
+                let peak_alpha = (0.95 * peak_fade * 255.0).round() as u8;
+                if peak_alpha > 2 {
+                    let peak_rect = Rect::from_min_size(pos2(x, y_px * px), dot_size);
                     p.rect_filled(
                         peak_rect,
                         egui::Rounding::ZERO,
@@ -1175,28 +1217,34 @@ mod tests {
 
     #[test]
     fn test_dot_matrix_spectrum_linear_and_log_binning_and_taper() {
-        // 1. <= 64 bands: smooth linear interpolation + edge taper (no flat stair-step jumps)
-        let mut state_lin = AsciiSpectrumState::default();
-        let ramp_48: Vec<f32> = (0..48).map(|i| i as f32 / 47.0).collect();
-        update_spectrum_columns(&mut state_lin, 40, &ramp_48, true, 1);
-        assert_eq!(state_lin.smoothed.len(), 40);
-        // Edge columns must be tapered below their inner neighbors on flat energy
-        let mut state_flat = AsciiSpectrumState::default();
-        let flat_48 = vec![0.8_f32; 48];
-        update_spectrum_columns(&mut state_flat, 32, &flat_48, true, 1);
+        // 1. Expansive noise-floor curve & NaN/Inf resilience
+        assert_eq!(shape_magnitude(0.05), 0.0, "below 0.08 noise floor must gate to 0");
+        assert_eq!(shape_magnitude(f32::NAN), 0.0);
+        assert_eq!(shape_magnitude(f32::NEG_INFINITY), 0.0);
+        assert_eq!(shape_magnitude(f32::INFINITY), 0.0);
         assert!(
-            state_flat.smoothed[0] < state_flat.smoothed[1]
-                && state_flat.smoothed[1] < state_flat.smoothed[2],
-            "left 3-column edge taper must sculpt smoothly: {:?}",
-            &state_flat.smoothed[0..4]
-        );
-        assert!(
-            state_flat.smoothed[31] < state_flat.smoothed[30]
-                && state_flat.smoothed[30] < state_flat.smoothed[29],
-            "right 3-column edge taper must sculpt smoothly"
+            shape_magnitude(0.25) < 0.15 && shape_magnitude(0.92) > 0.85,
+            "expansive curve must keep valleys low and transients sharp"
         );
 
-        // 2. > 64 bands: logarithmic binning spreads low-bin energy across multiple bass columns
+        // 2. <= 64 bands: smooth linear interpolation + 6-column quadratic edge taper
+        let mut state_flat = AsciiSpectrumState::default();
+        let flat_48 = vec![0.85_f32; 48];
+        update_spectrum_columns(&mut state_flat, 40, &flat_48, true, 1);
+        assert_eq!(state_flat.smoothed.len(), 40);
+        for i in 0..5 {
+            assert!(
+                state_flat.smoothed[i] < state_flat.smoothed[i + 1],
+                "left 6-column taper must increase monotonically at col {i}: {:?}",
+                &state_flat.smoothed[0..7]
+            );
+            assert!(
+                state_flat.smoothed[39 - i] < state_flat.smoothed[38 - i],
+                "right 6-column taper must increase monotonically from right edge at offset {i}"
+            );
+        }
+
+        // 3. > 64 bands: logarithmic binning spreads low-bin energy across multiple bass columns
         let mut state_log = AsciiSpectrumState::default();
         let mut raw_fft = vec![0.0_f32; 256];
         for v in raw_fft.iter_mut().take(8) {
@@ -1207,39 +1255,43 @@ mod tests {
             .smoothed
             .iter()
             .take(12)
-            .filter(|&&v| v > 0.15)
+            .filter(|&&v| v > 0.10)
             .count();
         assert!(
             active_bass_cols >= 6,
             "log binning must distribute bass across multiple columns, got {active_bass_cols}"
+        );
+        assert!(
+            state_log.smoothed.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)),
+            "all smoothed spectrum outputs must be finite and in [0, 1]"
         );
     }
 
     #[test]
     fn test_dot_matrix_spectrum_peak_hold_and_idle_decay() {
         let mut state = AsciiSpectrumState::default();
-        let loud = vec![0.9_f32; 48];
+        let loud = vec![0.92_f32; 48];
         // Drive up to a strong peak
         for t in 1..=6 {
-            update_spectrum_columns(&mut state, 24, &loud, true, t);
+            update_spectrum_columns(&mut state, 28, &loud, true, t);
         }
-        let peak_mid = state.peaks[12];
-        assert!(peak_mid > 0.7, "expected strong peak after attack, got {peak_mid}");
+        let peak_mid = state.peaks[14];
+        assert!(peak_mid > 0.75, "expected strong peak after attack, got {peak_mid}");
 
-        // Pause playback: peak must hold briefly while smoothed decays, then both reach 0.0
-        update_spectrum_columns(&mut state, 24, &loud, false, 7);
+        // Pause playback: peak must hold during 3-tick hang while smoothed decays immediately
+        update_spectrum_columns(&mut state, 28, &loud, false, 7);
         assert!(
-            state.smoothed[12] < peak_mid,
+            state.smoothed[14] < peak_mid,
             "smoothed level must release immediately on pause"
         );
         assert!(
-            (state.peaks[12] - peak_mid).abs() < 1e-5,
+            (state.peaks[14] - peak_mid).abs() < 1e-5,
             "peak must hold during initial hang ticks"
         );
 
         // Advance well past hold + decay -> must settle strictly to 0.0 (no fake waves)
-        for t in 8..=60 {
-            update_spectrum_columns(&mut state, 24, &[], false, t);
+        for t in 8..=65 {
+            update_spectrum_columns(&mut state, 28, &[], false, t);
         }
         assert!(
             state.smoothed.iter().all(|&v| v == 0.0) && state.peaks.iter().all(|&v| v == 0.0),
@@ -1248,10 +1300,40 @@ mod tests {
     }
 
     #[test]
-    fn test_dot_matrix_spectrum_dpi_snapping_and_zero_reallocation() {
-        let theme = Theme::eclipse_dark(None);
-        let pal = AsciiPalette::from_theme(&theme);
-        let bands = vec![0.45_f32; 48];
+    fn test_dot_matrix_spectrum_physical_pixels_and_cover_tint_contrast() {
+        // Verify exact physical-pixel sizing: 1px at 1.0/1.25/1.5 DPI, 2px at 2.0 HiDPI
+        for (ppp, expected_dot) in [(1.0_f32, 1.0_f32), (1.25, 1.0), (1.5, 1.0), (2.0, 2.0)] {
+            let (dot_px, gap_px, step_px) = spectrum_dot_geometry(ppp);
+            assert_eq!(dot_px, expected_dot, "unexpected dot_px at ppp={ppp}");
+            assert!(gap_px >= 2.0, "gap_px must be >= 2px at ppp={ppp}");
+            assert_eq!(step_px, dot_px + gap_px);
+        }
+
+        // Verify bottom-anchored non-clipping paint, NaN-safety, and zero buffer reallocation
+        let mono = Theme::obsidian_mono();
+        let cover_blue = Color32::from_rgb(76, 154, 240);
+        let pal = AsciiPalette::from_theme(&mono).with_cover_accent(Some(cover_blue), &mono);
+        // Obsidian Mono's pure-white accent should acquire a restrained chromatic hue from cover art
+        let [br, bg, bb, _] = pal.spectrum_body.to_srgba_unmultiplied();
+        assert!(
+            bb > br + 15 && bb > bg,
+            "cover-art tint should shift flat white theme accent toward cover hue, got ({br},{bg},{bb})"
+        );
+        // Contrast guard still holds for pitch-black cover accent on dark card
+        let dark_cover_pal =
+            AsciiPalette::from_theme(&mono).with_cover_accent(Some(Color32::BLACK), &mono);
+        let delta = (perceived_luminance(dark_cover_pal.spectrum_body)
+            - perceived_luminance(mono.bg_surface))
+        .abs();
+        assert!(
+            delta >= MIN_SPECTRUM_LUM_DELTA - 0.02,
+            "cover accent contrast guard must protect dark cover on dark card (delta={delta:.3})"
+        );
+
+        let mut bands = vec![0.65_f32; 48];
+        bands[5] = f32::NAN;
+        bands[10] = f32::INFINITY;
+        bands[15] = -0.5;
         let mut state = AsciiSpectrumState::default();
 
         for ppp in [1.0_f32, 1.25, 1.5, 2.0] {
@@ -1267,6 +1349,11 @@ mod tests {
                         state.smoothed.capacity(),
                         cap_before,
                         "steady-width spectrum must not reallocate buffers"
+                    );
+                    assert!(
+                        state.smoothed.iter().all(|v| v.is_finite())
+                            && state.peaks.iter().all(|v| v.is_finite()),
+                        "spectrum outputs must remain NaN-free"
                     );
                 });
             });

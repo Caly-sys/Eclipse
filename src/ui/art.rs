@@ -98,6 +98,36 @@ struct ArtResult {
     fingerprint: u64,
     generation: u64,
     image: Option<ColorImage>,
+    accent: Option<egui::Color32>,
+}
+
+/// Extracts a chromatic adaptive cover-art accent from a decoded `ColorImage` on a worker thread.
+/// Returns `None` for grayscale/monochrome artwork so themes retain their native accent.
+fn extract_accent_from_color_image(img: &ColorImage) -> Option<egui::Color32> {
+    let [w, h] = img.size;
+    if w == 0 || h == 0 || img.pixels.len() < w.saturating_mul(h) {
+        return None;
+    }
+    let step_x = (w / 32).max(1);
+    let step_y = (h / 32).max(1);
+    let mut rgba = Vec::with_capacity(w.div_ceil(step_x) * h.div_ceil(step_y) * 4);
+    let mut y = 0;
+    while y < h {
+        let row = y * w;
+        let mut x = 0;
+        while x < w {
+            let [r, g, b, a] = img.pixels[row + x].to_srgba_unmultiplied();
+            rgba.extend_from_slice(&[r, g, b, a]);
+            x += step_x;
+        }
+        y += step_y;
+    }
+    let extracted = crate::ui::ambient_blur::extract_adaptive_accent_from_rgba(&rgba);
+    if extracted == crate::ui::ambient_blur::FROSTED_ICE_SLATE {
+        None
+    } else {
+        Some(extracted)
+    }
 }
 
 struct LruTextureCache {
@@ -712,6 +742,7 @@ pub struct AlbumArtManager {
     card_cache: LruTextureCache,
     artist_profile_cache: LruTextureCache,
     full_cache: LruTextureCache,
+    accent_cache: HashMap<String, egui::Color32>,
     in_flight: HashSet<ArtKey>,
     missing: HashMap<ArtKey, u64>,
     path_generations: HashMap<String, u64>,
@@ -804,11 +835,17 @@ impl AlbumArtManager {
                             allow_legacy_raw_cache,
                             allow_online_artist_fetch,
                         );
+                        let accent = if req.key.size != ArtSize::ArtistProfile {
+                            image.as_ref().and_then(extract_accent_from_color_image)
+                        } else {
+                            None
+                        };
                         let _ = tx.send(ArtResult {
                             key: req.key,
                             fingerprint: req.fingerprint,
                             generation: req.generation,
                             image,
+                            accent,
                         });
                         if let Ok(guard) = lock.lock() {
                             if let Some(ref ctx) = guard.repaint_ctx {
@@ -827,6 +864,7 @@ impl AlbumArtManager {
             card_cache: LruTextureCache::new(MAX_CARD_CACHE_SIZE),
             artist_profile_cache: LruTextureCache::new(MAX_CARD_CACHE_SIZE),
             full_cache: LruTextureCache::new(MAX_FULL_CACHE_SIZE),
+            accent_cache: HashMap::new(),
             in_flight: HashSet::new(),
             missing: HashMap::new(),
             path_generations: HashMap::new(),
@@ -867,6 +905,12 @@ impl AlbumArtManager {
             self.in_flight.remove(&res.key);
             if let Some(color_image) = res.image {
                 self.missing.remove(&res.key);
+                if let Some(accent) = res.accent {
+                    if self.accent_cache.len() >= 512 && !self.accent_cache.contains_key(&res.key.path) {
+                        self.accent_cache.clear();
+                    }
+                    self.accent_cache.insert(res.key.path.clone(), accent);
+                }
                 let prefix = match res.key.size {
                     ArtSize::Thumb => "thumb",
                     ArtSize::Card => "card_thumb",
@@ -1069,6 +1113,12 @@ impl AlbumArtManager {
         }
     }
 
+    /// Returns the cached adaptive cover-art accent for `track_path` if a chromatic
+    /// cover has finished decoding on the background worker thread.
+    pub fn adaptive_accent(&self, track_path: &str) -> Option<egui::Color32> {
+        self.accent_cache.get(track_path).copied()
+    }
+
     /// Clear cached missing markers so a manual library rescan can discover newly added art.
     pub fn clear_missing(&mut self) {
         self.missing.clear();
@@ -1083,6 +1133,7 @@ impl AlbumArtManager {
         self.card_cache.remove(track_path);
         self.artist_profile_cache.remove(track_path);
         self.full_cache.remove(track_path);
+        self.accent_cache.remove(track_path);
 
         for size in [
             ArtSize::Thumb,
@@ -1127,6 +1178,7 @@ impl AlbumArtManager {
         self.card_cache.clear();
         self.artist_profile_cache.clear();
         self.full_cache.clear();
+        self.accent_cache.clear();
         self.in_flight.clear();
         self.missing.clear();
         let (lock, _) = &*self.worker_state;
