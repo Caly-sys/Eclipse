@@ -379,6 +379,10 @@ fn render_greeting_header(
             pos2(ui.max_rect().right() + 24.0, ui.cursor().top() + header_h + 18.0),
         );
         let time_sec = ui.ctx().input(|i| i.time);
+        let hover_pos = ui
+            .ctx()
+            .input(|i| i.pointer.hover_pos())
+            .filter(|pos| viewport_clip.contains(*pos));
         crate::ui::ascii::paint_dithered_eclipse(
             ui.painter(),
             banner_anchor,
@@ -388,6 +392,7 @@ fn render_greeting_header(
             time_sec,
             bands,
             is_playing,
+            hover_pos,
         );
     }
 

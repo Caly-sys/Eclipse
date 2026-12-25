@@ -5912,8 +5912,9 @@ impl App for EclipseApp {
             || (self.player.playback_source.is_stream() && is_stream_playing);
         let ascii_live_tab = matches!(self.current_tab, NavTab::Home | NavTab::NowPlaying);
         let ascii_decaying = (ascii_live_tab && self.ascii_cache.spectrum.is_decaying())
-            || (self.current_tab == NavTab::Home && self.ascii_cache.is_eclipse_decaying())
             || (ascii_mini_meter_visible && self.ascii_cache.is_mini_meter_decaying());
+        let ascii_eclipse_active =
+            self.current_tab == NavTab::Home && self.ascii_cache.is_eclipse_active();
         if let Some(ascii_interval) = ascii::ascii_repaint_interval(
             self.cfg.appearance.ascii_style,
             ascii_window_visible,
@@ -5921,6 +5922,7 @@ impl App for EclipseApp {
             ascii_mini_meter_visible,
             ascii_is_playing,
             ascii_decaying,
+            ascii_eclipse_active,
         ) {
             ctx.request_repaint_after(ascii_interval);
         }
