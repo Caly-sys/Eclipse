@@ -81,8 +81,6 @@ pub fn render_folders(
             let stat = format!("{} FOLDERS", folders.len());
             crate::ui::ascii::paint_tab_header(
                 ui,
-                "LIBRARY",
-                7,
                 "Folders",
                 Some(&stat),
                 ap,

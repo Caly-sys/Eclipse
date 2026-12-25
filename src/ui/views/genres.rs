@@ -276,8 +276,6 @@ fn render_header_and_action_bar(
         let stat = format!("{genre_count} GENRES");
         crate::ui::ascii::paint_tab_header(
             ui,
-            "LIBRARY",
-            6,
             "Genres",
             Some(&stat),
             ap,

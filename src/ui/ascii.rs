@@ -801,14 +801,10 @@ pub fn paint_dithered_eclipse(
     p.circle_filled(center, disc_r, palette.disc);
 }
 
-/// Renders a standardized Subtle ASCII tab header with a quiet monospace eyebrow
-/// (`"{group} // {index:02}"`), title, optional right-aligned monospace stat & controls,
-/// and a crisp `1.0px` horizontal bottom hairline rule.
-#[allow(clippy::too_many_arguments)]
+/// Renders a standardized Subtle ASCII tab header with the tab title, optional
+/// right-aligned monospace stat & controls, and a crisp `1.0px` horizontal bottom hairline rule.
 pub fn paint_tab_header(
     ui: &mut Ui,
-    group: &str,
-    index: u8,
     title: &str,
     stat: Option<&str>,
     palette: &AsciiPalette,
@@ -816,13 +812,7 @@ pub fn paint_tab_header(
     add_controls: impl FnOnce(&mut Ui),
 ) {
     ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
-        ui.label(
-            egui::RichText::new(format!("{group} // {index:02}"))
-                .font(FontId::new(10.0, FontFamily::Monospace))
-                .color(palette.index_prefix)
-                .strong(),
-        );
+        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
         ui.horizontal(|ui| {
             ui.label(
                 egui::RichText::new(title)
@@ -982,39 +972,6 @@ pub fn format_track_index(one_based: usize, total: usize) -> String {
         3
     };
     format!("{one_based:0width$}")
-}
-
-/// Renders a compact, non-interactive monospace rule chip (e.g., `RULE // PLAYS == 0`)
-/// with 1-physical-pixel border snapping and zero heavy fill competing with `DotGrid`.
-pub fn paint_rule_chip(ui: &mut Ui, palette: &AsciiPalette, label: &str) {
-    let font_id = FontId::new(9.5, FontFamily::Monospace);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), font_id, palette.index_prefix);
-    let pad = vec2(6.0, 2.0);
-    let size = galley.size() + pad * 2.0;
-    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-
-    if ui.is_rect_visible(rect) {
-        let ppp = ui.ctx().pixels_per_point().max(1.0);
-        let px = 1.0 / ppp;
-        let stroke_w = if ppp >= 1.75 { 2.0 * px } else { 1.0 * px };
-        let snap_center = |v: f32| ((v * ppp).floor() + 0.5) * px;
-        let snapped_rect = Rect::from_min_max(
-            pos2(snap_center(rect.left()), snap_center(rect.top())),
-            pos2(snap_center(rect.right()), snap_center(rect.bottom())),
-        );
-        ui.painter().rect_stroke(
-            snapped_rect,
-            egui::Rounding::same(2.0),
-            Stroke::new(stroke_w, palette.bracket),
-        );
-        let text_pos = pos2(
-            rect.left() + pad.x,
-            rect.center().y - galley.size().y * 0.5,
-        );
-        ui.painter().galley(text_pos, galley, palette.index_prefix);
-    }
 }
 
 /// Aggregates real FFT `bands` into 3 contiguous frequency bands (low ~0..25%,
@@ -1961,8 +1918,6 @@ mod tests {
                 );
                 paint_tab_header(
                     ui,
-                    "LIBRARY",
-                    5,
                     "Albums",
                     Some("109 ALBUMS"),
                     &pal,
@@ -2292,7 +2247,7 @@ mod tests {
     }
 
     #[test]
-    fn test_paint_tree_guides_and_rule_chip_safety() {
+    fn test_paint_tree_guides_safety() {
         let theme = Theme::eclipse_dark(None);
         let pal = AsciiPalette::from_theme(&theme);
         let ctx = egui::Context::default();
@@ -2308,8 +2263,6 @@ mod tests {
                 // Invalid indent width is safely ignored
                 paint_tree_guides(ui.painter(), row, 1, 0.0, true, &[], &pal);
                 paint_tree_guides(ui.painter(), row, 1, f32::NAN, true, &[], &pal);
-                // Rule chip renders cleanly
-                paint_rule_chip(ui, &pal, "RULE // PLAYS == 0");
             });
         });
     }

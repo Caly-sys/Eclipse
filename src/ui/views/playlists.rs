@@ -99,8 +99,6 @@ pub fn render_playlists(
                 .show(ui, |ui| {
                     crate::ui::ascii::paint_tab_header(
                         ui,
-                        "PLAYLISTS",
-                        1,
                         "All Playlists",
                         Some("0 PLAYLISTS"),
                         ap,
@@ -184,8 +182,6 @@ pub fn render_playlists(
                 let stat = format!("{} PLAYLISTS", playlists.len());
                 crate::ui::ascii::paint_tab_header(
                     ui,
-                    "PLAYLISTS",
-                    1,
                     "All Playlists",
                     Some(&stat),
                     ap,

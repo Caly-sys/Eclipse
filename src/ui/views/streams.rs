@@ -584,8 +584,6 @@ fn render_explore_topbar(
         if let Some(ref ap) = ascii_pal {
             crate::ui::ascii::paint_tab_header(
                 ui,
-                "STREAM",
-                1,
                 "Explore",
                 None,
                 ap,

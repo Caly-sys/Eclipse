@@ -263,8 +263,6 @@ pub fn render_artists(
         let stat = format!("{} ARTISTS", artists.len());
         crate::ui::ascii::paint_tab_header(
             ui,
-            "LIBRARY",
-            4,
             "Artists",
             Some(&stat),
             ap,

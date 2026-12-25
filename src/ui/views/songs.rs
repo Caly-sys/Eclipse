@@ -45,16 +45,16 @@ pub fn render_songs(
     );
 }
 
-/// Maps a `render_songs_view` title to its Subtle ASCII `(group, index, display_title, rule_chip, empty_label)`.
-fn songs_ascii_meta(title: &str) -> (&'static str, u8, &'static str, Option<&'static str>, &'static str) {
+/// Maps a `render_songs_view` title to its Subtle ASCII `(display_title, empty_label)`.
+fn songs_ascii_meta(title: &str) -> (&'static str, &'static str) {
     match title {
-        "Recently Played" => ("SMART", 1, "Recently Played", Some("SORT // RECENT_PLAYED"), "NO RECENT TRACKS"),
-        "Most Played" => ("SMART", 2, "Most Played", Some("SORT // MOST_PLAYED"), "NO PLAYED TRACKS"),
-        "Recently Added" => ("SMART", 3, "Recently Added", Some("SORT // DATE_ADDED"), "NO RECENT ADDITIONS"),
-        "Favorites" => ("SMART", 4, "Favorites", Some("RULE // FAVORITE == TRUE"), "NO FAVORITES"),
-        "Never Played" => ("SMART", 5, "Never Played", Some("RULE // PLAYS == 0"), "ALL TRACKS PLAYED"),
-        "Random Discovery" => ("SMART", 6, "Random Discovery", Some("MODE // SHUFFLE // LIMIT 50"), "NO TRACKS"),
-        _ => ("LIBRARY", 3, "Songs", None, "NO TRACKS"),
+        "Recently Played" => ("Recently Played", "NO RECENT TRACKS"),
+        "Most Played" => ("Most Played", "NO PLAYED TRACKS"),
+        "Recently Added" => ("Recently Added", "NO RECENT ADDITIONS"),
+        "Favorites" => ("Favorites", "NO FAVORITES"),
+        "Never Played" => ("Never Played", "ALL TRACKS PLAYED"),
+        "Random Discovery" => ("Random Discovery", "NO TRACKS"),
+        _ => ("Songs", "NO TRACKS"),
     }
 }
 
@@ -96,7 +96,7 @@ pub fn render_songs_view(
 
     ui.vertical(|ui| {
         if let Some(ref ap) = ascii_pal {
-            let (group, index, display_title, rule_chip, _) = songs_ascii_meta(title);
+            let (display_title, _) = songs_ascii_meta(title);
             let stat = if !query.is_empty() {
                 format!("{} / {} TRACKS", filtered_tracks.len(), tracks.len())
             } else {
@@ -104,8 +104,6 @@ pub fn render_songs_view(
             };
             crate::ui::ascii::paint_tab_header(
                 ui,
-                group,
-                index,
                 display_title,
                 Some(&stat),
                 ap,
@@ -126,19 +124,13 @@ pub fn render_songs_view(
                     }
                 },
             );
-            if rule_chip.is_some() || !query.is_empty() {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
-                    if let Some(chip) = rule_chip {
-                        crate::ui::ascii::paint_rule_chip(ui, ap, chip);
-                    }
-                    let subtitle = if !query.is_empty() {
-                        format!("{description} // filter: \"{query}\"")
-                    } else {
-                        description.to_string()
-                    };
-                    ui.label(RichText::new(subtitle).size(11.5).color(theme.text_muted));
-                });
+            if !description.is_empty() || !query.is_empty() {
+                let subtitle = if !query.is_empty() {
+                    format!("{description} // filter: \"{query}\"")
+                } else {
+                    description.to_string()
+                };
+                ui.label(RichText::new(subtitle).size(11.5).color(theme.text_muted));
                 ui.add_space(6.0);
             }
         } else {
@@ -221,7 +213,7 @@ pub fn render_songs_view(
             ui.vertical_centered(|ui| {
                 ui.add_space(40.0);
                 if let Some(ref ap) = ascii_pal {
-                    let (_, _, _, _, default_empty) = songs_ascii_meta(title);
+                    let (_, default_empty) = songs_ascii_meta(title);
                     let label = if !query.is_empty() {
                         "NO MATCHES"
                     } else {

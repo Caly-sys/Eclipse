@@ -260,8 +260,6 @@ pub fn render_albums(
         let stat = format!("{} ALBUMS", albums.len());
         crate::ui::ascii::paint_tab_header(
             ui,
-            "LIBRARY",
-            5,
             "Albums",
             Some(&stat),
             ap,

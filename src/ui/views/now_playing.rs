@@ -102,8 +102,6 @@ pub fn render_now_playing_with_ascii(
                 };
                 crate::ui::ascii::paint_tab_header(
                     ui,
-                    "LIBRARY",
-                    2,
                     "Now Playing",
                     Some(&stat),
                     ap,
