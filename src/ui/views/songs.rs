@@ -45,6 +45,19 @@ pub fn render_songs(
     );
 }
 
+/// Maps a `render_songs_view` title to its Subtle ASCII `(group, index, display_title, rule_chip, empty_label)`.
+fn songs_ascii_meta(title: &str) -> (&'static str, u8, &'static str, Option<&'static str>, &'static str) {
+    match title {
+        "Recently Played" => ("SMART", 1, "Recently Played", Some("SORT // RECENT_PLAYED"), "NO RECENT TRACKS"),
+        "Most Played" => ("SMART", 2, "Most Played", Some("SORT // MOST_PLAYED"), "NO PLAYED TRACKS"),
+        "Recently Added" => ("SMART", 3, "Recently Added", Some("SORT // DATE_ADDED"), "NO RECENT ADDITIONS"),
+        "Favorites" => ("SMART", 4, "Favorites", Some("RULE // FAVORITE == TRUE"), "NO FAVORITES"),
+        "Never Played" => ("SMART", 5, "Never Played", Some("RULE // PLAYS == 0"), "ALL TRACKS PLAYED"),
+        "Random Discovery" => ("SMART", 6, "Random Discovery", Some("MODE // SHUFFLE // LIMIT 50"), "NO TRACKS"),
+        _ => ("LIBRARY", 3, "Songs", None, "NO TRACKS"),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn render_songs_view(
     ui: &mut Ui,
@@ -78,60 +91,27 @@ pub fn render_songs_view(
         )
     };
 
+    let ascii_pal = (crate::ui::ascii::active_style(ui.ctx()) == crate::config::AsciiStyle::Subtle)
+        .then(|| crate::ui::ascii::AsciiPalette::from_theme(theme));
+
     ui.vertical(|ui| {
-        // Section header banner
-        let mut header_banner = theme.glass_frame(10.0);
-        header_banner.inner_margin = egui::Margin::symmetric(14.0, 10.0);
-
-        header_banner.show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let (icon_rect, _) = ui.allocate_exact_size(vec2(38.0, 38.0), egui::Sense::hover());
-                ui.painter().rect_filled(icon_rect, Rounding::same(10.0), theme.card);
-                ui.painter().rect_stroke(icon_rect, Rounding::same(10.0), Stroke::new(1.0_f32, theme.border));
-                let vector_rect = Rect::from_center_size(icon_rect.center(), vec2(20.0, 20.0));
-                paint_icon(ui.painter(), icon, vector_rect, theme.accent);
-
-                ui.add_space(10.0);
-
-                let text_reserve = if !filtered_tracks.is_empty() { 210.0 } else { 8.0 };
-                let header_text_w = (ui.available_width() - text_reserve).max(120.0);
-                ui.allocate_ui_with_layout(
-                    vec2(header_text_w, 38.0),
-                    Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        ui.set_clip_rect(ui.max_rect());
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(title)
-                                    .size(17.0)
-                                    .color(theme.text_primary)
-                                    .strong(),
-                            )
-                            .truncate(),
-                        );
-                        let desc_text = if !query.is_empty() {
-                            format!(
-                                "{} · {} of {} tracks match \"{}\"",
-                                description,
-                                filtered_tracks.len(),
-                                tracks.len(),
-                                query
-                            )
-                        } else {
-                            format!("{} · {} tracks", description, tracks.len())
-                        };
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(&desc_text).size(11.5).color(theme.text_muted),
-                            )
-                            .truncate(),
-                        )
-                        .on_hover_text(desc_text);
-                    },
-                );
-
-                if !filtered_tracks.is_empty() {
-                    ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+        if let Some(ref ap) = ascii_pal {
+            let (group, index, display_title, rule_chip, _) = songs_ascii_meta(title);
+            let stat = if !query.is_empty() {
+                format!("{} / {} TRACKS", filtered_tracks.len(), tracks.len())
+            } else {
+                format!("{} TRACKS", tracks.len())
+            };
+            crate::ui::ascii::paint_tab_header(
+                ui,
+                group,
+                index,
+                display_title,
+                Some(&stat),
+                ap,
+                theme.text_primary,
+                |ui| {
+                    if !filtered_tracks.is_empty() {
                         let shuf_resp = dark_pill_button(ui, "Shuffle", Some(Icon::Shuffle));
                         if shuf_resp.clicked() {
                             let mut list = filtered_tracks.to_vec();
@@ -139,43 +119,146 @@ pub fn render_songs_view(
                             list.shuffle(&mut rng);
                             player.load_queue(list, 0);
                         }
-
-                        ui.add_space(8.0);
-
                         let play_resp = white_pill_button(ui, "Play All", Some(Icon::Play));
                         if play_resp.clicked() {
                             player.load_queue(filtered_tracks.to_vec(), 0);
                         }
-                    });
-                }
-            });
-        });
+                    }
+                },
+            );
+            if rule_chip.is_some() || !query.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                    if let Some(chip) = rule_chip {
+                        crate::ui::ascii::paint_rule_chip(ui, ap, chip);
+                    }
+                    let subtitle = if !query.is_empty() {
+                        format!("{description} // filter: \"{query}\"")
+                    } else {
+                        description.to_string()
+                    };
+                    ui.label(RichText::new(subtitle).size(11.5).color(theme.text_muted));
+                });
+                ui.add_space(6.0);
+            }
+        } else {
+            // Section header banner
+            let mut header_banner = theme.glass_frame(10.0);
+            header_banner.inner_margin = egui::Margin::symmetric(14.0, 10.0);
 
-        ui.add_space(8.0);
+            header_banner.show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let (icon_rect, _) = ui.allocate_exact_size(vec2(38.0, 38.0), egui::Sense::hover());
+                    ui.painter().rect_filled(icon_rect, Rounding::same(10.0), theme.card);
+                    ui.painter().rect_stroke(icon_rect, Rounding::same(10.0), Stroke::new(1.0_f32, theme.border));
+                    let vector_rect = Rect::from_center_size(icon_rect.center(), vec2(20.0, 20.0));
+                    paint_icon(ui.painter(), icon, vector_rect, theme.accent);
+
+                    ui.add_space(10.0);
+
+                    let text_reserve = if !filtered_tracks.is_empty() { 210.0 } else { 8.0 };
+                    let header_text_w = (ui.available_width() - text_reserve).max(120.0);
+                    ui.allocate_ui_with_layout(
+                        vec2(header_text_w, 38.0),
+                        Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_clip_rect(ui.max_rect());
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(title)
+                                        .size(17.0)
+                                        .color(theme.text_primary)
+                                        .strong(),
+                                )
+                                .truncate(),
+                            );
+                            let desc_text = if !query.is_empty() {
+                                format!(
+                                    "{} · {} of {} tracks match \"{}\"",
+                                    description,
+                                    filtered_tracks.len(),
+                                    tracks.len(),
+                                    query
+                                )
+                            } else {
+                                format!("{} · {} tracks", description, tracks.len())
+                            };
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&desc_text).size(11.5).color(theme.text_muted),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(desc_text);
+                        },
+                    );
+
+                    if !filtered_tracks.is_empty() {
+                        ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                            let shuf_resp = dark_pill_button(ui, "Shuffle", Some(Icon::Shuffle));
+                            if shuf_resp.clicked() {
+                                let mut list = filtered_tracks.to_vec();
+                                let mut rng = rand::thread_rng();
+                                list.shuffle(&mut rng);
+                                player.load_queue(list, 0);
+                            }
+
+                            ui.add_space(8.0);
+
+                            let play_resp = white_pill_button(ui, "Play All", Some(Icon::Play));
+                            if play_resp.clicked() {
+                                player.load_queue(filtered_tracks.to_vec(), 0);
+                            }
+                        });
+                    }
+                });
+            });
+
+            ui.add_space(8.0);
+        }
 
         if filtered_tracks.is_empty() {
             ui.vertical_centered(|ui| {
                 ui.add_space(40.0);
-                let (empty_icon_rect, _) = ui.allocate_exact_size(vec2(32.0, 32.0), egui::Sense::hover());
-                paint_icon(ui.painter(), Icon::Music, empty_icon_rect, theme.text_muted);
-                ui.add_space(6.0);
-                if query.is_empty() {
-                    ui.label(RichText::new("No Tracks Found").size(16.0).color(theme.text_muted));
-                    let hint = if title == "All Songs" {
-                        "Add music folders in Settings to begin."
+                if let Some(ref ap) = ascii_pal {
+                    let (_, _, _, _, default_empty) = songs_ascii_meta(title);
+                    let label = if !query.is_empty() {
+                        "NO MATCHES"
                     } else {
-                        "No tracks match this view yet."
+                        default_empty
+                    };
+                    crate::ui::ascii::paint_ascii_empty_state(ui, ap, label);
+                    ui.add_space(6.0);
+                    let hint = if !query.is_empty() {
+                        format!("No results for \"{query}\"")
+                    } else if title == "All Songs" {
+                        "Add music folders in Settings to begin.".to_string()
+                    } else {
+                        "No tracks match this view yet.".to_string()
                     };
                     ui.label(RichText::new(hint).size(12.0).color(theme.text_muted));
                 } else {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(format!("No results for \"{}\"", query))
-                                .size(16.0)
-                                .color(theme.text_muted),
-                        )
-                        .wrap(),
-                    );
+                    let (empty_icon_rect, _) = ui.allocate_exact_size(vec2(32.0, 32.0), egui::Sense::hover());
+                    paint_icon(ui.painter(), Icon::Music, empty_icon_rect, theme.text_muted);
+                    ui.add_space(6.0);
+                    if query.is_empty() {
+                        ui.label(RichText::new("No Tracks Found").size(16.0).color(theme.text_muted));
+                        let hint = if title == "All Songs" {
+                            "Add music folders in Settings to begin."
+                        } else {
+                            "No tracks match this view yet."
+                        };
+                        ui.label(RichText::new(hint).size(12.0).color(theme.text_muted));
+                    } else {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("No results for \"{}\"", query))
+                                    .size(16.0)
+                                    .color(theme.text_muted),
+                            )
+                            .wrap(),
+                        );
+                    }
                 }
             });
         } else {
@@ -218,9 +301,15 @@ pub fn render_track_table(
     context_menu: &mut Option<TrackContextMenuState>,
     from_playlist_id: Option<i64>,
 ) {
+    let ascii_pal = (crate::ui::ascii::active_style(ui.ctx()) == crate::config::AsciiStyle::Subtle)
+        .then(|| crate::ui::ascii::AsciiPalette::from_theme(theme));
     let right_padding = 24.0;
     let total_width = (ui.available_width() - right_padding).max(280.0);
-    let col_num_w = 40.0;
+    let col_num_w = if ascii_pal.is_some() && tracks.len() >= 1000 {
+        46.0
+    } else {
+        40.0
+    };
     let col_added_w = 80.0;
     let col_plays_w = 60.0;
     let col_time_w = 95.0;
@@ -280,8 +369,16 @@ pub fn render_track_table(
         palette.text_muted,
     );
     ui.painter().text(
-        pos2(header_rect.min.x + x4, header_rect.center().y),
-        Align2::LEFT_CENTER,
+        if ascii_pal.is_some() {
+            pos2(header_rect.min.x + x4 + col_plays_w - 4.0, header_rect.center().y)
+        } else {
+            pos2(header_rect.min.x + x4, header_rect.center().y)
+        },
+        if ascii_pal.is_some() {
+            Align2::RIGHT_CENTER
+        } else {
+            Align2::LEFT_CENTER
+        },
         "PLAYS",
         FontId::proportional(11.0),
         palette.text_muted,
@@ -355,11 +452,53 @@ pub fn render_track_table(
                     ui.painter().rect_filled(indicator_rect, Rounding::same(1.5), palette.accent);
                 }
 
-                // Col 0: # (40px)
+                // Col 0: # (40-46px; active row swaps to 3-column mini equalizer in Subtle ASCII)
+                let index_rect = Rect::from_min_max(
+                    pos2(row_rect.min.x + 6.0, row_rect.min.y + 8.0),
+                    pos2(row_rect.min.x + col_num_w - 4.0, row_rect.max.y - 8.0),
+                );
                 if is_current {
-                    let play_state_icon = if player.engine.is_playing() { Icon::Play } else { Icon::Pause };
-                    let icon_r = Rect::from_center_size(pos2(row_rect.min.x + 20.0, row_rect.center().y), vec2(14.0, 14.0));
-                    paint_icon(ui.painter(), play_state_icon, icon_r, palette.accent);
+                    if let Some(ref ap) = ascii_pal {
+                        if is_row_hovered {
+                            let play_state_icon = if player.engine.is_playing() {
+                                Icon::Play
+                            } else {
+                                Icon::Pause
+                            };
+                            let icon_r = Rect::from_center_size(index_rect.center(), vec2(14.0, 14.0));
+                            paint_icon(ui.painter(), play_state_icon, icon_r, palette.accent);
+                        } else {
+                            let cover_accent = art_manager.adaptive_accent(&track.path);
+                            let meter_pal = ap.with_cover_accent(cover_accent, theme);
+                            crate::ui::ascii::paint_mini_row_meter_in_ui(
+                                ui,
+                                index_rect,
+                                &player.visualizer.band_values,
+                                player.engine.is_playing(),
+                                &meter_pal,
+                            );
+                        }
+                    } else {
+                        let play_state_icon = if player.engine.is_playing() { Icon::Play } else { Icon::Pause };
+                        let icon_r = Rect::from_center_size(pos2(row_rect.min.x + 20.0, row_rect.center().y), vec2(14.0, 14.0));
+                        paint_icon(ui.painter(), play_state_icon, icon_r, palette.accent);
+                    }
+                } else if let Some(ref ap) = ascii_pal {
+                    let num_color = if is_selected {
+                        palette.text_primary
+                    } else if is_row_hovered {
+                        palette.text_secondary
+                    } else {
+                        ap.index_prefix
+                    };
+                    let idx_str = crate::ui::ascii::format_track_index(idx + 1, tracks.len());
+                    ui.painter().text(
+                        pos2(index_rect.max.x, row_rect.center().y),
+                        Align2::RIGHT_CENTER,
+                        idx_str,
+                        FontId::monospace(11.0),
+                        num_color,
+                    );
                 } else {
                     let num_color = if is_selected || is_current {
                         palette.text_primary
@@ -437,7 +576,7 @@ pub fn render_track_table(
                     album_ui.add(egui::Label::new(RichText::new(track.display_album()).size(12.0).color(album_color)).truncate());
                 });
 
-                // Col 3: ADDED (90px)
+                // Col 3: ADDED (80px)
                 let added_rect = Rect::from_min_max(
                     pos2(row_rect.min.x + x3, row_rect.min.y),
                     pos2(row_rect.min.x + x3 + col_added_w, row_rect.max.y),
@@ -450,15 +589,26 @@ pub fn render_track_table(
                     } else {
                         palette.text_muted
                     };
-                    added_ui.label(RichText::new(track.relative_added_str()).size(12.0).color(added_color));
+                    let mut txt = RichText::new(track.relative_added_str()).color(added_color);
+                    txt = if ascii_pal.is_some() {
+                        txt.font(FontId::monospace(11.0))
+                    } else {
+                        txt.size(12.0)
+                    };
+                    added_ui.label(txt);
                 });
 
-                // Col 4: PLAYS (70px)
+                // Col 4: PLAYS (60px, right-aligned monospace in Subtle ASCII)
                 let plays_rect = Rect::from_min_max(
                     pos2(row_rect.min.x + x4, row_rect.min.y),
-                    pos2(row_rect.min.x + x4 + col_plays_w, row_rect.max.y),
+                    pos2(row_rect.min.x + x4 + col_plays_w - if ascii_pal.is_some() { 4.0 } else { 0.0 }, row_rect.max.y),
                 );
-                ui.allocate_new_ui(UiBuilder::new().max_rect(plays_rect).layout(Layout::left_to_right(egui::Align::Center)), |plays_ui| {
+                let plays_layout = if ascii_pal.is_some() {
+                    Layout::right_to_left(egui::Align::Center)
+                } else {
+                    Layout::left_to_right(egui::Align::Center)
+                };
+                ui.allocate_new_ui(UiBuilder::new().max_rect(plays_rect).layout(plays_layout), |plays_ui| {
                     let plays_color = if is_selected || is_current {
                         palette.text_primary
                     } else if is_row_hovered {
@@ -466,7 +616,13 @@ pub fn render_track_table(
                     } else {
                         palette.text_muted
                     };
-                    plays_ui.label(RichText::new(format!("{}", track.play_count)).size(12.0).color(plays_color));
+                    let mut txt = RichText::new(format!("{}", track.play_count)).color(plays_color);
+                    txt = if ascii_pal.is_some() {
+                        txt.font(FontId::monospace(11.0))
+                    } else {
+                        txt.size(12.0)
+                    };
+                    plays_ui.label(txt);
                 });
 
                 // Col 5: TIME (right-aligned duration + favorite button, fits cleanly inside total_width)
@@ -484,7 +640,13 @@ pub fn render_track_table(
                     } else {
                         palette.text_muted
                     };
-                    time_ui.label(RichText::new(track.formatted_duration()).size(12.0).color(time_color));
+                    let mut dur_txt = RichText::new(track.formatted_duration()).color(time_color);
+                    dur_txt = if ascii_pal.is_some() {
+                        dur_txt.font(FontId::monospace(11.0))
+                    } else {
+                        dur_txt.size(12.0)
+                    };
+                    time_ui.label(dur_txt);
 
                     time_ui.add_space(8.0);
 

@@ -3965,6 +3965,7 @@ impl App for EclipseApp {
         );
         apply_bento_visuals(ctx, &palette);
         ascii::set_active_style(ctx, self.cfg.appearance.ascii_style);
+        ascii::begin_frame_mini_meter(ctx, &self.ascii_cache.mini_meter);
 
         self.updater.poll();
         if self.updater.is_busy() {
@@ -4187,32 +4188,6 @@ impl App for EclipseApp {
             {
                 ctx.request_repaint_after(Duration::from_millis(200));
             }
-        }
-
-        // Stepped repaint scheduling for Subtle ASCII overlays (strictly skipped when minimized or hidden to tray)
-        let ascii_is_minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
-        #[cfg(windows)]
-        let ascii_os_visible = tray::is_window_visible_native();
-        #[cfg(not(windows))]
-        let ascii_os_visible = !self.is_background_hidden;
-        let ascii_window_visible = !self.is_background_hidden
-            && self.is_window_visible
-            && ascii_os_visible
-            && !ascii_is_minimized
-            && !self.is_cinematic_fullscreen
-            && !self.cli_mode_active;
-        let ascii_is_playing = self.player.engine.is_playing()
-            || (self.player.playback_source.is_stream() && is_stream_playing);
-        let ascii_live_tab = matches!(self.current_tab, NavTab::Home | NavTab::NowPlaying);
-        let ascii_decaying = self.ascii_cache.spectrum.is_decaying();
-        if let Some(ascii_interval) = ascii::ascii_repaint_interval(
-            self.cfg.appearance.ascii_style,
-            ascii_window_visible,
-            ascii_live_tab,
-            ascii_is_playing,
-            ascii_decaying,
-        ) {
-            ctx.request_repaint_after(ascii_interval);
         }
 
         self.player.update();
@@ -5916,6 +5891,37 @@ impl App for EclipseApp {
                     self.perform_clean_exit(Some(ctx));
                 }
             }
+        }
+
+        // Stepped repaint scheduling for Subtle ASCII overlays (strictly skipped when minimized or hidden to tray).
+        // Evaluated post-render so tracklist mini-meter visibility reflects whether the active row was in viewport.
+        let ascii_mini_meter_visible =
+            ascii::end_frame_mini_meter(ctx, &mut self.ascii_cache.mini_meter);
+        let ascii_is_minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        #[cfg(windows)]
+        let ascii_os_visible = tray::is_window_visible_native();
+        #[cfg(not(windows))]
+        let ascii_os_visible = !self.is_background_hidden;
+        let ascii_window_visible = !self.is_background_hidden
+            && self.is_window_visible
+            && ascii_os_visible
+            && !ascii_is_minimized
+            && !self.is_cinematic_fullscreen
+            && !self.cli_mode_active;
+        let ascii_is_playing = self.player.engine.is_playing()
+            || (self.player.playback_source.is_stream() && is_stream_playing);
+        let ascii_live_tab = matches!(self.current_tab, NavTab::Home | NavTab::NowPlaying);
+        let ascii_decaying = (ascii_live_tab && self.ascii_cache.spectrum.is_decaying())
+            || (ascii_mini_meter_visible && self.ascii_cache.is_mini_meter_decaying());
+        if let Some(ascii_interval) = ascii::ascii_repaint_interval(
+            self.cfg.appearance.ascii_style,
+            ascii_window_visible,
+            ascii_live_tab,
+            ascii_mini_meter_visible,
+            ascii_is_playing,
+            ascii_decaying,
+        ) {
+            ctx.request_repaint_after(ascii_interval);
         }
 
         // When window is hidden in background, keep audio loop, tray events, and queue progression ticking

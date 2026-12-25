@@ -45,6 +45,8 @@ pub const SEAM_STEP_MS: u64 = 120;
 
 const ASCII_STYLE_CTX_KEY: &str = "eclipse_ascii_active_style";
 const ASCII_DETAIL_SEAM_CTX_KEY: &str = "eclipse_ascii_detail_seam_cache";
+const ASCII_MINI_METER_CTX_KEY: &str = "eclipse_ascii_mini_meter_state";
+const ASCII_MINI_METER_VISIBLE_CTX_KEY: &str = "eclipse_ascii_mini_meter_visible";
 
 /// Stores the active [`AsciiStyle`] in `egui`'s per-frame temp memory for read-only
 /// access across views without threading boilerplate flags through every signature.
@@ -57,6 +59,26 @@ pub fn active_style(ctx: &Context) -> AsciiStyle {
     ctx.data(|d| {
         d.get_temp::<AsciiStyle>(egui::Id::new(ASCII_STYLE_CTX_KEY))
             .unwrap_or(AsciiStyle::Off)
+    })
+}
+
+/// Resets per-frame active-row mini meter visibility and seeds context state from `AsciiCache`.
+pub fn begin_frame_mini_meter(ctx: &Context, state: &AsciiMiniMeterState) {
+    ctx.data_mut(|d| {
+        d.insert_temp(egui::Id::new(ASCII_MINI_METER_VISIBLE_CTX_KEY), false);
+        d.insert_temp(egui::Id::new(ASCII_MINI_METER_CTX_KEY), state.clone());
+    });
+}
+
+/// Syncs the mini meter state back into `AsciiCache` after UI rendering and returns
+/// whether an active-row mini meter was rendered inside the visible viewport this frame.
+pub fn end_frame_mini_meter(ctx: &Context, state: &mut AsciiMiniMeterState) -> bool {
+    ctx.data(|d| {
+        if let Some(updated) = d.get_temp::<AsciiMiniMeterState>(egui::Id::new(ASCII_MINI_METER_CTX_KEY)) {
+            *state = updated;
+        }
+        d.get_temp::<bool>(egui::Id::new(ASCII_MINI_METER_VISIBLE_CTX_KEY))
+            .unwrap_or(false)
     })
 }
 
@@ -433,6 +455,26 @@ impl AsciiSeamCache {
     }
 }
 
+/// Persistent zero-allocation state for the 3-column active-row mini equalizer.
+#[derive(Default, Clone)]
+pub struct AsciiMiniMeterState {
+    levels: [f32; 3],
+    last_tick: u64,
+    initialized: bool,
+}
+
+impl AsciiMiniMeterState {
+    /// Returns `true` while any of the 3 smoothed bands is still decaying back to zero.
+    pub fn is_decaying(&self) -> bool {
+        self.levels.iter().any(|&v| v > 0.0)
+    }
+
+    /// Returns the current 3 smoothed band levels in `0.0..=1.0`.
+    pub fn levels(&self) -> [f32; 3] {
+        self.levels
+    }
+}
+
 /// Top-level UI cache holding white-alpha GPU textures and reusable ASCII galley caches.
 /// Stored on `EclipseApp`; never re-uploads textures when switching themes.
 #[derive(Default)]
@@ -440,10 +482,15 @@ pub struct AsciiCache {
     dot_grid_tex: Option<TextureHandle>,
     corona_tex: Option<(u32, TextureHandle)>,
     pub spectrum: AsciiSpectrumState,
+    pub mini_meter: AsciiMiniMeterState,
     pub seam: AsciiSeamCache,
 }
 
 impl AsciiCache {
+    /// Returns `true` while the 3-column active-row mini meter is still decaying to idle.
+    pub fn is_mini_meter_decaying(&self) -> bool {
+        self.mini_meter.is_decaying()
+    }
     pub fn dot_grid_texture(&mut self, ctx: &Context) -> &TextureHandle {
         self.dot_grid_tex.get_or_insert_with(|| {
             let img = generate_dot_grid_image();
@@ -485,19 +532,21 @@ impl AsciiCache {
 /// Computes the stepped repaint interval for Subtle ASCII overlays, or `None`
 /// when disabled or when the window is minimized / hidden to the tray.
 ///
-/// - Live tabs (`Home`, `Now Playing`) while playing or decaying -> `48ms` (~20 fps).
-/// - All other visible tabs (or paused & settled live tabs) -> `120ms` (calm seam tick).
+/// - Live tabs (`Home`, `Now Playing`) OR a visible active-row mini meter while playing or
+///   decaying -> `48ms` (~20 fps).
+/// - All other visible tabs (or paused & settled live tabs / scrolled-away meter) -> `120ms`.
 pub fn ascii_repaint_interval(
     style: AsciiStyle,
     is_visible: bool,
     is_live_tab: bool,
+    has_visible_active_meter: bool,
     is_playing: bool,
-    is_spectrum_decaying: bool,
+    is_decaying: bool,
 ) -> Option<Duration> {
     if style != AsciiStyle::Subtle || !is_visible {
         return None;
     }
-    if is_live_tab && (is_playing || is_spectrum_decaying) {
+    if (is_live_tab || has_visible_active_meter) && (is_playing || is_decaying) {
         Some(Duration::from_millis(SPECTRUM_STEP_MS))
     } else {
         Some(Duration::from_millis(SEAM_STEP_MS))
@@ -805,6 +854,283 @@ pub fn paint_corner_brackets_with_offset(
         [pos2(x1, y1 + half), pos2(x1, snap_center(outer.bottom() - arm))],
         stroke,
     );
+}
+
+/// Zero-pads 1-based track indices to at least 3 digits (`001`..`999`), expanding to
+/// 4+ digits (`0001`..`1200`) only when `total >= 1000` so columns never shift mid-list.
+pub fn format_track_index(one_based: usize, total: usize) -> String {
+    let width = if total >= 1000 {
+        total.to_string().len()
+    } else {
+        3
+    };
+    format!("{one_based:0width$}")
+}
+
+/// Renders a compact, non-interactive monospace rule chip (e.g., `RULE // PLAYS == 0`)
+/// with 1-physical-pixel border snapping and zero heavy fill competing with `DotGrid`.
+pub fn paint_rule_chip(ui: &mut Ui, palette: &AsciiPalette, label: &str) {
+    let font_id = FontId::new(9.5, FontFamily::Monospace);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font_id, palette.index_prefix);
+    let pad = vec2(6.0, 2.0);
+    let size = galley.size() + pad * 2.0;
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+
+    if ui.is_rect_visible(rect) {
+        let ppp = ui.ctx().pixels_per_point().max(1.0);
+        let px = 1.0 / ppp;
+        let stroke_w = if ppp >= 1.75 { 2.0 * px } else { 1.0 * px };
+        let snap_center = |v: f32| ((v * ppp).floor() + 0.5) * px;
+        let snapped_rect = Rect::from_min_max(
+            pos2(snap_center(rect.left()), snap_center(rect.top())),
+            pos2(snap_center(rect.right()), snap_center(rect.bottom())),
+        );
+        ui.painter().rect_stroke(
+            snapped_rect,
+            egui::Rounding::same(2.0),
+            Stroke::new(stroke_w, palette.bracket),
+        );
+        let text_pos = pos2(
+            rect.left() + pad.x,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        ui.painter().galley(text_pos, galley, palette.index_prefix);
+    }
+}
+
+/// Aggregates real FFT `bands` into 3 contiguous frequency bands (low ~0..25%,
+/// mid ~25..65%, high ~65..100%) and applies asymmetric attack/release smoothing.
+/// Advances at most once per `tick` and decays cleanly to `[0.0; 3]` when paused or empty.
+pub fn update_mini_meter_bands(
+    state: &mut AsciiMiniMeterState,
+    bands: &[f32],
+    is_playing: bool,
+    tick: u64,
+) {
+    let steps = if !state.initialized {
+        state.initialized = true;
+        state.last_tick = tick;
+        1usize
+    } else if tick > state.last_tick {
+        let delta = (tick - state.last_tick).min(6) as usize;
+        state.last_tick = tick;
+        delta
+    } else {
+        0usize
+    };
+
+    if steps == 0 {
+        return;
+    }
+
+    let targets: [f32; 3] = if is_playing && !bands.is_empty() {
+        let n = bands.len();
+        let low_end = (n / 4).max(1);
+        let mid_start = low_end.min(n - 1);
+        let mid_end = ((n * 65) / 100).max(mid_start + 1).min(n);
+        let high_start = mid_end.min(n - 1);
+
+        let avg_range = |start: usize, end: usize| -> f32 {
+            let s = start.min(n - 1);
+            let e = end.clamp(s + 1, n);
+            let mut sum = 0.0_f32;
+            for &v in &bands[s..e] {
+                sum += sanitize_band(v);
+            }
+            sum / (e - s) as f32
+        };
+
+        [
+            shape_magnitude(avg_range(0, low_end)),
+            shape_magnitude(avg_range(mid_start, mid_end)),
+            shape_magnitude((avg_range(high_start, n) * 1.15).min(1.0)),
+        ]
+    } else {
+        [0.0; 3]
+    };
+
+    const ATTACK: f32 = 0.55;
+    const RELEASE: f32 = 0.20;
+
+    for _ in 0..steps {
+        for (level, &target) in state.levels.iter_mut().zip(targets.iter()) {
+            let prev = *level;
+            let next = if target >= prev {
+                prev + (target - prev) * ATTACK
+            } else {
+                let decayed = prev + (target - prev) * RELEASE;
+                if target == 0.0 && decayed < 0.004 {
+                    0.0
+                } else {
+                    decayed
+                }
+            };
+            *level = next.clamp(0.0, 1.0);
+        }
+    }
+}
+
+/// Paints a compact 3-column physical-pixel pinpoint equalizer inside `rect` matching
+/// `paint_ascii_spectrum`'s exact dot geometry. Strictly driven by real FFT `bands`.
+pub fn paint_mini_row_meter(
+    painter: &Painter,
+    rect: Rect,
+    bands: &[f32],
+    is_playing: bool,
+    palette: &AsciiPalette,
+    state: &mut AsciiMiniMeterState,
+    time_sec: f64,
+) {
+    let ppp = painter.ctx().pixels_per_point().max(1.0);
+    let px = 1.0 / ppp;
+    let (dot_px, _gap_px, step_px) = spectrum_dot_geometry(ppp);
+
+    let grid_w_px = 2.0 * step_px + dot_px;
+    let rows = ((rect.height() * ppp / step_px).floor() as usize).clamp(4, 6);
+    let grid_h_px = (rows as f32 - 1.0) * step_px + dot_px;
+
+    if rect.width() * ppp < grid_w_px || rect.height() * ppp < grid_h_px {
+        return;
+    }
+
+    let tick = (time_sec.max(0.0) / (SPECTRUM_STEP_MS as f64 / 1000.0)).floor() as u64;
+    update_mini_meter_bands(state, bands, is_playing, tick);
+
+    let clip = painter.clip_rect().intersect(rect);
+    if clip.width() <= 1.0 || clip.height() <= 1.0 {
+        return;
+    }
+    let p = painter.with_clip_rect(clip);
+
+    let left_px = (rect.center().x * ppp - grid_w_px * 0.5).round();
+    let bottom_px = (rect.center().y * ppp + grid_h_px * 0.5)
+        .floor()
+        .min((rect.bottom() * ppp).floor());
+    let top_px = (rect.top() * ppp).ceil();
+
+    let dot_size = vec2(dot_px * px, dot_px * px);
+    let body_rgb = opaque_rgb(palette.spectrum_body);
+    let peak_rgb = opaque_rgb(palette.spectrum_peak);
+    let max_body_rows = rows.saturating_sub(1).max(1);
+
+    for (col, &level) in state.levels.iter().enumerate() {
+        let x = (left_px + col as f32 * step_px) * px;
+
+        // Row 0 baseline: always drawn as a quiet pinpoint dot
+        let base_y_px = bottom_px - dot_px;
+        if base_y_px >= top_px {
+            p.rect_filled(
+                Rect::from_min_size(pos2(x, base_y_px * px), dot_size),
+                egui::Rounding::ZERO,
+                palette.spectrum_idle,
+            );
+        }
+
+        let exact_rows = (level * max_body_rows as f32).clamp(0.0, max_body_rows as f32);
+        let active_rows = exact_rows.round() as usize;
+        if active_rows == 0 {
+            continue;
+        }
+
+        for row in 1..=active_rows {
+            let y_px = bottom_px - dot_px - row as f32 * step_px;
+            if y_px < top_px {
+                break;
+            }
+            let color = if row == active_rows {
+                with_alpha(peak_rgb, 242) // ~0.95 crisp top pinpoint
+            } else {
+                let t = row as f32 / active_rows.max(1) as f32;
+                let alpha = ((0.14 + 0.66 * t.powf(1.6)).clamp(0.0, 1.0) * 255.0).round() as u8;
+                with_alpha(body_rgb, alpha)
+            };
+            p.rect_filled(
+                Rect::from_min_size(pos2(x, y_px * px), dot_size),
+                egui::Rounding::ZERO,
+                color,
+            );
+        }
+    }
+}
+
+/// Convenience wrapper for virtualized tracklist rows: paints the 3-column mini meter using
+/// the per-frame context state and marks the active-row meter visible when inside the viewport.
+pub fn paint_mini_row_meter_in_ui(
+    ui: &mut Ui,
+    rect: Rect,
+    bands: &[f32],
+    is_playing: bool,
+    palette: &AsciiPalette,
+) {
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let state_id = egui::Id::new(ASCII_MINI_METER_CTX_KEY);
+    let vis_id = egui::Id::new(ASCII_MINI_METER_VISIBLE_CTX_KEY);
+    let mut state = ui
+        .ctx()
+        .data(|d| d.get_temp::<AsciiMiniMeterState>(state_id))
+        .unwrap_or_default();
+    let time_sec = ui.ctx().input(|i| i.time);
+    paint_mini_row_meter(
+        ui.painter(),
+        rect,
+        bands,
+        is_playing,
+        palette,
+        &mut state,
+        time_sec,
+    );
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(state_id, state);
+        d.insert_temp(vis_id, true);
+    });
+}
+
+/// Paints crisp 1-physical-pixel vertical ancestor continuation lines and an `L`/`T`
+/// connector for nested `Folders` rows. Cleanly returns early when `depth == 0`.
+pub fn paint_tree_guides(
+    painter: &Painter,
+    row_rect: Rect,
+    depth: usize,
+    indent_width: f32,
+    is_last_sibling: bool,
+    ancestor_has_next: &[bool],
+    palette: &AsciiPalette,
+) {
+    if depth == 0 || !indent_width.is_finite() || indent_width <= 0.0 {
+        return;
+    }
+    let ppp = painter.ctx().pixels_per_point().max(1.0);
+    let px = 1.0 / ppp;
+    let stroke_w = if ppp >= 1.75 { 2.0 * px } else { 1.0 * px };
+    let half = stroke_w * 0.5;
+    let snap_center = |v: f32| ((v * ppp).floor() + 0.5) * px;
+    let stroke = Stroke::new(stroke_w, palette.reticle);
+
+    let y_top = row_rect.top();
+    let y_bot = row_rect.bottom();
+    let y_mid = snap_center(row_rect.center().y);
+
+    // Ancestor vertical continuation lines (bounds-safe even if slice is shorter than depth - 1)
+    for d in 0..depth.saturating_sub(1) {
+        if ancestor_has_next.get(d).copied().unwrap_or(false) {
+            let x = snap_center(row_rect.left() + d as f32 * indent_width + indent_width * 0.5);
+            painter.line_segment([pos2(x, y_top), pos2(x, y_bot)], stroke);
+        }
+    }
+
+    // Current depth L (last sibling) or T (non-last sibling) connector
+    let d = depth - 1;
+    let cx = snap_center(row_rect.left() + d as f32 * indent_width + indent_width * 0.5);
+    let branch_end = snap_center(row_rect.left() + depth as f32 * indent_width - 2.0);
+    let stem_end = if is_last_sibling { y_mid + half } else { y_bot };
+    painter.line_segment([pos2(cx, y_top), pos2(cx, stem_end)], stroke);
+    if branch_end > cx {
+        painter.line_segment([pos2(cx - half, y_mid), pos2(branch_end, y_mid)], stroke);
+    }
 }
 
 #[inline]
@@ -1406,30 +1732,44 @@ mod tests {
     fn test_ascii_repaint_interval_gates_visibility_and_mode() {
         // Off or hidden/minimized -> None
         assert_eq!(
-            ascii_repaint_interval(AsciiStyle::Off, true, true, true, true),
+            ascii_repaint_interval(AsciiStyle::Off, true, true, true, true, true),
             None
         );
         assert_eq!(
-            ascii_repaint_interval(AsciiStyle::Subtle, false, true, true, true),
+            ascii_repaint_interval(AsciiStyle::Subtle, false, true, true, true, true),
             None
         );
         // Live tabs (Home / Now Playing): playing OR decaying -> 48ms
         assert_eq!(
-            ascii_repaint_interval(AsciiStyle::Subtle, true, true, true, false),
+            ascii_repaint_interval(AsciiStyle::Subtle, true, true, false, true, false),
             Some(Duration::from_millis(48))
         );
         assert_eq!(
-            ascii_repaint_interval(AsciiStyle::Subtle, true, true, false, true),
+            ascii_repaint_interval(AsciiStyle::Subtle, true, true, false, false, true),
             Some(Duration::from_millis(48))
         );
         // Live tab paused & settled -> 120ms
         assert_eq!(
-            ascii_repaint_interval(AsciiStyle::Subtle, true, true, false, false),
+            ascii_repaint_interval(AsciiStyle::Subtle, true, true, false, false, false),
             Some(Duration::from_millis(120))
         );
-        // Static tab (e.g. Genres / Albums) even while playing -> 120ms
+        // Tracklist tab with visible active-row mini meter: playing OR decaying -> 48ms
         assert_eq!(
-            ascii_repaint_interval(AsciiStyle::Subtle, true, false, true, true),
+            ascii_repaint_interval(AsciiStyle::Subtle, true, false, true, true, false),
+            Some(Duration::from_millis(48))
+        );
+        assert_eq!(
+            ascii_repaint_interval(AsciiStyle::Subtle, true, false, true, false, true),
+            Some(Duration::from_millis(48))
+        );
+        // Tracklist tab with visible active-row mini meter paused & settled -> 120ms
+        assert_eq!(
+            ascii_repaint_interval(AsciiStyle::Subtle, true, false, true, false, false),
+            Some(Duration::from_millis(120))
+        );
+        // Tracklist or static tab scrolled away (has_visible_active_meter == false) while playing -> 120ms
+        assert_eq!(
+            ascii_repaint_interval(AsciiStyle::Subtle, true, false, false, true, true),
             Some(Duration::from_millis(120))
         );
     }
@@ -1740,5 +2080,101 @@ mod tests {
                 });
             });
         }
+    }
+
+    #[test]
+    fn test_format_track_index() {
+        assert_eq!(format_track_index(1, 10), "001");
+        assert_eq!(format_track_index(42, 330), "042");
+        assert_eq!(format_track_index(999, 999), "999");
+        assert_eq!(format_track_index(5, 1200), "0005");
+        assert_eq!(format_track_index(1200, 1200), "1200");
+        assert_eq!(format_track_index(1, 0), "001");
+    }
+
+    #[test]
+    fn test_mini_row_meter_three_band_aggregation_and_decay() {
+        let mut state = AsciiMiniMeterState::default();
+        assert!(!state.is_decaying());
+
+        // Single-band input must not panic and must produce finite values in 0..=1
+        update_mini_meter_bands(&mut state, &[0.85], true, 1);
+        for v in state.levels() {
+            assert!(v.is_finite() && (0.0..=1.0).contains(&v));
+        }
+        assert!(state.is_decaying());
+
+        // Skewed / dirty FFT input with NaN, Inf, and negatives
+        let dirty = [0.95, f32::NAN, -0.4, 0.5, f32::INFINITY, 0.2, 0.75, 0.1];
+        update_mini_meter_bands(&mut state, &dirty, true, 2);
+        for v in state.levels() {
+            assert!(v.is_finite() && (0.0..=1.0).contains(&v));
+        }
+
+        // Same tick must not double-step
+        let snapshot = state.levels();
+        update_mini_meter_bands(&mut state, &[], false, 2);
+        assert_eq!(state.levels(), snapshot);
+
+        // Paused / empty bands decay cleanly to [0.0; 3] and clear is_decaying
+        for tick in 3..60 {
+            update_mini_meter_bands(&mut state, &[], false, tick);
+        }
+        assert_eq!(state.levels(), [0.0, 0.0, 0.0]);
+        assert!(!state.is_decaying());
+
+        // Paint across DPI scales without panicking (including tiny/degenerate rects)
+        let theme = Theme::eclipse_dark(None);
+        let pal = AsciiPalette::from_theme(&theme);
+        for ppp in [1.0_f32, 1.25, 1.5, 2.0] {
+            let ctx = egui::Context::default();
+            ctx.set_pixels_per_point(ppp);
+            let _ = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    paint_mini_row_meter(
+                        ui.painter(),
+                        Rect::from_min_size(pos2(10.0, 20.0), vec2(28.0, 20.0)),
+                        &dirty,
+                        true,
+                        &pal,
+                        &mut state,
+                        1.0,
+                    );
+                    // Degenerate rect is cleanly ignored
+                    paint_mini_row_meter(
+                        ui.painter(),
+                        Rect::from_min_size(pos2(10.0, 20.0), vec2(2.0, 2.0)),
+                        &dirty,
+                        true,
+                        &pal,
+                        &mut state,
+                        1.1,
+                    );
+                });
+            });
+        }
+    }
+
+    #[test]
+    fn test_paint_tree_guides_and_rule_chip_safety() {
+        let theme = Theme::eclipse_dark(None);
+        let pal = AsciiPalette::from_theme(&theme);
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(1.25);
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let row = Rect::from_min_size(pos2(24.0, 40.0), vec2(320.0, 34.0));
+                // depth == 0 is a clean no-op
+                paint_tree_guides(ui.painter(), row, 0, 18.0, false, &[], &pal);
+                // Short/mismatched ancestor slice never panics
+                paint_tree_guides(ui.painter(), row, 4, 18.0, false, &[true], &pal);
+                paint_tree_guides(ui.painter(), row, 3, 18.0, true, &[true, false], &pal);
+                // Invalid indent width is safely ignored
+                paint_tree_guides(ui.painter(), row, 1, 0.0, true, &[], &pal);
+                paint_tree_guides(ui.painter(), row, 1, f32::NAN, true, &[], &pal);
+                // Rule chip renders cleanly
+                paint_rule_chip(ui, &pal, "RULE // PLAYS == 0");
+            });
+        });
     }
 }
